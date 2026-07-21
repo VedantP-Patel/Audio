@@ -1703,6 +1703,25 @@
     <script src="/socket.io/socket.io.js"></script>
     <script>
         /**
+         * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
+         * Both bundles share the same JS glue — only the internal DSP hot loops differ
+         * (dsp-kernel.simd.wasm uses f32x4). Falls back to the universal scalar bundle
+         * when the engine rejects the f32x4 validation probe.
+         */
+        let _dspKernelUrlCache = null;
+        function dspKernelUrl() {
+            if (_dspKernelUrlCache) return _dspKernelUrlCache;
+            let simd = false;
+            try {
+                simd = WebAssembly.validate(new Uint8Array([
+                    0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3,
+                    2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11
+                ]));
+            } catch (e) { simd = false; }
+            _dspKernelUrlCache = simd ? '/dsp-kernel.simd.wasm' : '/dsp-kernel.wasm';
+            return _dspKernelUrlCache;
+        }
+        /**
          * Escapes HTML entities to prevent Cross-Site Scripting (XSS) when interpolating network names, IPs, or URL parameters into innerHTML.
          */
         function escapeHtml(str) {
@@ -2296,7 +2315,7 @@
                     processorOptions: { mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode, batchSize: (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 24 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 48 : 60 }
                 });
                 extractorNode.port.postMessage({ mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode });
-                fetch('/dsp-kernel.wasm?v=19').then(res => res.arrayBuffer()).then(wasmBytes => {
+                fetch(dspKernelUrl() + '?v=20').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                     }

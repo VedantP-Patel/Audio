@@ -48,6 +48,11 @@ pub struct DspKernel {
 impl DspKernel {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
     pub fn new(capacity: usize) -> Self {
+        // All ring-buffer indexing uses `& (capacity - 1)` as a fast modulo, which is only
+        // correct when capacity is a power of two. A non-power-of-two capacity would mask to
+        // indices outside [0, capacity) and silently corrupt memory. Round up to the next
+        // power of two (minimum 2) so the mask is always valid regardless of caller input.
+        let capacity = capacity.max(2).next_power_of_two();
         let mut kernel = Self {
             ring_l: vec![0.0; capacity],
             ring_r: vec![0.0; capacity],
@@ -153,24 +158,69 @@ impl DspKernel {
     }
 
     /// Polyphase Blackman-Harris Windowed Sinc Interpolation for Studio HiFi Mode (>180 dB SNR).
+    ///
+    /// The 64-tap inner product is the single hottest loop in playback. Samples are read from a
+    /// masked ring buffer (wrap via `& mask`) while coefficients are contiguous. When the tap
+    /// window `[base, base+64)` does not straddle the ring wrap boundary — the overwhelmingly
+    /// common case on a >= 65536-sample buffer — both sides are contiguous slices and can be
+    /// multiplied 4 lanes at a time with Wasm `f32x4` SIMD. The rare wrap case falls back to the
+    /// scalar path, which is also the only path compiled for non-simd128 / native targets.
     #[inline(always)]
     fn interpolate_polyphase_sinc(&self, t: f32, idx_int: usize) -> (f32, f32) {
         let mask = self.capacity - 1;
         let phase = ((t * 128.0) as usize) & 127;
-        let taps = 64;
-        let half_taps = 32;
+        let taps = 64usize;
+        let half_taps = 32usize;
         let table_offset = phase * taps;
 
+        // Base index of the first tap in the ring buffer.
+        let base = (idx_int + self.capacity - half_taps) & mask;
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // Fast path: the whole 64-tap window is contiguous (no wrap).
+            if base + taps <= self.capacity {
+                let coeffs = &self.sinc_table[table_offset..table_offset + taps];
+                let sl = &self.ring_l[base..base + taps];
+                let sr = &self.ring_r[base..base + taps];
+
+                let mut acc_l = f32x4_splat(0.0);
+                let mut acc_r = f32x4_splat(0.0);
+                let mut i = 0;
+                while i < taps {
+                    // SAFETY: i in [0, 64) with step 4; all three slices are exactly `taps` long,
+                    // so every 16-byte load stays in bounds. Unaligned loads (`*_v128_load`) are
+                    // used because slice starts are not guaranteed 16-byte aligned.
+                    unsafe {
+                        let c = v128_load(coeffs.as_ptr().add(i) as *const v128);
+                        let l = v128_load(sl.as_ptr().add(i) as *const v128);
+                        let r = v128_load(sr.as_ptr().add(i) as *const v128);
+                        acc_l = f32x4_add(acc_l, f32x4_mul(l, c));
+                        acc_r = f32x4_add(acc_r, f32x4_mul(r, c));
+                    }
+                    i += 4;
+                }
+                let sum_l = f32x4_extract_lane::<0>(acc_l)
+                    + f32x4_extract_lane::<1>(acc_l)
+                    + f32x4_extract_lane::<2>(acc_l)
+                    + f32x4_extract_lane::<3>(acc_l);
+                let sum_r = f32x4_extract_lane::<0>(acc_r)
+                    + f32x4_extract_lane::<1>(acc_r)
+                    + f32x4_extract_lane::<2>(acc_r)
+                    + f32x4_extract_lane::<3>(acc_r);
+                return (sum_l, sum_r);
+            }
+        }
+
+        // Scalar fallback: ring-wrap case, and the only path on non-SIMD builds.
         let mut sum_l = 0.0;
         let mut sum_r = 0.0;
-
         for i in 0..taps {
-            let sample_idx = (idx_int + self.capacity + i - half_taps) & mask;
+            let sample_idx = (base + i) & mask;
             let coeff = self.sinc_table[table_offset + i];
             sum_l += self.ring_l[sample_idx] * coeff;
             sum_r += self.ring_r[sample_idx] * coeff;
         }
-
         (sum_l, sum_r)
     }
 

@@ -2673,6 +2673,28 @@
     <script src="/socket.io/socket.io.js"></script>
     <script>
         /**
+         * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
+         * Both bundles export the same interface and share the same JS glue — only the
+         * internal DSP hot loops differ (dsp-kernel.simd.wasm uses f32x4). We validate a
+         * tiny module containing an f32x4 instruction; if the browser rejects it we fall
+         * back to the universal scalar bundle.
+         */
+        let _dspKernelUrlCache = null;
+        function dspKernelUrl() {
+            if (_dspKernelUrlCache) return _dspKernelUrlCache;
+            let simd = false;
+            try {
+                // Minimal valid module whose body is a single (v128) f32x4.splat — only
+                // validates on engines that implement the fixed-width SIMD proposal.
+                simd = WebAssembly.validate(new Uint8Array([
+                    0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3,
+                    2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11
+                ]));
+            } catch (e) { simd = false; }
+            _dspKernelUrlCache = simd ? '/dsp-kernel.simd.wasm' : '/dsp-kernel.wasm';
+            return _dspKernelUrlCache;
+        }
+        /**
          * Escapes HTML entities to prevent Cross-Site Scripting (XSS) when interpolating log messages or network parameters into innerHTML.
          */
         function escapeHtml(str) {
@@ -3691,7 +3713,7 @@
             if (playerNode && playerNode.port) {
                 const savedProfile = localStorage.getItem('audio_buffer_mode') || 'auto';
                 playerNode.port.postMessage({ command: 'set-profile', profile: savedProfile });
-                fetch('/dsp-kernel.wasm?v=19').then(res => res.arrayBuffer()).then(wasmBytes => {
+                fetch(dspKernelUrl() + '?v=20').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (playerNode && playerNode.port) {
                         playerNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                     }

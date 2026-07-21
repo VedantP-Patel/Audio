@@ -2,7 +2,7 @@
 // Keeps the app alive in background on mobile via cache and fetch interception
 // IMPORTANT: Bump CACHE_NAME version (e.g. hifi-v20, hifi-v21) after every update
 // to force all clients to load fresh code from the network.
-const CACHE_NAME = 'hifi-v21';
+const CACHE_NAME = 'hifi-v22';
 
 // Only precache files that are NOT cache-busted with a ?v= query string at the
 // call site. pcm-player.js / pcm-extractor.js / dsp-kernel.wasm are requested

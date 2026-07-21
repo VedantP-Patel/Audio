@@ -8,7 +8,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "build:wasm": "cargo build --manifest-path dsp-kernel/Cargo.toml --target-dir dsp-kernel/target --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir public --out-name dsp-kernel dsp-kernel/target/wasm32-unknown-unknown/release/dsp_kernel.wasm && node -e \"const fs=require('fs'); fs.copyFileSync('public/dsp-kernel_bg.wasm', 'public/dsp-kernel.wasm'); fs.copyFileSync('public/dsp-kernel_bg.wasm', 'src/dsp/dsp-kernel.wasm'); fs.copyFileSync('public/dsp-kernel.js', 'src/dsp/dsp-kernel.js');\"",
+    "build:wasm": "node scripts/build-wasm.js",
     "prune-legacy": "node scripts/prune-legacy.js --confirm",
     "test": "node tests/pcm_roundtrip.test.js && node tests/dsp_math.test.js && node tests/fec_recovery.test.js && node tests/wasm_dsp.test.js && node tests/vectorscope_lufs.test.js && node tests/hybrid_codec.test.js && node tests/zero_latency_ipc.test.js && node tests/wasm_all_in.test.js"
   },
