@@ -2,9 +2,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -90,36 +89,37 @@ enum DaemonCommand {
     GetStatus,
 }
 
+/// Lock-free stereo audio ring shared between the WebSocket producer(s) and the real-time
+/// cpal audio callback (consumer). Backed by `crossbeam_queue::ArrayQueue`, whose `pop`/`push`
+/// are wait-free — the audio callback never blocks on a mutex, eliminating the risk of a
+/// scheduler-induced stall on the time-critical thread. Frames are stored interleaved as a
+/// single `(l, r)` pair per slot so left/right can never desynchronize under concurrent access.
+///
+/// Note: the daemon can accept multiple WebSocket clients concurrently, so the producer side is
+/// potentially multi-producer. `ArrayQueue` is MPMC-safe, so this is sound without a mutex
+/// (unlike a strict SPSC ring, which would be unsound with >1 producer).
 struct AudioRingBuffer {
-    buffer_l: VecDeque<f32>,
-    buffer_r: VecDeque<f32>,
-    max_frames: usize,
+    queue: crossbeam_queue::ArrayQueue<(f32, f32)>,
 }
 
 impl AudioRingBuffer {
     fn new(max_frames: usize) -> Self {
         Self {
-            buffer_l: VecDeque::with_capacity(max_frames),
-            buffer_r: VecDeque::with_capacity(max_frames),
-            max_frames,
+            queue: crossbeam_queue::ArrayQueue::new(max_frames.max(1)),
         }
     }
 
-    fn push_stereo(&mut self, left: &[f32], right: &[f32]) {
+    /// Producer: push interleaved stereo frames. When the ring is full, drop the oldest frame
+    /// (force-push) so the newest audio always wins — matching the previous drop-oldest policy.
+    fn push_stereo(&self, left: &[f32], right: &[f32]) {
         for (&l, &r) in left.iter().zip(right.iter()) {
-            if self.buffer_l.len() >= self.max_frames {
-                self.buffer_l.pop_front();
-                self.buffer_r.pop_front();
-            }
-            self.buffer_l.push_back(l);
-            self.buffer_r.push_back(r);
+            self.queue.force_push((l, r));
         }
     }
 
-    fn pop_stereo(&mut self) -> (f32, f32) {
-        let l = self.buffer_l.pop_front().unwrap_or(0.0);
-        let r = self.buffer_r.pop_front().unwrap_or(l);
-        (l, r)
+    /// Consumer (real-time audio callback): pop one frame, or return silence on underrun.
+    fn pop_stereo(&self) -> (f32, f32) {
+        self.queue.pop().unwrap_or((0.0, 0.0))
     }
 }
 
@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = cpal::default_host();
     log::info!("Audio Host: {}", host.id().name());
 
-    let ring_buffer = Arc::new(Mutex::new(AudioRingBuffer::new(96000))); // 2 seconds at 48kHz
+    let ring_buffer = Arc::new(AudioRingBuffer::new(96000)); // 2 seconds at 48kHz
     let ring_clone = ring_buffer.clone();
 
     // Initialize default output stream
@@ -169,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn setup_default_audio_stream(
     host: &cpal::Host,
-    ring: Arc<Mutex<AudioRingBuffer>>,
+    ring: Arc<AudioRingBuffer>,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     let device = host
         .default_output_device()
@@ -195,7 +195,7 @@ fn setup_default_audio_stream(
                     #[cfg(target_os = "windows")]
                     win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
                 }
-                let mut guard = ring.lock().unwrap();
+                let guard = &*ring; // lock-free ArrayQueue: no mutex to acquire
                 for frame in data.chunks_mut(2) {
                     let (l, r) = guard.pop_stereo();
                     if frame.len() == 2 {
@@ -216,7 +216,7 @@ fn setup_default_audio_stream(
                     #[cfg(target_os = "windows")]
                     win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
                 }
-                let mut guard = ring.lock().unwrap();
+                let guard = &*ring; // lock-free ArrayQueue: no mutex to acquire
                 for frame in data.chunks_mut(2) {
                     let (l, r) = guard.pop_stereo();
                     if frame.len() == 2 {
@@ -237,7 +237,7 @@ fn setup_default_audio_stream(
 
 async fn handle_client(
     stream: TcpStream,
-    ring: Arc<Mutex<AudioRingBuffer>>,
+    ring: Arc<AudioRingBuffer>,
     host_name: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ws_stream = accept_async(stream).await?;
@@ -286,7 +286,7 @@ async fn handle_client(
                     }
 
                     if !left.is_empty() {
-                        let mut guard = ring.lock().unwrap();
+                        let guard = &*ring; // lock-free ArrayQueue: no mutex to acquire
                         guard.push_stereo(&left, &right);
                     }
                 }

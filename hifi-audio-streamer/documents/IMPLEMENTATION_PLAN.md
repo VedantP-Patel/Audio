@@ -159,7 +159,10 @@
 - `process_true_peak_and_limiter` previously used a fixed `abs * 1.05` placeholder (a constant +0.42 dB regardless of waveform). It now performs genuine 4x polyphase oversampling (ITU-R BS.1770-4 style): a Hann-windowed sinc prototype decomposed into 4 phases × 12 taps reconstructs the three inter-sample points per channel, and the limiter acts on the reconstructed inter-sample peak.
 - Verified by `tests/true_peak_isp.test.js`: a DC input reports ~0 dB overshoot (0.002 dB measured), while an fs/4 square shows the classic ~+3 dB inter-sample overshoot (2.968 dB measured) — behavior the old placeholder could not produce (it gave +0.42 dB for both).
 
+### 6.8 Lock-Free Audio Ring in the Native Daemon — **COMPLETED**
+- `hifi-streamer-daemon` previously guarded its `AudioRingBuffer` (two `VecDeque<f32>`) with a `std::sync::Mutex` locked inside the real-time cpal audio callback. Even uncontended, a mutex on the time-critical thread risks a scheduler-induced stall if a producer holds it momentarily.
+- Replaced with a lock-free `crossbeam_queue::ArrayQueue<(f32, f32)>`: `pop`/`force_push` are wait-free, so the audio callback never blocks, and the mutex is gone entirely (`Arc<AudioRingBuffer>` instead of `Arc<Mutex<…>>`). Frames are stored as interleaved `(l, r)` pairs so channels cannot desynchronize. `ArrayQueue` is MPMC-safe, which is required here because the daemon accepts multiple concurrent WebSocket clients (multi-producer) — a strict SPSC ring would have been unsound.
+
 ### 6.5 Known Follow-Ups (not yet done)
 - `ipJoinTracker` map in `server.js` grows unbounded per unique IP (slow leak) — needs TTL sweep.
 - UDP multicast in `server.js` sends on every chunk regardless of subscribers and is unencrypted on the LAN — should be gated behind an opt-in + subscriber check, and is the natural home for per-room E2EE.
-- `hifi-streamer-daemon` uses `Mutex<AudioRingBuffer>` accessed inside the real-time cpal callback — a lock-free SPSC ring would remove the (uncontended but non-zero) blocking risk on the audio thread.
