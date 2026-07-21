@@ -46,12 +46,20 @@ const staticOpts = {
 };
 
 // ── v4.0.0 Phase 2: Local Subnet UDP Multicast & mDNS Fan-Out Engine ──
+// Opt-in only. Multicast fan-out sends UNENCRYPTED PCM to the whole subnet on every audio
+// chunk, so anyone on the LAN can passively receive the stream. It is also pure overhead when
+// no multicast receiver exists (the common case — browser receivers use WebRTC/Socket.IO, not
+// this socket). Enable explicitly with ENABLE_UDP_MULTICAST=true when you actually have native
+// multicast listeners and accept the plaintext-on-LAN tradeoff.
 const dgram = require('dgram');
 const MULTICAST_ADDR = '239.255.0.1';
 const MULTICAST_PORT = 41234;
+const UDP_MULTICAST_ENABLED = process.env.ENABLE_UDP_MULTICAST === 'true';
 let udpMulticastSocket = null;
 
-try {
+if (!UDP_MULTICAST_ENABLED) {
+    console.log('[UDP Multicast] Disabled (set ENABLE_UDP_MULTICAST=true to enable local-subnet plaintext fan-out).');
+} else try {
     udpMulticastSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     udpMulticastSocket.bind(MULTICAST_PORT, () => {
         try {
@@ -290,6 +298,14 @@ function checkIpRateLimit(ip, maxPerMin = 20) {
     ipJoinTracker.set(ip, rec);
     return rec.count <= maxPerMin;
 }
+// Periodically evict stale rate-limit records so ipJoinTracker doesn't grow unbounded
+// as unique IPs connect over time (each record is only meaningful for its 60s window).
+setInterval(() => {
+    const now = coarseNow;
+    for (const [ip, rec] of ipJoinTracker) {
+        if (now - rec.reset > 120000) ipJoinTracker.delete(ip);
+    }
+}, 120000).unref();
 
 io.on('connection', (socket) => {
     console.log(`[Socket] Connected: ${socket.id}`);

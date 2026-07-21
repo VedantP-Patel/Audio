@@ -163,6 +163,9 @@
 - `hifi-streamer-daemon` previously guarded its `AudioRingBuffer` (two `VecDeque<f32>`) with a `std::sync::Mutex` locked inside the real-time cpal audio callback. Even uncontended, a mutex on the time-critical thread risks a scheduler-induced stall if a producer holds it momentarily.
 - Replaced with a lock-free `crossbeam_queue::ArrayQueue<(f32, f32)>`: `pop`/`force_push` are wait-free, so the audio callback never blocks, and the mutex is gone entirely (`Arc<AudioRingBuffer>` instead of `Arc<Mutex<…>>`). Frames are stored as interleaved `(l, r)` pairs so channels cannot desynchronize. `ArrayQueue` is MPMC-safe, which is required here because the daemon accepts multiple concurrent WebSocket clients (multi-producer) — a strict SPSC ring would have been unsound.
 
+### 6.9 Server Hardening (rate-limit leak + multicast gating) — **COMPLETED**
+- **`ipJoinTracker` leak:** the per-IP join rate-limit map in `server.js` grew unbounded as unique IPs connected. Added a 120s `setInterval` sweep (`.unref()`) that evicts records older than their window.
+- **Multicast gating:** UDP multicast fan-out is now opt-in via `ENABLE_UDP_MULTICAST=true` (default **off**). It previously ran unconditionally, sending unencrypted PCM to the whole subnet on every audio chunk even when no multicast listener existed — both a passive-eavesdrop exposure on the LAN and pure per-chunk overhead. Browser receivers use WebRTC/Socket.IO, not this socket, so the default-off path costs them nothing.
+
 ### 6.5 Known Follow-Ups (not yet done)
-- `ipJoinTracker` map in `server.js` grows unbounded per unique IP (slow leak) — needs TTL sweep.
-- UDP multicast in `server.js` sends on every chunk regardless of subscribers and is unencrypted on the LAN — should be gated behind an opt-in + subscriber check, and is the natural home for per-room E2EE.
+- Per-room end-to-end encryption (E2EE): audio is plaintext on the LAN (Socket.IO relay and, when enabled, UDP multicast). A `#key=` URL-fragment scheme + Wasm-side ChaCha20-Poly1305 would close this; it is the natural next security step, especially before enabling multicast.

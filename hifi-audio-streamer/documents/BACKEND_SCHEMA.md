@@ -198,11 +198,12 @@ The server inspects local network interface names (`os.networkInterfaces()`) and
 ## 8. v5.0.0 UDP Multicast & Standalone Daemon Bridge Schema
 
 ### 8.1 UDP Multicast Socket Binding ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js))
-In addition to Socket.IO and WebRTC signaling, [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) maintains a dedicated UDP datagram socket:
+In addition to Socket.IO and WebRTC signaling, [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) can maintain a dedicated UDP datagram socket:
+- **Opt-in:** disabled by default; enable with `ENABLE_UDP_MULTICAST=true`. The fan-out sends **unencrypted** PCM to the whole subnet on every chunk, so it is off unless you have native multicast listeners and accept plaintext-on-LAN.
 - **Multicast Group Address:** `239.255.0.1`
 - **Port:** `41234`
 - **Socket Configuration:** `udp4` with `reuseAddr: true`, `setMulticastLoopback(true)`, `setMulticastTTL(2)`.
-- **Fan-Out Dispatch:** When `socket.on('audio-stream-chunk', (buf))` is triggered by a broadcaster, the server forwards `buf` once via `udpMulticastSocket.send(buf, 0, buf.length, MULTICAST_PORT, MULTICAST_ADDR)` for $O(1)$ LAN broadcast.
+- **Fan-Out Dispatch:** When enabled and `socket.on('audio-stream-chunk', (buf))` is triggered by a broadcaster, the server forwards `buf` once via `udpMulticastSocket.send(buf, 0, buf.length, MULTICAST_PORT, MULTICAST_ADDR)` for $O(1)$ LAN broadcast. When disabled the send site is a no-op (guarded on the null socket).
 
 ### 8.2 Hardware-Native Daemon WebSocket Schema (`ws://127.0.0.1:3001`)
 The Rust background daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/)) communicates with the Web/Desktop UI over a local WebSocket using the following JSON command schema:
