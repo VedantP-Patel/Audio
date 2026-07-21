@@ -134,6 +134,8 @@ export interface InitOutput {
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;
     readonly dspkernel_set_write_idx: (a: number, b: number) => void;
     readonly dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
+    readonly ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
+    readonly ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_new: () => number;
     readonly ebur128loudnessmeter_process_sample: (a: number, b: number, c: number) => void;
@@ -147,8 +149,6 @@ export interface InitOutput {
     readonly spectraldenoiser_new: () => number;
     readonly spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
     readonly spectraldenoiser_set_threshold: (a: number, b: number) => void;
-    readonly ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
-    readonly ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
     readonly stereosample_new: (a: number, b: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

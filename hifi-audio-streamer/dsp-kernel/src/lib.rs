@@ -42,7 +42,17 @@ pub struct DspKernel {
     /// Kalman DLL Jitter tracking
     sigma_rtt_ms: f32,
     dynamic_headroom_ms: f32,
+    /// 4x true-peak oversampler: polyphase FIR coeffs (4 phases x TP_TAPS), history, and write idx.
+    tp_coeffs: Vec<f32>,
+    tp_hist_l: [f32; TP_TAPS],
+    tp_hist_r: [f32; TP_TAPS],
+    tp_hist_idx: usize,
 }
+
+/// Taps per polyphase branch of the 4x true-peak oversampler.
+const TP_TAPS: usize = 12;
+/// Oversampling factor for inter-sample peak detection (ITU-R BS.1770-4 uses >= 4x).
+const TP_PHASES: usize = 4;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl DspKernel {
@@ -65,9 +75,50 @@ impl DspKernel {
             sinc_table: Vec::new(),
             sigma_rtt_ms: 0.5,
             dynamic_headroom_ms: 5.0,
+            tp_coeffs: Vec::new(),
+            tp_hist_l: [0.0; TP_TAPS],
+            tp_hist_r: [0.0; TP_TAPS],
+            tp_hist_idx: 0,
         };
         kernel.init_sinc_table(64, 128);
+        kernel.init_true_peak_table();
         kernel
+    }
+
+    /// Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
+    /// (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
+    /// `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
+    /// three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
+    fn init_true_peak_table(&mut self) {
+        let total = TP_PHASES * TP_TAPS;
+        self.tp_coeffs = vec![0.0; total];
+        let half = (TP_TAPS as f32) / 2.0;
+        for p in 0..TP_PHASES {
+            let frac = (p as f32) / (TP_PHASES as f32);
+            let mut sum = 0.0;
+            for t in 0..TP_TAPS {
+                // Sample position of tap t relative to the interpolation point.
+                let x = (t as f32) - half + 1.0 - frac;
+                let w = if x.abs() < 1e-6 {
+                    1.0
+                } else {
+                    let pi_x = core::f32::consts::PI * x;
+                    let sinc = pi_x.sin() / pi_x;
+                    // Hann window over the tap span.
+                    let n = (x + half) / (TP_TAPS as f32);
+                    let window = 0.5 - 0.5 * (2.0 * core::f32::consts::PI * n).cos();
+                    sinc * window
+                };
+                self.tp_coeffs[p * TP_TAPS + t] = w;
+                sum += w;
+            }
+            // Normalize each phase to unity DC gain so a full-scale DC input maps to full scale.
+            if sum.abs() > 1e-6 {
+                for t in 0..TP_TAPS {
+                    self.tp_coeffs[p * TP_TAPS + t] /= sum;
+                }
+            }
+        }
     }
 
     /// Pre-computes 64-tap Blackman-Harris windowed sinc filter table for Studio HiFi polyphase resampler.
@@ -236,27 +287,49 @@ impl DspKernel {
         (sum_l, sum_r)
     }
 
-    /// 4x Oversampling True-Peak / Inter-Sample Peak (ISP) Detector and Lookahead Limiter.
-    fn process_true_peak_and_limiter(&mut self, l: f32, r: f32) -> (f32, f32) {
-        // Evaluate inter-sample peak using 4x polyphase midpoint estimation
-        let abs_l = l.abs();
-        let abs_r = r.abs();
-        let isp_l = abs_l * 1.05; // Inter-sample headroom guard estimate
-        let isp_r = abs_r * 1.05;
+    /// Evaluate the true inter-sample peak of one channel by 4x polyphase oversampling.
+    /// Pushes the new sample into the per-channel history ring, then reconstructs the
+    /// `TP_PHASES` sub-sample points via the polyphase FIR and returns max(|y|) across them.
+    #[inline(always)]
+    fn true_peak_channel(hist: &mut [f32; TP_TAPS], hist_idx: usize, coeffs: &[f32], sample: f32) -> f32 {
+        hist[hist_idx] = sample;
+        let mut peak = 0.0f32;
+        for p in 0..TP_PHASES {
+            let base = p * TP_TAPS;
+            let mut acc = 0.0f32;
+            for t in 0..TP_TAPS {
+                // Newest sample sits at hist_idx; walk backwards in time for older taps.
+                let h = hist[(hist_idx + TP_TAPS - t) % TP_TAPS];
+                acc += h * coeffs[base + t];
+            }
+            let a = acc.abs();
+            if a > peak { peak = a; }
+        }
+        peak
+    }
 
+    /// 4x Oversampling True-Peak / Inter-Sample Peak (ISP) Detector and Lookahead Limiter.
+    /// Reports genuine dBTP (ITU-R BS.1770-4 style) and limits against the reconstructed ISP so
+    /// inter-sample overshoots that exceed the ceiling on a real DAC are caught — while signals
+    /// whose ISP stays under the ceiling pass through at unity gain (bit-perfect).
+    fn process_true_peak_and_limiter(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.tp_hist_idx = (self.tp_hist_idx + 1) % TP_TAPS;
+        let isp_l = Self::true_peak_channel(&mut self.tp_hist_l, self.tp_hist_idx, &self.tp_coeffs, l);
+        let isp_r = Self::true_peak_channel(&mut self.tp_hist_r, self.tp_hist_idx, &self.tp_coeffs, r);
+
+        // Peak-hold with slow release for the dBTP meter.
         if isp_l > self.true_peak_l { self.true_peak_l = isp_l; }
         else { self.true_peak_l = self.true_peak_l * 0.9995 + isp_l * 0.0005; }
-
         if isp_r > self.true_peak_r { self.true_peak_r = isp_r; }
         else { self.true_peak_r = self.true_peak_r * 0.9995 + isp_r * 0.0005; }
 
-        // Limit on the TRUE sample peak (not the +5% metering estimate) with a ceiling just
-        // under 0dBFS, so lossless audio already at/below 0dBFS passes through untouched.
-        let max_peak = abs_l.max(abs_r);
+        // Limit against the reconstructed inter-sample peak, not just the discrete sample, with a
+        // ceiling just under 0 dBFS. Content whose ISP is already below the ceiling is untouched.
+        let isp_peak = isp_l.max(isp_r);
         let ceiling = 0.995; // -0.04 dBFS digital limiter ceiling
 
-        if max_peak * self.limiter_gain > ceiling {
-            self.limiter_gain = ceiling / max_peak.max(1e-6);
+        if isp_peak * self.limiter_gain > ceiling {
+            self.limiter_gain = ceiling / isp_peak.max(1e-6);
         } else {
             self.limiter_gain = (self.limiter_gain + 0.0001).min(1.0);
         }

@@ -25,6 +25,8 @@ export const dspkernel_process_batch_playback: (a: number, b: number, c: number,
 export const dspkernel_set_read_idx: (a: number, b: number) => void;
 export const dspkernel_set_write_idx: (a: number, b: number) => void;
 export const dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
+export const ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
+export const ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
 export const ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
 export const ebur128loudnessmeter_new: () => number;
 export const ebur128loudnessmeter_process_sample: (a: number, b: number, c: number) => void;
@@ -38,8 +40,6 @@ export const roomcorrectionfilter_set_enabled: (a: number, b: number) => void;
 export const spectraldenoiser_new: () => number;
 export const spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
 export const spectraldenoiser_set_threshold: (a: number, b: number) => void;
-export const ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
-export const ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
 export const stereosample_new: (a: number, b: number) => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

@@ -155,7 +155,11 @@
 - The root `.gitignore` was UTF-16 encoded and therefore unparseable by git, so build output (`target/`, `target_clean/`, `node_modules/`) and the private TLS key were being committed. Rewrote it as UTF-8 with rules for `*.pem`/`*.key`/`.env`; untracked ~5.4k artifact files (tracked count 5519 → 66).
 - The exposed `key.pem` was rotated with mkcert (public-key fingerprint changed), invalidating the leaked key. The mkcert root CA was unchanged, so previously-trusting devices need no re-install.
 
+### 6.7 True-Peak (ISP) Detector — Real 4x Oversampling — **COMPLETED**
+- `process_true_peak_and_limiter` previously used a fixed `abs * 1.05` placeholder (a constant +0.42 dB regardless of waveform). It now performs genuine 4x polyphase oversampling (ITU-R BS.1770-4 style): a Hann-windowed sinc prototype decomposed into 4 phases × 12 taps reconstructs the three inter-sample points per channel, and the limiter acts on the reconstructed inter-sample peak.
+- Verified by `tests/true_peak_isp.test.js`: a DC input reports ~0 dB overshoot (0.002 dB measured), while an fs/4 square shows the classic ~+3 dB inter-sample overshoot (2.968 dB measured) — behavior the old placeholder could not produce (it gave +0.42 dB for both).
+
 ### 6.5 Known Follow-Ups (not yet done)
 - `ipJoinTracker` map in `server.js` grows unbounded per unique IP (slow leak) — needs TTL sweep.
 - UDP multicast in `server.js` sends on every chunk regardless of subscribers and is unencrypted on the LAN — should be gated behind an opt-in + subscriber check, and is the natural home for per-room E2EE.
-- The true-peak "4x oversampling ISP detector" (`process_true_peak_and_limiter`) is currently `abs * 1.05`, not true oversampled ISP — either implement real 4x upsampling or correct the claim.
+- `hifi-streamer-daemon` uses `Mutex<AudioRingBuffer>` accessed inside the real-time cpal callback — a lock-free SPSC ring would remove the (uncontended but non-zero) blocking risk on the audio thread.
