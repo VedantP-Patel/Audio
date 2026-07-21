@@ -1,5 +1,73 @@
 /* @ts-self-types="./dsp-kernel.d.ts" */
 
+export class AudioCrypto {
+    static __wrap(ptr) {
+        const obj = Object.create(AudioCrypto.prototype);
+        obj.__wbg_ptr = ptr;
+        AudioCryptoFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        AudioCryptoFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_audiocrypto_free(ptr, 0);
+    }
+    /**
+     * Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
+     * fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
+     * @param {Uint8Array} packet
+     * @returns {Uint8Array | undefined}
+     */
+    decrypt_frame(packet) {
+        const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.audiocrypto_decrypt_frame(this.__wbg_ptr, ptr0, len0);
+        let v2;
+        if (ret[0] !== 0) {
+            v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v2;
+    }
+    /**
+     * Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
+     * The 8-byte counter prefix is authenticated as associated data so it cannot be
+     * tampered with in transit. Returns None only on the (practically impossible) AEAD error.
+     * @param {Uint8Array} plaintext
+     * @returns {Uint8Array | undefined}
+     */
+    encrypt_frame(plaintext) {
+        const ptr0 = passArray8ToWasm0(plaintext, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.audiocrypto_encrypt_frame(this.__wbg_ptr, ptr0, len0);
+        let v2;
+        if (ret[0] !== 0) {
+            v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v2;
+    }
+    /**
+     * Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
+     * (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
+     * return `Option`.)
+     * @param {Uint8Array} key_bytes
+     * @returns {AudioCrypto | undefined}
+     */
+    static from_key(key_bytes) {
+        const ptr0 = passArray8ToWasm0(key_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.audiocrypto_from_key(ptr0, len0);
+        return ret === 0 ? undefined : AudioCrypto.__wrap(ret);
+    }
+}
+if (Symbol.dispose) AudioCrypto.prototype[Symbol.dispose] = AudioCrypto.prototype.free;
+
 /**
  * Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
  */
@@ -396,6 +464,9 @@ function __wbg_get_imports() {
     };
 }
 
+const AudioCryptoFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_audiocrypto_free(ptr, 1));
 const DspKernelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_dspkernel_free(ptr, 1));
@@ -438,6 +509,13 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passArrayF32ToWasm0(arg, malloc) {

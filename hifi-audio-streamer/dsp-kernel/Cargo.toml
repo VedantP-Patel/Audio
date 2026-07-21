@@ -7,7 +7,14 @@ description = "High-Fidelity Wasm SIMD Audio DSP Kernel for HiFi Audiophile & Es
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["e2ee"]
+# Per-room end-to-end encryption (ChaCha20-Poly1305). On by default; disable with
+# --no-default-features to drop the crypto dependency and shrink the bundle.
+e2ee = ["dep:chacha20poly1305"]
+
 [dependencies]
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"], optional = true }
 wasm-bindgen = "0.2"
 
 [profile.release]

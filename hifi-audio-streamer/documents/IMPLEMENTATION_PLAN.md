@@ -167,5 +167,14 @@
 - **`ipJoinTracker` leak:** the per-IP join rate-limit map in `server.js` grew unbounded as unique IPs connected. Added a 120s `setInterval` sweep (`.unref()`) that evicts records older than their window.
 - **Multicast gating:** UDP multicast fan-out is now opt-in via `ENABLE_UDP_MULTICAST=true` (default **off**). It previously ran unconditionally, sending unencrypted PCM to the whole subnet on every audio chunk even when no multicast listener existed — both a passive-eavesdrop exposure on the LAN and pure per-chunk overhead. Browser receivers use WebRTC/Socket.IO, not this socket, so the default-off path costs them nothing.
 
+### 6.10 Per-Room End-to-End Encryption (E2EE — ChaCha20-Poly1305 AEAD) — **COMPLETED**
+- Added `AudioCrypto` to [dsp-kernel/src/lib.rs](file:///d:/Audio/hifi-audio-streamer/dsp-kernel/src/lib.rs) behind the `e2ee` Cargo feature (on by default; disable with `--no-default-features` to drop the `chacha20poly1305` dependency and shrink the bundle).
+- **Key derivation:** the 256-bit room key lives in the browser URL fragment (`#key=<base64>`), which browsers never send to the server. The relay therefore only ever sees ciphertext.
+- **Nonce discipline:** 96-bit nonce = `[0u8; 4] || counter_le64`, strictly monotonic per-sender. The encryptor owns the counter and never reuses it; the decryptor rejects any counter ≤ the last accepted (replay/reorder protection).
+- **Wire format:** `encrypt_frame` outputs `counter_le64 (8 B) || ciphertext + Poly1305 tag (16 B)`. The 8-byte counter prefix is bound as Associated Data so it cannot be tampered with in transit.
+- **Test suite:** [tests/e2ee_crypto.test.mjs](file:///d:/Audio/hifi-audio-streamer/tests/e2ee_crypto.test.mjs) — 6 tests covering round-trip fidelity, ciphertext-≠-plaintext, tag-flip rejection, wrong-key rejection, replay/reorder rejection, and malformed-input safety. All pass.
+- **Build integration:** `scripts/build-wasm.js` emits `.mjs` copy of the wasm-bindgen glue so ESM test imports work without a bundler (`dsp-kernel.mjs`).
+
 ### 6.5 Known Follow-Ups (not yet done)
-- Per-room end-to-end encryption (E2EE): audio is plaintext on the LAN (Socket.IO relay and, when enabled, UDP multicast). A `#key=` URL-fragment scheme + Wasm-side ChaCha20-Poly1305 would close this; it is the natural next security step, especially before enabling multicast.
+- **E2EE integration into the HTML packet path:** `AudioCrypto` is implemented and tested in the Wasm kernel, but `receiver.html`/`broadcaster.html` do not yet call `encrypt_frame`/`decrypt_frame` on the live audio pipeline. Wiring the `#key=` fragment → `AudioCrypto.from_key()` → encrypt-before-send / decrypt-after-receive in the AudioWorklet message handlers is the remaining step.
+- **ISP true-peak claim verification:** the 4x oversampled detector reports plausible dB values, but no independent measurement tool (e.g. dpMeter, Youlean) has cross-validated the numbers yet.

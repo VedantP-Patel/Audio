@@ -12,6 +12,7 @@ Have you ever wanted to listen to your PC's audio on your phone, laptop, or seco
 - **🚫 Zero Compression:** Stream pure **64-bit float IEEE 754 audio** at up to **768 kHz**. No MP3, no AAC, no muddy artifacts—just exact studio pass-through.
 - **⚡ Ultra-Low Latency (`1.5ms – 5ms`):** Built with **WebAssembly (Wasm SIMD)** and **Rust**, audio arrives so fast that you can play competitive esports, watch movies with exact lip-sync, or monitor live DAW mixdowns without feeling any lag.
 - **🌐 Zero-Install for Receivers:** Listen on any phone, tablet, or laptop simply by opening a web page in Chrome, Safari, or Edge. No app store downloads required!
+- **🔐 Per-Room End-to-End Encryption (E2EE):** Optional ChaCha20-Poly1305 AEAD encryption inside the Wasm kernel. The 256-bit room key lives only in the URL fragment (`#key=`), which browsers never send to the server — so the relay only ever sees ciphertext. Monotonic-counter nonces provide replay/reorder protection.
 - 🛡️ **Robust Against File Locks:** The launcher script ([start-hifi-v2.ps1](file:///d:/Audio/hifi-audio-streamer/start-hifi-v2.ps1)) kills any running `hifi-server` / `cargo` process tree **before** it rebuilds, so Cargo can always overwrite the executable in `hifi-server/target/release/` without hitting `os error 32` file locking errors from a still-running instance, Windows Defender, or Search Indexing.
 
 ---
@@ -178,6 +179,9 @@ Standard network sockets hold onto tiny data packets for a couple of millisecond
 
 ### 3. Smart Clock Synchronization (Kalman Filter DLL)
 Your PC clock and your phone clock tick at slightly different speeds. Over time, this drift causes buffer overruns. HiFi Streamer runs a **Kalman Filter Delay-Locked Loop (DLL)** inside WebAssembly that measures microsecond timing drift and gently nudges the playback rate (`rate_ratio`) so your buffers stay crystal clear without pitch distortion.
+
+### 4. Per-Room E2EE (ChaCha20-Poly1305)
+The `AudioCrypto` module in [dsp-kernel](file:///d:/Audio/hifi-audio-streamer/dsp-kernel/src/lib.rs) encrypts audio frames inside the Wasm kernel *before* packetization and decrypts them on the receiver *after* receipt. The relay server only ever sees ciphertext — it cannot read or forge audio. The 256-bit room key travels in the URL fragment (`#key=<base64>`), which browsers never transmit to the server. Nonces are derived from a strictly monotonic per-sender counter, and the decryptor rejects replays and reordered packets. The feature is compiled via the `e2ee` Cargo feature flag (on by default; disable with `--no-default-features` to shrink the bundle).
 
 ---
 

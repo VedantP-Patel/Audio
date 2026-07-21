@@ -1,6 +1,29 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class AudioCrypto {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
+     * fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
+     */
+    decrypt_frame(packet: Uint8Array): Uint8Array | undefined;
+    /**
+     * Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
+     * The 8-byte counter prefix is authenticated as associated data so it cannot be
+     * tampered with in transit. Returns None only on the (practically impossible) AEAD error.
+     */
+    encrypt_frame(plaintext: Uint8Array): Uint8Array | undefined;
+    /**
+     * Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
+     * (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
+     * return `Option`.)
+     */
+    static from_key(key_bytes: Uint8Array): AudioCrypto | undefined;
+}
+
 /**
  * Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
  */
@@ -110,6 +133,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_audiocrypto_free: (a: number, b: number) => void;
     readonly __wbg_dspkernel_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
     readonly __wbg_get_stereosample_l: (a: number) => number;
@@ -120,6 +144,9 @@ export interface InitOutput {
     readonly __wbg_set_stereosample_r: (a: number, b: number) => void;
     readonly __wbg_spectraldenoiser_free: (a: number, b: number) => void;
     readonly __wbg_stereosample_free: (a: number, b: number) => void;
+    readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
+    readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
+    readonly audiocrypto_from_key: (a: number, b: number) => number;
     readonly dspkernel_get_dynamic_headroom_ms: (a: number) => number;
     readonly dspkernel_get_limiter_gain_db: (a: number) => number;
     readonly dspkernel_get_read_idx: (a: number) => number;
@@ -152,6 +179,7 @@ export interface InitOutput {
     readonly stereosample_new: (a: number, b: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

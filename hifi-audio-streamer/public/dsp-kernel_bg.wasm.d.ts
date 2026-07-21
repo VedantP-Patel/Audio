@@ -1,6 +1,7 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_audiocrypto_free: (a: number, b: number) => void;
 export const __wbg_dspkernel_free: (a: number, b: number) => void;
 export const __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
 export const __wbg_get_stereosample_l: (a: number) => number;
@@ -11,6 +12,9 @@ export const __wbg_set_stereosample_l: (a: number, b: number) => void;
 export const __wbg_set_stereosample_r: (a: number, b: number) => void;
 export const __wbg_spectraldenoiser_free: (a: number, b: number) => void;
 export const __wbg_stereosample_free: (a: number, b: number) => void;
+export const audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
+export const audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
+export const audiocrypto_from_key: (a: number, b: number) => number;
 export const dspkernel_get_dynamic_headroom_ms: (a: number) => number;
 export const dspkernel_get_limiter_gain_db: (a: number) => number;
 export const dspkernel_get_read_idx: (a: number) => number;
@@ -43,4 +47,5 @@ export const spectraldenoiser_set_threshold: (a: number, b: number) => void;
 export const stereosample_new: (a: number, b: number) => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_start: () => void;

@@ -60,6 +60,10 @@ console.log('\n[3/4] Mirroring artifacts into src/dsp...');
 fs.mkdirSync(SRC_DSP, { recursive: true });
 cp(path.join(PUBLIC, 'dsp-kernel.wasm'), path.join(SRC_DSP, 'dsp-kernel.wasm'));
 cp(path.join(PUBLIC, 'dsp-kernel.js'), path.join(SRC_DSP, 'dsp-kernel.js'));
+// The wasm-bindgen glue is an ES module, but package.json sets "type": "commonjs", so a
+// bare .js is treated as CJS. Emit an .mjs copy so ESM consumers (e.g. the E2EE test) can
+// import the named exports directly without a bundler.
+cp(path.join(PUBLIC, 'dsp-kernel.js'), path.join(PUBLIC, 'dsp-kernel.mjs'));
 
 // 4) Report sizes.
 console.log('\n[4/4] Done. Bundle sizes:');

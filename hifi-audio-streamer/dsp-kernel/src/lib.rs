@@ -662,3 +662,109 @@ impl SpectralDenoiser {
         }
     }
 }
+
+/// Per-Room End-to-End Encryption (ChaCha20-Poly1305 AEAD).
+///
+/// The 256-bit key is a per-room session secret that lives ONLY on the broadcaster and
+/// receivers (e.g. carried in a `#key=` URL fragment, which browsers never send to the
+/// server). Audio frames are encrypted inside the Wasm kernel before packetization and
+/// decrypted inside the receiver's kernel, so the relay/multicast path only ever sees
+/// ciphertext — the server cannot read or forge audio even though it forwards every packet.
+///
+/// Nonce discipline: ChaCha20-Poly1305 requires a unique 96-bit nonce per (key, message).
+/// We derive the nonce as `[0u8;4] || counter_le64`, where `counter` is a strictly
+/// monotonic per-sender frame counter. Reusing a nonce under the same key is catastrophic
+/// for this cipher, so the encryptor owns the counter and never repeats it; the decryptor
+/// rejects any counter it has already seen or passed (replay / reorder protection).
+#[cfg(feature = "e2ee")]
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Key, Nonce,
+};
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+#[cfg(feature = "e2ee")]
+pub struct AudioCrypto {
+    cipher: ChaCha20Poly1305,
+    /// Next nonce counter to use when encrypting (monotonic, never reused).
+    enc_counter: u64,
+    /// Highest counter accepted when decrypting; frames at/below are rejected as replays.
+    last_seen_counter: u64,
+    have_seen: bool,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+#[cfg(feature = "e2ee")]
+impl AudioCrypto {
+    /// Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
+    /// (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
+    /// return `Option`.)
+    pub fn from_key(key_bytes: &[u8]) -> Option<AudioCrypto> {
+        if key_bytes.len() != 32 {
+            return None;
+        }
+        let key = Key::try_from(key_bytes).ok()?;
+        Some(AudioCrypto {
+            cipher: ChaCha20Poly1305::new(&key),
+            enc_counter: 0,
+            last_seen_counter: 0,
+            have_seen: false,
+        })
+    }
+
+    #[inline]
+    fn nonce_from_counter(counter: u64) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[4..12].copy_from_slice(&counter.to_le_bytes());
+        n
+    }
+
+    /// Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
+    /// The 8-byte counter prefix is authenticated as associated data so it cannot be
+    /// tampered with in transit. Returns None only on the (practically impossible) AEAD error.
+    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let counter = self.enc_counter;
+        let nonce_bytes = Self::nonce_from_counter(counter);
+        let nonce = Nonce::from(nonce_bytes);
+        let aad = counter.to_le_bytes();
+        let ct = self
+            .cipher
+            .encrypt(&nonce, Payload { msg: plaintext, aad: &aad })
+            .ok()?;
+        // Advance the counter only after a successful encrypt so a failure never burns a nonce.
+        self.enc_counter = self.enc_counter.wrapping_add(1);
+
+        let mut out = Vec::with_capacity(8 + ct.len());
+        out.extend_from_slice(&aad);
+        out.extend_from_slice(&ct);
+        Some(out)
+    }
+
+    /// Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
+    /// fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
+    pub fn decrypt_frame(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        if packet.len() < 8 {
+            return None;
+        }
+        let mut cbuf = [0u8; 8];
+        cbuf.copy_from_slice(&packet[0..8]);
+        let counter = u64::from_le_bytes(cbuf);
+
+        // Reject replays / reorders: the counter must strictly advance.
+        if self.have_seen && counter <= self.last_seen_counter {
+            return None;
+        }
+
+        let nonce_bytes = Self::nonce_from_counter(counter);
+        let nonce = Nonce::from(nonce_bytes);
+        let pt = self
+            .cipher
+            .decrypt(&nonce, Payload { msg: &packet[8..], aad: &cbuf })
+            .ok()?;
+
+        // Only advance the replay window after successful authentication.
+        self.last_seen_counter = counter;
+        self.have_seen = true;
+        Some(pt)
+    }
+}
