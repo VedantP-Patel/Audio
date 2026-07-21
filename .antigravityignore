@@ -1,0 +1,14 @@
+# ignore files
+
+**/node_modules
+**/target
+**/.git
+**/.DS_Store
+**/Cargo.lock
+**/npm-debug.log
+**/.gitattributes
+**/.gitignore
+**/.gitignore_global
+**/.gitmodules
+**/.hgignore
+**/.DS_Store

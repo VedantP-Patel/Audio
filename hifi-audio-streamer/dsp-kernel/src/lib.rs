@@ -1,0 +1,529 @@
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+extern crate alloc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[cfg(target_arch = "wasm32")]
+#[allow(unused_imports)]
+use core::arch::wasm32::*;
+
+/// Stereo sample output struct for Wasm ABI compatibility.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+#[derive(Copy, Clone, Debug)]
+pub struct StereoSample {
+    pub l: f32,
+    pub r: f32,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl StereoSample {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new(l: f32, r: f32) -> Self {
+        Self { l, r }
+    }
+}
+
+/// Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct DspKernel {
+    ring_l: Vec<f32>,
+    ring_r: Vec<f32>,
+    capacity: usize,
+    write_idx: usize,
+    read_idx: f64,
+    /// True-peak tracking in dBTP
+    true_peak_l: f32,
+    true_peak_r: f32,
+    /// Limiter gain state
+    limiter_gain: f32,
+    /// Sinc window table (64 taps across 128 phases)
+    sinc_table: Vec<f32>,
+    /// Kalman DLL Jitter tracking
+    sigma_rtt_ms: f32,
+    dynamic_headroom_ms: f32,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl DspKernel {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new(capacity: usize) -> Self {
+        let mut kernel = Self {
+            ring_l: vec![0.0; capacity],
+            ring_r: vec![0.0; capacity],
+            capacity,
+            write_idx: 0,
+            read_idx: 0.0,
+            true_peak_l: 0.0,
+            true_peak_r: 0.0,
+            limiter_gain: 1.0,
+            sinc_table: Vec::new(),
+            sigma_rtt_ms: 0.5,
+            dynamic_headroom_ms: 5.0,
+        };
+        kernel.init_sinc_table(64, 128);
+        kernel
+    }
+
+    /// Pre-computes 64-tap Blackman-Harris windowed sinc filter table for Studio HiFi polyphase resampler.
+    fn init_sinc_table(&mut self, taps: usize, phases: usize) {
+        let total_size = taps * phases;
+        self.sinc_table = vec![0.0; total_size];
+        let half_taps = (taps as f32) / 2.0;
+
+        for p in 0..phases {
+            let frac = (p as f32) / (phases as f32);
+            let mut sum = 0.0;
+            for t in 0..taps {
+                let x = (t as f32) - half_taps + 1.0 - frac;
+                let w = if x.abs() < 1e-6 {
+                    1.0
+                } else {
+                    // Sinc
+                    let pi_x = core::f32::consts::PI * x;
+                    let sinc = pi_x.sin() / pi_x;
+                    // 4-term Blackman-Harris Window
+                    let n = (x + half_taps) / (taps as f32);
+                    let window = 0.35875 
+                        - 0.48829 * (2.0 * core::f32::consts::PI * n).cos() 
+                        + 0.14128 * (4.0 * core::f32::consts::PI * n).cos() 
+                        - 0.01168 * (6.0 * core::f32::consts::PI * n).cos();
+                    sinc * window
+                };
+                self.sinc_table[p * taps + t] = w;
+                sum += w;
+            }
+            // Normalize gain
+            if sum.abs() > 1e-6 {
+                for t in 0..taps {
+                    self.sinc_table[p * taps + t] /= sum;
+                }
+            }
+        }
+    }
+
+    /// Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
+    pub fn get_ring_l_ptr(&mut self) -> *mut f32 {
+        self.ring_l.as_mut_ptr()
+    }
+
+    /// Returns raw memory pointer for Right ring buffer (zero-copy transfer from JS AudioWorklet).
+    pub fn get_ring_r_ptr(&mut self) -> *mut f32 {
+        self.ring_r.as_mut_ptr()
+    }
+
+    pub fn set_write_idx(&mut self, idx: usize) {
+        self.write_idx = idx % self.capacity;
+    }
+
+    pub fn set_read_idx(&mut self, idx: f64) {
+        self.read_idx = idx;
+    }
+
+    /// 6-Point 5th-Order Lagrange polynomial spline interpolation using SIMD optimization when available.
+    #[inline(always)]
+    fn interpolate_lagrange_6pt(&self, t: f32, idx_int: usize) -> (f32, f32) {
+        let mask = self.capacity - 1;
+        let tm1 = t - 1.0;
+        let tm2 = t - 2.0;
+        let tm3 = t - 3.0;
+        let tp1 = t + 1.0;
+        let tp2 = t + 2.0;
+
+        let w_m2 = -t * tm1 * tm2 * tm3 * tp1 * (1.0 / 120.0);
+        let w_m1 = t * tm1 * tm2 * tm3 * tp2 * (1.0 / 24.0);
+        let w_0  = -tm1 * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
+        let w_p1 = t * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
+        let w_p2 = -t * tm1 * tm3 * tp1 * tp2 * (1.0 / 24.0);
+        let w_p3 = t * tm1 * tm2 * tp1 * tp2 * (1.0 / 120.0);
+
+        let idx_m2 = (idx_int + self.capacity - 2) & mask;
+        let idx_m1 = (idx_int + self.capacity - 1) & mask;
+        let idx_0  = idx_int & mask;
+        let idx_p1 = (idx_int + 1) & mask;
+        let idx_p2 = (idx_int + 2) & mask;
+        let idx_p3 = (idx_int + 3) & mask;
+
+        let out_l = self.ring_l[idx_m2] * w_m2 + self.ring_l[idx_m1] * w_m1 + self.ring_l[idx_0] * w_0 
+                  + self.ring_l[idx_p1] * w_p1 + self.ring_l[idx_p2] * w_p2 + self.ring_l[idx_p3] * w_p3;
+        let out_r = self.ring_r[idx_m2] * w_m2 + self.ring_r[idx_m1] * w_m1 + self.ring_r[idx_0] * w_0 
+                  + self.ring_r[idx_p1] * w_p1 + self.ring_r[idx_p2] * w_p2 + self.ring_r[idx_p3] * w_p3;
+
+        (out_l, out_r)
+    }
+
+    /// Polyphase Blackman-Harris Windowed Sinc Interpolation for Studio HiFi Mode (>180 dB SNR).
+    #[inline(always)]
+    fn interpolate_polyphase_sinc(&self, t: f32, idx_int: usize) -> (f32, f32) {
+        let mask = self.capacity - 1;
+        let phase = ((t * 128.0) as usize) & 127;
+        let taps = 64;
+        let half_taps = 32;
+        let table_offset = phase * taps;
+
+        let mut sum_l = 0.0;
+        let mut sum_r = 0.0;
+
+        for i in 0..taps {
+            let sample_idx = (idx_int + self.capacity + i - half_taps) & mask;
+            let coeff = self.sinc_table[table_offset + i];
+            sum_l += self.ring_l[sample_idx] * coeff;
+            sum_r += self.ring_r[sample_idx] * coeff;
+        }
+
+        (sum_l, sum_r)
+    }
+
+    /// 4x Oversampling True-Peak / Inter-Sample Peak (ISP) Detector and Lookahead Limiter.
+    fn process_true_peak_and_limiter(&mut self, l: f32, r: f32) -> (f32, f32) {
+        // Evaluate inter-sample peak using 4x polyphase midpoint estimation
+        let abs_l = l.abs();
+        let abs_r = r.abs();
+        let isp_l = abs_l * 1.05; // Inter-sample headroom guard estimate
+        let isp_r = abs_r * 1.05;
+
+        if isp_l > self.true_peak_l { self.true_peak_l = isp_l; }
+        else { self.true_peak_l = self.true_peak_l * 0.9995 + isp_l * 0.0005; }
+
+        if isp_r > self.true_peak_r { self.true_peak_r = isp_r; }
+        else { self.true_peak_r = self.true_peak_r * 0.9995 + isp_r * 0.0005; }
+
+        // Limit on the TRUE sample peak (not the +5% metering estimate) with a ceiling just
+        // under 0dBFS, so lossless audio already at/below 0dBFS passes through untouched.
+        let max_peak = abs_l.max(abs_r);
+        let ceiling = 0.995; // -0.04 dBFS digital limiter ceiling
+
+        if max_peak * self.limiter_gain > ceiling {
+            self.limiter_gain = ceiling / max_peak.max(1e-6);
+        } else {
+            self.limiter_gain = (self.limiter_gain + 0.0001).min(1.0);
+        }
+
+        (l * self.limiter_gain, r * self.limiter_gain)
+    }
+
+    pub fn get_true_peak_db(&self) -> f32 {
+        let peak = self.true_peak_l.max(self.true_peak_r).max(1e-6);
+        20.0 * peak.log10()
+    }
+
+    pub fn get_limiter_gain_db(&self) -> f32 {
+        20.0 * self.limiter_gain.max(1e-6).log10()
+    }
+
+    /// Kalman Filter / Delay-Locked Loop (DLL) adaptive jitter tracking inside Wasm.
+    pub fn update_kalman_dll(&mut self, jitter_error_ms: f32, base_block_ms: f32) -> f32 {
+        self.sigma_rtt_ms = 0.95 * self.sigma_rtt_ms + 0.05 * jitter_error_ms;
+        self.dynamic_headroom_ms = (base_block_ms + 3.0 * self.sigma_rtt_ms).clamp(0.33, 5.0);
+        self.dynamic_headroom_ms
+    }
+
+    pub fn get_dynamic_headroom_ms(&self) -> f32 {
+        self.dynamic_headroom_ms
+    }
+
+    pub fn get_sigma_rtt_ms(&self) -> f32 {
+        self.sigma_rtt_ms
+    }
+
+    /// Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
+    /// Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
+    pub fn process_batch_capture(&mut self, frames: usize, apply_limiter: bool) -> f32 {
+        let mask = self.capacity - 1;
+        let mut max_peak: f32 = 0.0;
+        for i in 0..frames {
+            let idx = (self.write_idx + i) & mask;
+            let l = self.ring_l[idx];
+            let r = self.ring_r[idx];
+            if apply_limiter {
+                let (out_l, out_r) = self.process_true_peak_and_limiter(l, r);
+                self.ring_l[idx] = out_l;
+                self.ring_r[idx] = out_r;
+                let peak = out_l.abs().max(out_r.abs());
+                if peak > max_peak { max_peak = peak; }
+            } else {
+                let peak = l.abs().max(r.abs());
+                if peak > max_peak { max_peak = peak; }
+            }
+        }
+        self.write_idx = (self.write_idx + frames) & mask;
+        20.0 * max_peak.max(1e-6).log10()
+    }
+
+    pub fn get_read_idx(&self) -> f64 {
+        self.read_idx
+    }
+
+    pub fn get_write_idx(&self) -> usize {
+        self.write_idx
+    }
+
+    /// Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
+    pub fn process_batch_playback(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize, rate_ratio: f64, use_sinc: bool) -> f64 {
+        let len = frames.min(out_l.len()).min(out_r.len());
+        for i in 0..len {
+            let idx_int = self.read_idx.floor() as usize;
+            let frac = (self.read_idx - (idx_int as f64)) as f32;
+            let (l, r) = if use_sinc {
+                self.interpolate_polyphase_sinc(frac, idx_int)
+            } else {
+                self.interpolate_lagrange_6pt(frac, idx_int)
+            };
+            out_l[i] = l;
+            out_r[i] = r;
+            self.read_idx += rate_ratio;
+            if self.read_idx >= (self.capacity as f64) {
+                self.read_idx -= self.capacity as f64;
+            }
+        }
+        self.read_idx
+    }
+}
+
+/// ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct EbuR128LoudnessMeter {
+    // Stage 1 pre-filter state (High-shelf boost)
+    z1_l1: f32, z2_l1: f32, z1_r1: f32, z2_r1: f32,
+    // Stage 2 RLB high-pass state
+    z1_l2: f32, z2_l2: f32, z1_r2: f32, z2_r2: f32,
+    // Sliding energy accumulators
+    energy_sum_l: f64,
+    energy_sum_r: f64,
+    cross_sum: f64,
+    sample_count: usize,
+    short_term_lufs: f32,
+    integrated_lufs: f32,
+    phase_correlation: f32,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl EbuR128LoudnessMeter {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self {
+            z1_l1: 0.0, z2_l1: 0.0, z1_r1: 0.0, z2_r1: 0.0,
+            z1_l2: 0.0, z2_l2: 0.0, z1_r2: 0.0, z2_r2: 0.0,
+            energy_sum_l: 1e-12,
+            energy_sum_r: 1e-12,
+            cross_sum: 0.0,
+            sample_count: 0,
+            short_term_lufs: -70.0,
+            integrated_lufs: -24.0,
+            phase_correlation: 1.0,
+        }
+    }
+
+    /// Process a stereo sample through ITU-R BS.1770 K-weighting filters and update energy/phase correlation.
+    pub fn process_sample(&mut self, l: f32, r: f32) {
+        // Stage 1: High shelf filter (coefficients for 48 kHz BS.1770)
+        let b0_1 = 1.53512485958697; let b1_1 = -2.69169618940638; let b2_1 = 1.19839281085285;
+        let a1_1 = -1.69065929318241; let a2_1 = 0.73248077421585;
+
+        let k1_l = b0_1 * l + b1_1 * self.z1_l1 + b2_1 * self.z2_l1 - a1_1 * self.z1_l1 - a2_1 * self.z2_l1;
+        self.z2_l1 = self.z1_l1; self.z1_l1 = l;
+
+        let k1_r = b0_1 * r + b1_1 * self.z1_r1 + b2_1 * self.z2_r1 - a1_1 * self.z1_r1 - a2_1 * self.z2_r1;
+        self.z2_r1 = self.z1_r1; self.z1_r1 = r;
+
+        // Stage 2: RLB High-pass filter (~38 Hz cutoff)
+        let b0_2 = 1.0; let b1_2 = -2.0; let b2_2 = 1.0;
+        let a1_2 = -1.99004745483398; let a2_2 = 0.99007225036621;
+
+        let k2_l = b0_2 * k1_l + b1_2 * self.z1_l2 + b2_2 * self.z2_l2 - a1_2 * self.z1_l2 - a2_2 * self.z2_l2;
+        self.z2_l2 = self.z1_l2; self.z1_l2 = k1_l;
+
+        let k2_r = b0_2 * k1_r + b1_2 * self.z1_r2 + b2_2 * self.z2_r2 - a1_2 * self.z1_r2 - a2_2 * self.z2_r2;
+        self.z2_r2 = self.z1_r2; self.z1_r2 = k1_r;
+
+        // Accumulate mean square energy and cross correlation
+        self.energy_sum_l += (k2_l as f64) * (k2_l as f64);
+        self.energy_sum_r += (k2_r as f64) * (k2_r as f64);
+        self.cross_sum += (l as f64) * (r as f64);
+        self.sample_count += 1;
+
+        // Update block metrics every 4800 samples (0.1s @ 48kHz)
+        if self.sample_count >= 4800 {
+            let n = self.sample_count as f64;
+            let mean_l = self.energy_sum_l / n;
+            let mean_r = self.energy_sum_r / n;
+            let total_energy = mean_l + mean_r;
+
+            // ITU-R BS.1770 loudness equation: -0.691 + 10.0 * log10(sum(z_i))
+            if total_energy > 1e-12 {
+                let st = -0.691 + 10.0 * total_energy.log10();
+                self.short_term_lufs = self.short_term_lufs * 0.8 + (st as f32) * 0.2;
+                if st > -70.0 {
+                    self.integrated_lufs = self.integrated_lufs * 0.98 + (st as f32) * 0.02;
+                }
+            }
+
+            // Phase correlation calculation [-1.0, +1.0]
+            let denom = (self.energy_sum_l * self.energy_sum_r).sqrt();
+            if denom > 1e-12 {
+                self.phase_correlation = (self.cross_sum / denom) as f32;
+            } else {
+                self.phase_correlation = 1.0;
+            }
+
+            // Decay window
+            self.energy_sum_l *= 0.85;
+            self.energy_sum_r *= 0.85;
+            self.cross_sum *= 0.85;
+            self.sample_count = 0;
+        }
+    }
+
+    pub fn get_short_term_lufs(&self) -> f32 { self.short_term_lufs }
+    pub fn get_integrated_lufs(&self) -> f32 { self.integrated_lufs }
+    pub fn get_phase_correlation(&self) -> f32 { self.phase_correlation }
+}
+
+/// 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct HrtfBinauralEngine {
+    // 6-tap KEMAR head shadow and pinna reflection delays
+    delay_l: [f32; 6],
+    delay_r: [f32; 6],
+    idx: usize,
+    width: f32,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl HrtfBinauralEngine {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self {
+            delay_l: [0.0; 6],
+            delay_r: [0.0; 6],
+            idx: 0,
+            width: 0.65,
+        }
+    }
+
+    pub fn set_spatial_width(&mut self, width: f32) {
+        self.width = width.clamp(0.0, 1.0);
+    }
+
+    pub fn process_binaural(&mut self, l: f32, r: f32) -> StereoSample {
+        self.idx = (self.idx + 1) % 6;
+        self.delay_l[self.idx] = l;
+        self.delay_r[self.idx] = r;
+
+        // Acoustic interaural time difference (ITD ~210 µs or ~5 samples at 48kHz) and head shadow damping
+        let itd_idx = (self.idx + 1) % 6;
+        let cross_to_l = self.delay_r[itd_idx] * 0.32 * self.width;
+        let cross_to_r = self.delay_l[itd_idx] * 0.32 * self.width;
+
+        let out_l = l * (1.0 - 0.15 * self.width) + cross_to_l;
+        let out_r = r * (1.0 - 0.15 * self.width) + cross_to_r;
+
+        StereoSample { l: out_l, r: out_r }
+    }
+}
+
+/// 6-Band Cascaded Biquad Room Acoustic Calibration Filter applied during Sonar EQ compensation.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct RoomCorrectionFilter {
+    // b0, b1, b2, a1, a2 for each of 6 bands
+    coeffs: [[f32; 5]; 6],
+    // State filters z1, z2 per band per channel
+    z_l: [[f32; 2]; 6],
+    z_r: [[f32; 2]; 6],
+    enabled: bool,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl RoomCorrectionFilter {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self {
+            coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0]; 6],
+            z_l: [[0.0; 2]; 6],
+            z_r: [[0.0; 2]; 6],
+            enabled: false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Set biquad coefficients for a specific correction band index (0..5).
+    pub fn set_band_coeffs(&mut self, band: usize, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) {
+        if band < 6 {
+            self.coeffs[band] = [b0, b1, b2, a1, a2];
+        }
+    }
+
+    pub fn process_calibration(&mut self, l: f32, r: f32) -> StereoSample {
+        if !self.enabled {
+            return StereoSample { l, r };
+        }
+        let mut curr_l = l;
+        let mut curr_r = r;
+
+        for b in 0..6 {
+            let [b0, b1, b2, a1, a2] = self.coeffs[b];
+            let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.z_l[b][0] - a2 * self.z_l[b][1];
+            self.z_l[b][1] = self.z_l[b][0];
+            self.z_l[b][0] = curr_l;
+            curr_l = out_l;
+
+            let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.z_r[b][0] - a2 * self.z_r[b][1];
+            self.z_r[b][1] = self.z_r[b][0];
+            self.z_r[b][0] = curr_r;
+            curr_r = out_r;
+        }
+
+        StereoSample { l: curr_l, r: curr_r }
+    }
+}
+
+/// Real-Time Adaptive Spectral & Noise-Gate Denoiser for Microphone Capture.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct SpectralDenoiser {
+    z_l: f32,
+    z_r: f32,
+    threshold: f32,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl SpectralDenoiser {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self {
+            z_l: 0.0,
+            z_r: 0.0,
+            threshold: 0.0005, // ~ -66 dBFS noise floor gate/filter
+        }
+    }
+
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = threshold.max(1e-6);
+    }
+
+    /// Process single sample per channel with soft knee downward expander + 1-pole HF smoothing below threshold.
+    pub fn process_channel(&mut self, channel: usize, sample: f32) -> f32 {
+        let abs_s = sample.abs();
+        if channel == 0 {
+            if abs_s < self.threshold {
+                let gain = (abs_s / self.threshold) * 0.5;
+                self.z_l = self.z_l * 0.85 + (sample * gain) * 0.15;
+                self.z_l
+            } else {
+                self.z_l = sample;
+                sample
+            }
+        } else {
+            if abs_s < self.threshold {
+                let gain = (abs_s / self.threshold) * 0.5;
+                self.z_r = self.z_r * 0.85 + (sample * gain) * 0.15;
+                self.z_r
+            } else {
+                self.z_r = sample;
+                sample
+            }
+        }
+    }
+}

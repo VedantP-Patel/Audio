@@ -1,0 +1,20 @@
+[package]
+name = "hifi-server"
+version = "5.0.0"
+edition = "2021"
+authors = ["Hi-Fi Audio Engineering Team"]
+description = "High-Performance Zero-Delay Rust Async Server with socket2 tuning, Axum WebSockets, and DSCP QoS"
+
+[dependencies]
+tokio = { version = "1.38", features = ["full"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower-http = { version = "0.5", features = ["fs", "cors", "set-header"] }
+socket2 = { version = "0.5", features = ["all"] }
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+env_logger = "0.11"
+http = "1.1"
+uuid = { version = "1.8", features = ["v4"] }
+rand = "0.8"

@@ -1,0 +1,558 @@
+/* @ts-self-types="./dsp-kernel.d.ts" */
+
+/**
+ * Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
+ */
+export class DspKernel {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DspKernelFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_dspkernel_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get_dynamic_headroom_ms() {
+        const ret = wasm.dspkernel_get_dynamic_headroom_ms(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_limiter_gain_db() {
+        const ret = wasm.dspkernel_get_limiter_gain_db(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_read_idx() {
+        const ret = wasm.dspkernel_get_read_idx(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
+     * @returns {number}
+     */
+    get_ring_l_ptr() {
+        const ret = wasm.dspkernel_get_ring_l_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Returns raw memory pointer for Right ring buffer (zero-copy transfer from JS AudioWorklet).
+     * @returns {number}
+     */
+    get_ring_r_ptr() {
+        const ret = wasm.dspkernel_get_ring_r_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get_sigma_rtt_ms() {
+        const ret = wasm.dspkernel_get_sigma_rtt_ms(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_true_peak_db() {
+        const ret = wasm.dspkernel_get_true_peak_db(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_write_idx() {
+        const ret = wasm.dspkernel_get_write_idx(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} capacity
+     */
+    constructor(capacity) {
+        const ret = wasm.dspkernel_new(capacity);
+        this.__wbg_ptr = ret;
+        DspKernelFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
+     * Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
+     * @param {number} frames
+     * @param {boolean} apply_limiter
+     * @returns {number}
+     */
+    process_batch_capture(frames, apply_limiter) {
+        const ret = wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter);
+        return ret;
+    }
+    /**
+     * Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
+     * @param {Float32Array} out_l
+     * @param {Float32Array} out_r
+     * @param {number} frames
+     * @param {number} rate_ratio
+     * @param {boolean} use_sinc
+     * @returns {number}
+     */
+    process_batch_playback(out_l, out_r, frames, rate_ratio, use_sinc) {
+        var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
+        var len0 = WASM_VECTOR_LEN;
+        var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, out_l, ptr1, len1, out_r, frames, rate_ratio, use_sinc);
+        return ret;
+    }
+    /**
+     * @param {number} idx
+     */
+    set_read_idx(idx) {
+        wasm.dspkernel_set_read_idx(this.__wbg_ptr, idx);
+    }
+    /**
+     * @param {number} idx
+     */
+    set_write_idx(idx) {
+        wasm.dspkernel_set_write_idx(this.__wbg_ptr, idx);
+    }
+    /**
+     * Kalman Filter / Delay-Locked Loop (DLL) adaptive jitter tracking inside Wasm.
+     * @param {number} jitter_error_ms
+     * @param {number} base_block_ms
+     * @returns {number}
+     */
+    update_kalman_dll(jitter_error_ms, base_block_ms) {
+        const ret = wasm.dspkernel_update_kalman_dll(this.__wbg_ptr, jitter_error_ms, base_block_ms);
+        return ret;
+    }
+}
+if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
+
+/**
+ * ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
+ */
+export class EbuR128LoudnessMeter {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        EbuR128LoudnessMeterFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_ebur128loudnessmeter_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get_integrated_lufs() {
+        const ret = wasm.ebur128loudnessmeter_get_integrated_lufs(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_phase_correlation() {
+        const ret = wasm.ebur128loudnessmeter_get_phase_correlation(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get_short_term_lufs() {
+        const ret = wasm.ebur128loudnessmeter_get_short_term_lufs(this.__wbg_ptr);
+        return ret;
+    }
+    constructor() {
+        const ret = wasm.ebur128loudnessmeter_new();
+        this.__wbg_ptr = ret;
+        EbuR128LoudnessMeterFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Process a stereo sample through ITU-R BS.1770 K-weighting filters and update energy/phase correlation.
+     * @param {number} l
+     * @param {number} r
+     */
+    process_sample(l, r) {
+        wasm.ebur128loudnessmeter_process_sample(this.__wbg_ptr, l, r);
+    }
+}
+if (Symbol.dispose) EbuR128LoudnessMeter.prototype[Symbol.dispose] = EbuR128LoudnessMeter.prototype.free;
+
+/**
+ * 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
+ */
+export class HrtfBinauralEngine {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HrtfBinauralEngineFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hrtfbinauralengine_free(ptr, 0);
+    }
+    constructor() {
+        const ret = wasm.hrtfbinauralengine_new();
+        this.__wbg_ptr = ret;
+        HrtfBinauralEngineFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {number} l
+     * @param {number} r
+     * @returns {StereoSample}
+     */
+    process_binaural(l, r) {
+        const ret = wasm.hrtfbinauralengine_process_binaural(this.__wbg_ptr, l, r);
+        return StereoSample.__wrap(ret);
+    }
+    /**
+     * @param {number} width
+     */
+    set_spatial_width(width) {
+        wasm.hrtfbinauralengine_set_spatial_width(this.__wbg_ptr, width);
+    }
+}
+if (Symbol.dispose) HrtfBinauralEngine.prototype[Symbol.dispose] = HrtfBinauralEngine.prototype.free;
+
+/**
+ * 6-Band Cascaded Biquad Room Acoustic Calibration Filter applied during Sonar EQ compensation.
+ */
+export class RoomCorrectionFilter {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        RoomCorrectionFilterFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_roomcorrectionfilter_free(ptr, 0);
+    }
+    constructor() {
+        const ret = wasm.roomcorrectionfilter_new();
+        this.__wbg_ptr = ret;
+        RoomCorrectionFilterFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {number} l
+     * @param {number} r
+     * @returns {StereoSample}
+     */
+    process_calibration(l, r) {
+        const ret = wasm.roomcorrectionfilter_process_calibration(this.__wbg_ptr, l, r);
+        return StereoSample.__wrap(ret);
+    }
+    /**
+     * Set biquad coefficients for a specific correction band index (0..5).
+     * @param {number} band
+     * @param {number} b0
+     * @param {number} b1
+     * @param {number} b2
+     * @param {number} a1
+     * @param {number} a2
+     */
+    set_band_coeffs(band, b0, b1, b2, a1, a2) {
+        wasm.roomcorrectionfilter_set_band_coeffs(this.__wbg_ptr, band, b0, b1, b2, a1, a2);
+    }
+    /**
+     * @param {boolean} enabled
+     */
+    set_enabled(enabled) {
+        wasm.roomcorrectionfilter_set_enabled(this.__wbg_ptr, enabled);
+    }
+}
+if (Symbol.dispose) RoomCorrectionFilter.prototype[Symbol.dispose] = RoomCorrectionFilter.prototype.free;
+
+/**
+ * Real-Time Adaptive Spectral & Noise-Gate Denoiser for Microphone Capture.
+ */
+export class SpectralDenoiser {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        SpectralDenoiserFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_spectraldenoiser_free(ptr, 0);
+    }
+    constructor() {
+        const ret = wasm.spectraldenoiser_new();
+        this.__wbg_ptr = ret;
+        SpectralDenoiserFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Process single sample per channel with soft knee downward expander + 1-pole HF smoothing below threshold.
+     * @param {number} channel
+     * @param {number} sample
+     * @returns {number}
+     */
+    process_channel(channel, sample) {
+        const ret = wasm.spectraldenoiser_process_channel(this.__wbg_ptr, channel, sample);
+        return ret;
+    }
+    /**
+     * @param {number} threshold
+     */
+    set_threshold(threshold) {
+        wasm.spectraldenoiser_set_threshold(this.__wbg_ptr, threshold);
+    }
+}
+if (Symbol.dispose) SpectralDenoiser.prototype[Symbol.dispose] = SpectralDenoiser.prototype.free;
+
+/**
+ * Stereo sample output struct for Wasm ABI compatibility.
+ */
+export class StereoSample {
+    static __wrap(ptr) {
+        const obj = Object.create(StereoSample.prototype);
+        obj.__wbg_ptr = ptr;
+        StereoSampleFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        StereoSampleFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_stereosample_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get l() {
+        const ret = wasm.__wbg_get_stereosample_l(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get r() {
+        const ret = wasm.__wbg_get_stereosample_r(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {number} arg0
+     */
+    set l(arg0) {
+        wasm.__wbg_set_stereosample_l(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set r(arg0) {
+        wasm.__wbg_set_stereosample_r(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} l
+     * @param {number} r
+     */
+    constructor(l, r) {
+        const ret = wasm.stereosample_new(l, r);
+        this.__wbg_ptr = ret;
+        StereoSampleFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) StereoSample.prototype[Symbol.dispose] = StereoSample.prototype.free;
+function __wbg_get_imports() {
+    const import0 = {
+        __proto__: null,
+        __wbg___wbindgen_copy_to_typed_array_4db0cbe2cc60dbee: function(arg0, arg1, arg2) {
+            new Uint8Array(arg2.buffer, arg2.byteOffset, arg2.byteLength).set(getArrayU8FromWasm0(arg0, arg1));
+        },
+        __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
+            throw new Error(getStringFromWasm0(arg0, arg1));
+        },
+        __wbindgen_init_externref_table: function() {
+            const table = wasm.__wbindgen_externrefs;
+            const offset = table.grow(4);
+            table.set(0, undefined);
+            table.set(offset + 0, undefined);
+            table.set(offset + 1, null);
+            table.set(offset + 2, true);
+            table.set(offset + 3, false);
+        },
+    };
+    return {
+        __proto__: null,
+        "./dsp-kernel_bg.js": import0,
+    };
+}
+
+const DspKernelFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_dspkernel_free(ptr, 1));
+const EbuR128LoudnessMeterFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_ebur128loudnessmeter_free(ptr, 1));
+const HrtfBinauralEngineFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_hrtfbinauralengine_free(ptr, 1));
+const RoomCorrectionFilterFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_roomcorrectionfilter_free(ptr, 1));
+const SpectralDenoiserFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_spectraldenoiser_free(ptr, 1));
+const StereoSampleFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_stereosample_free(ptr, 1));
+
+function getArrayU8FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+}
+
+let cachedFloat32ArrayMemory0 = null;
+function getFloat32ArrayMemory0() {
+    if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) {
+        cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
+    }
+    return cachedFloat32ArrayMemory0;
+}
+
+function getStringFromWasm0(ptr, len) {
+    return decodeText(ptr >>> 0, len);
+}
+
+let cachedUint8ArrayMemory0 = null;
+function getUint8ArrayMemory0() {
+    if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
+        cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
+    }
+    return cachedUint8ArrayMemory0;
+}
+
+function passArrayF32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getFloat32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
+cachedTextDecoder.decode();
+const MAX_SAFARI_DECODE_BYTES = 2146435072;
+let numBytesDecoded = 0;
+function decodeText(ptr, len) {
+    numBytesDecoded += len;
+    if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
+        cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
+        cachedTextDecoder.decode();
+        numBytesDecoded = len;
+    }
+    return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
+}
+
+let WASM_VECTOR_LEN = 0;
+
+let wasmModule, wasmInstance, wasm;
+function __wbg_finalize_init(instance, module) {
+    wasmInstance = instance;
+    wasm = instance.exports;
+    wasmModule = module;
+    cachedFloat32ArrayMemory0 = null;
+    cachedUint8ArrayMemory0 = null;
+    wasm.__wbindgen_start();
+    return wasm;
+}
+
+async function __wbg_load(module, imports) {
+    if (typeof Response === 'function' && module instanceof Response) {
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+            try {
+                return await WebAssembly.instantiateStreaming(module, imports);
+            } catch (e) {
+                const validResponse = module.ok && expectedResponseType(module.type);
+
+                if (validResponse && module.headers.get('Content-Type') !== 'application/wasm') {
+                    console.warn("`WebAssembly.instantiateStreaming` failed because your server does not serve Wasm with `application/wasm` MIME type. Falling back to `WebAssembly.instantiate` which is slower. Original error:\n", e);
+
+                } else { throw e; }
+            }
+        }
+
+        const bytes = await module.arrayBuffer();
+        return await WebAssembly.instantiate(bytes, imports);
+    } else {
+        const instance = await WebAssembly.instantiate(module, imports);
+
+        if (instance instanceof WebAssembly.Instance) {
+            return { instance, module };
+        } else {
+            return instance;
+        }
+    }
+
+    function expectedResponseType(type) {
+        switch (type) {
+            case 'basic': case 'cors': case 'default': return true;
+        }
+        return false;
+    }
+}
+
+function initSync(module) {
+    if (wasm !== undefined) return wasm;
+
+
+    if (module !== undefined) {
+        if (Object.getPrototypeOf(module) === Object.prototype) {
+            ({module} = module)
+        } else {
+            console.warn('using deprecated parameters for `initSync()`; pass a single object instead')
+        }
+    }
+
+    const imports = __wbg_get_imports();
+    if (!(module instanceof WebAssembly.Module)) {
+        module = new WebAssembly.Module(module);
+    }
+    const instance = new WebAssembly.Instance(module, imports);
+    return __wbg_finalize_init(instance, module);
+}
+
+async function __wbg_init(module_or_path) {
+    if (wasm !== undefined) return wasm;
+
+
+    if (module_or_path !== undefined) {
+        if (Object.getPrototypeOf(module_or_path) === Object.prototype) {
+            ({module_or_path} = module_or_path)
+        } else {
+            console.warn('using deprecated parameters for the initialization function; pass a single object instead')
+        }
+    }
+
+    if (module_or_path === undefined) {
+        module_or_path = new URL('dsp-kernel_bg.wasm', import.meta.url);
+    }
+    const imports = __wbg_get_imports();
+
+    if (typeof module_or_path === 'string' || (typeof Request === 'function' && module_or_path instanceof Request) || (typeof URL === 'function' && module_or_path instanceof URL)) {
+        module_or_path = fetch(module_or_path);
+    }
+
+    const { instance, module } = await __wbg_load(await module_or_path, imports);
+
+    return __wbg_finalize_init(instance, module);
+}
+
+export { initSync, __wbg_init as default };
