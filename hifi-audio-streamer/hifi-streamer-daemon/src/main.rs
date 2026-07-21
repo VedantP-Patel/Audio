@@ -12,14 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
 mod win_rt {
+    // Rust edition 2024 requires `extern` blocks to be marked `unsafe`.
     #[link(name = "winmm")]
-    extern "system" {
+    unsafe extern "system" {
         pub fn timeBeginPeriod(uPeriod: u32) -> u32;
         pub fn timeEndPeriod(uPeriod: u32) -> u32;
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         pub fn GetCurrentThread() -> *mut core::ffi::c_void;
         pub fn SetThreadPriority(hThread: *mut core::ffi::c_void, nPriority: i32) -> i32;
     }

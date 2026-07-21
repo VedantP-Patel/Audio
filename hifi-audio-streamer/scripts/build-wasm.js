@@ -36,17 +36,24 @@ run('wasm-bindgen', [
 // wasm-bindgen emits public/dsp-kernel_bg.wasm (base). Canonical name kept for compatibility.
 cp(path.join(PUBLIC, 'dsp-kernel_bg.wasm'), path.join(PUBLIC, 'dsp-kernel.wasm'));
 
-// 2) SIMD build — separate target dir so it doesn't clobber the base artifacts.
-console.log('\n[2/4] Building SIMD (+simd128) kernel...');
-run('cargo', [...CARGO_ARGS, '--target-dir', 'dsp-kernel/target/simd'],
-    { RUSTFLAGS: '-C target-feature=+simd128' });
-// Run wasm-bindgen on the SIMD wasm into a temp name, then keep only its _bg.wasm.
-run('wasm-bindgen', [
-    '--target', 'web', '--out-dir', path.join('public', '.simd-tmp'), '--out-name', 'dsp-kernel',
-    'dsp-kernel/target/simd/wasm32-unknown-unknown/release/dsp_kernel.wasm',
-]);
-cp(path.join(PUBLIC, '.simd-tmp', 'dsp-kernel_bg.wasm'), path.join(PUBLIC, 'dsp-kernel.simd.wasm'));
-fs.rmSync(path.join(PUBLIC, '.simd-tmp'), { recursive: true, force: true });
+// Build a feature-flagged variant into its own target dir, run wasm-bindgen, and
+// keep only its _bg.wasm under the given public output name.
+const buildVariant = (label, targetSub, rustflags, outName) => {
+    console.log(`\n  building ${label} bundle (${outName})...`);
+    run('cargo', [...CARGO_ARGS, '--target-dir', `dsp-kernel/target/${targetSub}`], { RUSTFLAGS: rustflags });
+    const tmp = path.join('public', `.${targetSub}-tmp`);
+    run('wasm-bindgen', [
+        '--target', 'web', '--out-dir', tmp, '--out-name', 'dsp-kernel',
+        `dsp-kernel/target/${targetSub}/wasm32-unknown-unknown/release/dsp_kernel.wasm`,
+    ]);
+    cp(path.join(ROOT, tmp, 'dsp-kernel_bg.wasm'), path.join(PUBLIC, outName));
+    fs.rmSync(path.join(ROOT, tmp), { recursive: true, force: true });
+};
+
+// 2) SIMD (+simd128) and Relaxed SIMD (+simd128,+relaxed-simd, FMA fusion) bundles.
+console.log('\n[2/4] Building SIMD variants...');
+buildVariant('SIMD', 'simd', '-C target-feature=+simd128', 'dsp-kernel.simd.wasm');
+buildVariant('Relaxed SIMD', 'relaxed', '-C target-feature=+simd128,+relaxed-simd', 'dsp-kernel.relaxed.wasm');
 
 // 3) Mirror into src/dsp for the Node test harness (which imports the glue directly).
 console.log('\n[3/4] Mirroring artifacts into src/dsp...');
@@ -56,7 +63,7 @@ cp(path.join(PUBLIC, 'dsp-kernel.js'), path.join(SRC_DSP, 'dsp-kernel.js'));
 
 // 4) Report sizes.
 console.log('\n[4/4] Done. Bundle sizes:');
-for (const f of ['dsp-kernel.wasm', 'dsp-kernel.simd.wasm']) {
+for (const f of ['dsp-kernel.wasm', 'dsp-kernel.simd.wasm', 'dsp-kernel.relaxed.wasm']) {
     const p = path.join(PUBLIC, f);
     if (fs.existsSync(p)) console.log(`  ${f}: ${(fs.statSync(p).size / 1024).toFixed(1)} KiB`);
 }

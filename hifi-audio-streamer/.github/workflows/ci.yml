@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Node tests + Wasm build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hifi-audio-streamer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust (wasm target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.126
+
+      - name: Install npm dependencies
+        run: npm ci || npm install
+
+      - name: Build Wasm bundles (scalar + simd128 + relaxed-simd)
+        run: npm run build:wasm
+
+      - name: Verify SIMD bundle actually emitted SIMD opcodes
+        run: |
+          node -e '
+            const fs = require("fs");
+            const count = p => { const b = fs.readFileSync(p); let n = 0; for (let i=0;i<b.length;i++) if (b[i]===0xFD) n++; return n; };
+            const base = count("public/dsp-kernel.wasm");
+            const simd = count("public/dsp-kernel.simd.wasm");
+            console.log("0xFD prefix bytes -> base:", base, "simd:", simd);
+            if (simd <= base) { console.error("FAIL: simd bundle has no more SIMD opcodes than base"); process.exit(1); }
+            console.log("OK: simd bundle is vectorized");
+          '
+
+      - name: Run test suite
+        run: npm test
+
+  rust-check:
+    name: Rust check (server + daemon)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hifi-audio-streamer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: cargo check (wasm no_std kernel)
+        run: cargo check --manifest-path dsp-kernel/Cargo.toml --target wasm32-unknown-unknown --release
+
+      - name: cargo check (hifi-server)
+        run: cargo check --manifest-path hifi-server/Cargo.toml --release
+
+      - name: cargo check (hifi-streamer-daemon)
+        run: cargo check --manifest-path hifi-streamer-daemon/Cargo.toml --release

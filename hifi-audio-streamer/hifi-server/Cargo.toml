@@ -1,7 +1,7 @@
 [package]
 name = "hifi-server"
 version = "5.0.0"
-edition = "2021"
+edition = "2024"
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "High-Performance Zero-Delay Rust Async Server with socket2 tuning, Axum WebSockets, and DSCP QoS"
 

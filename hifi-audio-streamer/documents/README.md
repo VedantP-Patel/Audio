@@ -164,11 +164,12 @@ graph TD
 ### 1. WebAssembly SIMD Audio Kernel ([dsp-kernel.wasm](file:///d:/Audio/hifi-audio-streamer/public/dsp-kernel.wasm))
 In normal web apps, JavaScript occasionally pauses for a few milliseconds to clean up memory ("Garbage Collection"), causing tiny audio pops or crackles. We rewrote the entire audio processing engine in **Rust and WebAssembly**. The browser runs our audio calculations inside raw, high-speed linear memory without ever pausing or stuttering.
 
-**Real SIMD, with a dual-bundle fallback (v5.0.0):** the 64-tap polyphase sinc inner loop — the hottest playback path — is vectorized with genuine Wasm `f32x4` instructions (4 samples per instruction). The build produces **two** byte-swappable modules that share one JS glue:
-- `dsp-kernel.simd.wasm` — compiled with `+simd128`, used on modern browsers.
+**Real SIMD, with a triple-bundle fallback (v5.0.0):** the 64-tap polyphase sinc inner loop — the hottest playback path — is vectorized with genuine Wasm `f32x4` instructions (4 samples per instruction). The build produces **three** byte-swappable modules that share one JS glue:
+- `dsp-kernel.relaxed.wasm` — `+simd128,+relaxed-simd`, fuses multiply-add into a single hardware FMA (`f32x4_relaxed_madd`) on engines that support it.
+- `dsp-kernel.simd.wasm` — `+simd128`, strict IEEE, used on modern browsers without relaxed-SIMD.
 - `dsp-kernel.wasm` — scalar baseline, used everywhere else.
 
-The receiver and broadcaster feature-detect SIMD support at runtime (`WebAssembly.validate` on an `f32x4` probe) and fetch whichever module the engine can run — no manual configuration, and the scalar path is bit-for-bit identical in behavior.
+The receiver and broadcaster feature-detect support at runtime (`WebAssembly.validate` on `f32x4` / `f32x4.relaxed_madd` probes) and fetch the fastest module the engine can run, via a safe fallback chain **relaxed → simd → scalar** — a false negative only costs a little speed, never correctness.
 
 ### 2. High-Priority Rust Networking (`TCP_NODELAY` & `DSCP 0xB8`)
 Standard network sockets hold onto tiny data packets for a couple of milliseconds to group them together (Nagle's algorithm). Our **Rust Server ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/))** disables this delay instantly (`TCP_NODELAY = true`) and tags the UDP multicast socket with **Expedited Forwarding Voice Priority (`DSCP 0xB8`)**, telling your Wi-Fi router to send audio packets ahead of web downloads and video streams.
@@ -211,7 +212,7 @@ If you are modifying the codebase or compiling from scratch, here are all the es
 | `cargo run --release --manifest-path hifi-streamer-daemon/Cargo.toml` | Compiles and starts the native low-latency **`cpal` Companion Daemon** (32-sample buffer, `ws://127.0.0.1:3001`). *(WASAPI Exclusive bypass is planned, not yet implemented — see Option 3 note.)* (config: [hifi-streamer-daemon/Cargo.toml](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/Cargo.toml)) |
 | `node server.js` | Starts the standard high-speed Node.js / Express signaling and streaming server. (source: [server.js](file:///d:/Audio/hifi-audio-streamer/server.js)) |
 | `npm test` | Runs the full **8-suite verification test harness** across 24-bit PCM math, Wasm SIMD parity, FEC recovery, EBU R128 LUFS metering, and Wasm All-In exports. |
-| `npm run build:wasm` | Runs [scripts/build-wasm.js](file:///d:/Audio/hifi-audio-streamer/scripts/build-wasm.js), which recompiles [dsp-kernel/src/lib.rs](file:///d:/Audio/hifi-audio-streamer/dsp-kernel/src/lib.rs) (Rust **edition 2024**) into **two** bundles: the scalar `dsp-kernel.wasm` and the `+simd128` `dsp-kernel.simd.wasm`, sharing one wasm-bindgen JS glue. |
+| `npm run build:wasm` | Runs [scripts/build-wasm.js](file:///d:/Audio/hifi-audio-streamer/scripts/build-wasm.js), which recompiles [dsp-kernel/src/lib.rs](file:///d:/Audio/hifi-audio-streamer/dsp-kernel/src/lib.rs) (Rust **edition 2024**) into **three** bundles sharing one wasm-bindgen JS glue: scalar `dsp-kernel.wasm`, `+simd128` `dsp-kernel.simd.wasm`, and `+relaxed-simd` `dsp-kernel.relaxed.wasm`. |
 
 ---
 

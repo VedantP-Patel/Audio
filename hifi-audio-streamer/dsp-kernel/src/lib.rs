@@ -195,8 +195,20 @@ impl DspKernel {
                         let c = v128_load(coeffs.as_ptr().add(i) as *const v128);
                         let l = v128_load(sl.as_ptr().add(i) as *const v128);
                         let r = v128_load(sr.as_ptr().add(i) as *const v128);
-                        acc_l = f32x4_add(acc_l, f32x4_mul(l, c));
-                        acc_r = f32x4_add(acc_r, f32x4_mul(r, c));
+                        // When built with +relaxed-simd, fuse multiply-add into a single
+                        // hardware FMA (f32x4_relaxed_madd) — one rounding step instead of
+                        // two, and fewer instructions. The strict +simd128 bundle keeps the
+                        // IEEE mul-then-add so its output is bit-reproducible across engines.
+                        #[cfg(target_feature = "relaxed-simd")]
+                        {
+                            acc_l = f32x4_relaxed_madd(l, c, acc_l);
+                            acc_r = f32x4_relaxed_madd(r, c, acc_r);
+                        }
+                        #[cfg(not(target_feature = "relaxed-simd"))]
+                        {
+                            acc_l = f32x4_add(acc_l, f32x4_mul(l, c));
+                            acc_r = f32x4_add(acc_r, f32x4_mul(r, c));
+                        }
                     }
                     i += 4;
                 }
