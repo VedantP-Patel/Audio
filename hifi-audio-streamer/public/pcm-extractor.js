@@ -32,12 +32,17 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         this.errorL_1 = 0; this.errorL_2 = 0;
         this.errorR_1 = 0; this.errorR_2 = 0;
         this.lcgState = 0x12345678;
-        this.prevRawPayload = null;
+        this.prevRawPayload1 = null;
+        this.prevRawPayload2 = null;
 
-        // Option D: Lock-Free SharedArrayBuffer zero-copy IPC
+        // Option D: Lock-Free SharedArrayBuffer zero-copy IPC with Cache-Aligned indices
         this.sharedBuffer = null;
         this.sharedPointers = null;
         this.sharedPayload = null;
+        this.idxWriteHead = 0;
+        this.idxReadTail = 1;
+        this.idxSeqNum = 2;
+        this.idxByteLen = 3;
 
         // SQ: The spectral denoiser is a noise gate meant ONLY for microphone capture.
         // It must NEVER run on the lossless music/system-audio path — below its threshold it
@@ -64,8 +69,14 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             }
             if (event.data && event.data.type === 'INIT_SHARED_BUFFER' && event.data.sharedBuffer) {
                 this.sharedBuffer = event.data.sharedBuffer;
-                this.sharedPointers = new Int32Array(this.sharedBuffer, 0, 4); // [packetCount, readTail, seqNum, byteLength]
-                this.sharedPayload = new Uint8Array(this.sharedBuffer, 16);
+                const headerInt32Count = this.sharedBuffer.byteLength >= (256 + 1024) ? 64 : 4;
+                const payloadOffset = headerInt32Count * 4;
+                this.sharedPointers = new Int32Array(this.sharedBuffer, 0, headerInt32Count);
+                this.sharedPayload = new Uint8Array(this.sharedBuffer, payloadOffset);
+                this.idxWriteHead = 0;
+                this.idxReadTail = headerInt32Count === 64 ? 16 : 1;
+                this.idxSeqNum = headerInt32Count === 64 ? 32 : 2;
+                this.idxByteLen = headerInt32Count === 64 ? 48 : 3;
                 return;
             }
             if (event.data && (event.data.command === 'network-stats' || typeof event.data.burstLossRate !== 'undefined' || typeof event.data.rtt !== 'undefined' || typeof event.data.jitter !== 'undefined' || event.data.stats)) {
@@ -218,48 +229,77 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
     sendAudioPacket(tag, payloadBytes, writePayloadCallback) {
         const isInstant = this.profile === 'instant' || this.profile === 'zero';
         const isEsports = isInstant || this.profile === 'esports' || this.profile === 'ultra-fast';
-        const useFec = isEsports || this.fecEnabled === true || this.adaptiveFecLevel > 1 || this.fec_target_redundancy > 1;
-        const hasPrev = useFec && this.prevRawPayload && this.prevRawPayload.byteLength === payloadBytes;
+        const useFec = isEsports || this.fecEnabled === true || this.adaptiveFecLevel > 1 || this.fec_target_redundancy > 1 || this.burstLossRate > 0.01;
+        const hasPrev1 = useFec && this.prevRawPayload1 && this.prevRawPayload1.byteLength === payloadBytes;
+        const hasPrev2 = useFec && (this.adaptiveFecLevel > 1 || this.fec_target_redundancy > 1 || this.burstLossRate > 0.01) && this.prevRawPayload2 && this.prevRawPayload2.byteLength === payloadBytes;
 
-        const totalBytes = 8 + payloadBytes + (hasPrev ? payloadBytes : 0);
+        const headerLen = 16; // 8-byte base header + 8-byte 64-bit microsecond PTP origin timestamp
+        const totalBytes = headerLen + payloadBytes + (hasPrev1 ? payloadBytes : 0) + (hasPrev2 ? payloadBytes : 0);
         const packetBuffer = new ArrayBuffer(totalBytes);
         const headerView = new Uint8Array(packetBuffer, 0, 8);
 
-        this.writeHeader(headerView, tag | (hasPrev ? 0x80 : 0));
+        this.writeHeader(headerView, tag | (hasPrev1 ? 0x80 : 0) | (hasPrev2 ? 0x40 : 0) | 0x20);
 
-        // Write primary payload starting at byte 8
-        writePayloadCallback(packetBuffer, 8);
+        const timeView = new Float64Array(packetBuffer, 8, 1);
+        timeView[0] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + (typeof performance !== 'undefined' && performance.timeOrigin ? performance.timeOrigin : 0);
 
-        const primaryView = new Uint8Array(packetBuffer, 8, payloadBytes);
-        if (hasPrev) {
-            const parityView = new Uint8Array(packetBuffer, 8 + payloadBytes, payloadBytes);
+        // Write primary payload starting at byte 16
+        writePayloadCallback(packetBuffer, 16);
+
+        const primaryView = new Uint8Array(packetBuffer, 16, payloadBytes);
+        if (hasPrev1) {
+            const parityView1 = new Uint8Array(packetBuffer, 16 + payloadBytes, payloadBytes);
             for (let i = 0; i < payloadBytes; i++) {
-                parityView[i] = primaryView[i] ^ this.prevRawPayload[i];
+                parityView1[i] = primaryView[i] ^ this.prevRawPayload1[i];
+            }
+        }
+        if (hasPrev2) {
+            const parityView2 = new Uint8Array(packetBuffer, 16 + (hasPrev1 ? payloadBytes : 0) + payloadBytes, payloadBytes);
+            for (let i = 0; i < payloadBytes; i++) {
+                parityView2[i] = primaryView[i] ^ this.prevRawPayload2[i];
             }
         }
 
-        // Save current primary payload for next packet's parity
+        // Save current primary payload for next packet's parity (sliding window)
         if (useFec) {
-            if (!this.prevRawPayload || this.prevRawPayload.byteLength !== payloadBytes) {
-                this.prevRawPayload = new Uint8Array(payloadBytes);
+            if (!this.prevRawPayload2 || this.prevRawPayload2.byteLength !== payloadBytes) {
+                this.prevRawPayload2 = new Uint8Array(payloadBytes);
             }
-            this.prevRawPayload.set(primaryView);
+            if (this.prevRawPayload1 && this.prevRawPayload1.byteLength === payloadBytes) {
+                this.prevRawPayload2.set(this.prevRawPayload1);
+            }
+            if (!this.prevRawPayload1 || this.prevRawPayload1.byteLength !== payloadBytes) {
+                this.prevRawPayload1 = new Uint8Array(payloadBytes);
+            }
+            this.prevRawPayload1.set(primaryView);
         } else {
-            this.prevRawPayload = null;
+            this.prevRawPayload1 = null;
+            this.prevRawPayload2 = null;
         }
 
-        if (this.sharedBuffer && this.sharedPointers && this.sharedPayload && packetBuffer.byteLength <= this.sharedPayload.length) {
-            // Option D: Lock-free zero-GC write directly into SharedArrayBuffer
-            const packetView = new Uint8Array(packetBuffer);
-            this.sharedPayload.set(packetView);
-            Atomics.store(this.sharedPointers, 2, this.sequenceNumber);
-            Atomics.store(this.sharedPointers, 3, packetBuffer.byteLength);
-            Atomics.add(this.sharedPointers, 0, 1); // increment atomic packet counter
-            this.port.postMessage({ type: 'SHARED_PACKET_READY', length: packetBuffer.byteLength });
-            return;
+        // Option D: Using Lock-Free SharedArrayBuffer Atomics IPC when active, or transferable ArrayBuffer fallback
+        if (this.sharedBuffer && this.sharedPointers && this.sharedPayload) {
+            const ringCapacity = this.sharedPayload.length;
+            const pktBytes = new Uint8Array(packetBuffer);
+            const len = pktBytes.length;
+            if (len <= ringCapacity) {
+                const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
+                const offset = writeHead % ringCapacity;
+                if (offset + len <= ringCapacity) {
+                    this.sharedPayload.set(pktBytes, offset);
+                } else {
+                    const firstPart = ringCapacity - offset;
+                    this.sharedPayload.set(pktBytes.subarray(0, firstPart), offset);
+                    this.sharedPayload.set(pktBytes.subarray(firstPart), 0);
+                }
+                Atomics.store(this.sharedPointers, this.idxSeqNum, this.sequenceNumber);
+                Atomics.store(this.sharedPointers, this.idxByteLen, len);
+                Atomics.store(this.sharedPointers, this.idxWriteHead, writeHead + len);
+                Atomics.notify(this.sharedPointers, this.idxWriteHead, 1);
+            }
+        } else {
+            this.port.postMessage(packetBuffer, [packetBuffer]);
         }
-
-        this.port.postMessage(packetBuffer, [packetBuffer]);
     }
 
     flushBuffer() {

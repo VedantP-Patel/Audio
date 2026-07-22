@@ -9,9 +9,13 @@
 // The browser feature-detects SIMD (see the loaders in receiver.html / broadcaster.html)
 // and fetches whichever module it can run, then hands the bytes to the same glue.
 
-const { execFileSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
+import { execFileSync } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const ROOT = path.resolve(__dirname, '..');
 const KERNEL = path.join(ROOT, 'dsp-kernel');

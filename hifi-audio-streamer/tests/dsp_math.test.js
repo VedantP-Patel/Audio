@@ -1,4 +1,4 @@
-const assert = require('assert');
+import assert from 'assert';
 
 console.log('── Running DSP & Numerical Math Unit Tests ──\n');
 

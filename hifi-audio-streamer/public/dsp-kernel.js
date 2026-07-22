@@ -199,6 +199,22 @@ export class DspKernel {
         const ret = wasm.dspkernel_update_kalman_dll(this.__wbg_ptr, jitter_error_ms, base_block_ms);
         return ret;
     }
+    /**
+     * @param {Uint8Array} primary
+     * @param {Uint8Array} parity
+     * @param {Uint8Array} out
+     * @returns {number}
+     */
+    xor_recover_batch(primary, parity, out) {
+        const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.dspkernel_xor_recover_batch(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, out);
+        return ret >>> 0;
+    }
 }
 if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
 
@@ -439,6 +455,24 @@ export class StereoSample {
     }
 }
 if (Symbol.dispose) StereoSample.prototype[Symbol.dispose] = StereoSample.prototype.free;
+
+/**
+ * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
+ * @param {Uint8Array} primary
+ * @param {Uint8Array} parity
+ * @param {Uint8Array} out
+ * @returns {number}
+ */
+export function simd_xor_recover_batch(primary, parity, out) {
+    const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_malloc);
+    var len2 = WASM_VECTOR_LEN;
+    const ret = wasm.simd_xor_recover_batch(ptr0, len0, ptr1, len1, ptr2, len2, out);
+    return ret >>> 0;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,

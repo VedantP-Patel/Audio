@@ -1,12 +1,12 @@
-const assert = require('assert');
-const {
+import assert from 'assert';
+import {
     FORMAT_TAGS,
     unpackInt24,
     packInt24,
     packSampleRateCode,
     unpackSampleRateCode,
     checkSequenceDiff
-} = require('../public/pcm-formats.js');
+} from '../public/pcm-formats.js';
 
 console.log('── Running PCM Roundtrip Unit Tests ──\n');
 

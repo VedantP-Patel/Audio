@@ -4,6 +4,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod simd_ops;
+
 #[cfg(target_arch = "wasm32")]
 #[allow(unused_imports)]
 use core::arch::wasm32::*;
@@ -179,33 +181,40 @@ impl DspKernel {
     /// 6-Point 5th-Order Lagrange polynomial spline interpolation using SIMD optimization when available.
     #[inline(always)]
     fn interpolate_lagrange_6pt(&self, t: f32, idx_int: usize) -> (f32, f32) {
-        let mask = self.capacity - 1;
-        let tm1 = t - 1.0;
-        let tm2 = t - 2.0;
-        let tm3 = t - 3.0;
-        let tp1 = t + 1.0;
-        let tp2 = t + 2.0;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            return simd_ops::simd_lagrange_6pt(&self.ring_l, &self.ring_r, self.capacity, t, idx_int);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mask = self.capacity - 1;
+            let tm1 = t - 1.0;
+            let tm2 = t - 2.0;
+            let tm3 = t - 3.0;
+            let tp1 = t + 1.0;
+            let tp2 = t + 2.0;
 
-        let w_m2 = -t * tm1 * tm2 * tm3 * tp1 * (1.0 / 120.0);
-        let w_m1 = t * tm1 * tm2 * tm3 * tp2 * (1.0 / 24.0);
-        let w_0  = -tm1 * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
-        let w_p1 = t * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
-        let w_p2 = -t * tm1 * tm3 * tp1 * tp2 * (1.0 / 24.0);
-        let w_p3 = t * tm1 * tm2 * tp1 * tp2 * (1.0 / 120.0);
+            let w_m2 = -t * tm1 * tm2 * tm3 * tp1 * (1.0 / 120.0);
+            let w_m1 = t * tm1 * tm2 * tm3 * tp2 * (1.0 / 24.0);
+            let w_0  = -tm1 * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
+            let w_p1 = t * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
+            let w_p2 = -t * tm1 * tm3 * tp1 * tp2 * (1.0 / 24.0);
+            let w_p3 = t * tm1 * tm2 * tp1 * tp2 * (1.0 / 120.0);
 
-        let idx_m2 = (idx_int + self.capacity - 2) & mask;
-        let idx_m1 = (idx_int + self.capacity - 1) & mask;
-        let idx_0  = idx_int & mask;
-        let idx_p1 = (idx_int + 1) & mask;
-        let idx_p2 = (idx_int + 2) & mask;
-        let idx_p3 = (idx_int + 3) & mask;
+            let idx_m2 = (idx_int + self.capacity - 2) & mask;
+            let idx_m1 = (idx_int + self.capacity - 1) & mask;
+            let idx_0  = idx_int & mask;
+            let idx_p1 = (idx_int + 1) & mask;
+            let idx_p2 = (idx_int + 2) & mask;
+            let idx_p3 = (idx_int + 3) & mask;
 
-        let out_l = self.ring_l[idx_m2] * w_m2 + self.ring_l[idx_m1] * w_m1 + self.ring_l[idx_0] * w_0 
-                  + self.ring_l[idx_p1] * w_p1 + self.ring_l[idx_p2] * w_p2 + self.ring_l[idx_p3] * w_p3;
-        let out_r = self.ring_r[idx_m2] * w_m2 + self.ring_r[idx_m1] * w_m1 + self.ring_r[idx_0] * w_0 
-                  + self.ring_r[idx_p1] * w_p1 + self.ring_r[idx_p2] * w_p2 + self.ring_r[idx_p3] * w_p3;
+            let out_l = self.ring_l[idx_m2] * w_m2 + self.ring_l[idx_m1] * w_m1 + self.ring_l[idx_0] * w_0 
+                      + self.ring_l[idx_p1] * w_p1 + self.ring_l[idx_p2] * w_p2 + self.ring_l[idx_p3] * w_p3;
+            let out_r = self.ring_r[idx_m2] * w_m2 + self.ring_r[idx_m1] * w_m1 + self.ring_r[idx_0] * w_0 
+                      + self.ring_r[idx_p1] * w_p1 + self.ring_r[idx_p2] * w_p2 + self.ring_r[idx_p3] * w_p3;
 
-        (out_l, out_r)
+            (out_l, out_r)
+        }
     }
 
     /// Polyphase Blackman-Harris Windowed Sinc Interpolation for Studio HiFi Mode (>180 dB SNR).
@@ -413,6 +422,27 @@ impl DspKernel {
         }
         self.read_idx
     }
+
+    pub fn xor_recover_batch(&mut self, primary: &[u8], parity: &[u8], out: &mut [u8]) -> usize {
+        simd_xor_recover_batch(primary, parity, out)
+    }
+}
+
+/// SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn simd_xor_recover_batch(primary: &[u8], parity: &[u8], out: &mut [u8]) -> usize {
+    let len = primary.len().min(parity.len()).min(out.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        simd_ops::simd_xor_bytes(&primary[..len], &parity[..len], &mut out[..len]);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for i in 0..len {
+            out[i] = primary[i] ^ parity[i];
+        }
+    }
+    len
 }
 
 /// ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
@@ -610,27 +640,35 @@ impl RoomCorrectionFilter {
         if !self.enabled {
             return StereoSample { l, r };
         }
-        let mut curr_l = l;
-        let mut curr_r = r;
-
-        for b in 0..6 {
-            let [b0, b1, b2, a1, a2] = self.coeffs[b];
-            let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.w_l[b][0] - a2 * self.w_l[b][1];
-            self.z_l[b][1] = self.z_l[b][0];
-            self.z_l[b][0] = curr_l;
-            self.w_l[b][1] = self.w_l[b][0];
-            self.w_l[b][0] = out_l;
-            curr_l = out_l;
-
-            let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.w_r[b][0] - a2 * self.w_r[b][1];
-            self.z_r[b][1] = self.z_r[b][0];
-            self.z_r[b][0] = curr_r;
-            self.w_r[b][1] = self.w_r[b][0];
-            self.w_r[b][0] = out_r;
-            curr_r = out_r;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            let (out_l, out_r) = simd_ops::simd_process_biquad(&self.coeffs, &mut self.z_l, &mut self.z_r, &mut self.w_l, &mut self.w_r, l, r);
+            return StereoSample { l: out_l, r: out_r };
         }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut curr_l = l;
+            let mut curr_r = r;
 
-        StereoSample { l: curr_l, r: curr_r }
+            for b in 0..6 {
+                let [b0, b1, b2, a1, a2] = self.coeffs[b];
+                let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.w_l[b][0] - a2 * self.w_l[b][1];
+                self.z_l[b][1] = self.z_l[b][0];
+                self.z_l[b][0] = curr_l;
+                self.w_l[b][1] = self.w_l[b][0];
+                self.w_l[b][0] = out_l;
+                curr_l = out_l;
+
+                let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.w_r[b][0] - a2 * self.w_r[b][1];
+                self.z_r[b][1] = self.z_r[b][0];
+                self.z_r[b][0] = curr_r;
+                self.w_r[b][1] = self.w_r[b][0];
+                self.w_r[b][0] = out_r;
+                curr_r = out_r;
+            }
+
+            StereoSample { l: curr_l, r: curr_r }
+        }
     }
 }
 

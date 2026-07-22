@@ -1,8 +1,19 @@
-const express = require('express');
-const crypto = require('crypto');
+import express from 'express';
+import crypto from 'crypto';
+import { createServer } from 'http';
+import { Server as SocketIOServer } from 'socket.io';
+import os from 'os';
+import path from 'path';
+import QRCode from 'qrcode';
+import dgram from 'dgram';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const app = express();
-const http = require('http').createServer(app);
-const io = require('socket.io')(http, {
+const http = createServer(app);
+const io = new SocketIOServer(http, {
     maxHttpBufferSize: 1e7,
     pingTimeout: 60000,
     pingInterval: 15000,
@@ -21,9 +32,7 @@ io.engine.on('connection', (rawSocket) => {
     }
 });
 
-const os = require('os');
-const path = require('path');
-const QRCode = require('qrcode');
+
 
 const startTime = Date.now();
 let coarseNow = Date.now();
@@ -51,7 +60,7 @@ const staticOpts = {
 // no multicast receiver exists (the common case — browser receivers use WebRTC/Socket.IO, not
 // this socket). Enable explicitly with ENABLE_UDP_MULTICAST=true when you actually have native
 // multicast listeners and accept the plaintext-on-LAN tradeoff.
-const dgram = require('dgram');
+
 const MULTICAST_ADDR = '239.255.0.1';
 const MULTICAST_PORT = 41234;
 const UDP_MULTICAST_ENABLED = process.env.ENABLE_UDP_MULTICAST === 'true';
@@ -272,6 +281,52 @@ app.get('/api/ice-servers', (req, res) => {
     res.json({ iceServers });
 });
 
+// ── WebTransport / HTTP/3 QUIC Datagram Triplet Redundancy Negotiation ──────
+const webTransportSessions = new Map(); // sessionId -> { pin, socketId, role, lastActive }
+
+app.all('/transport/:pin/:sessionId', async (req, res) => {
+    const { pin, sessionId } = req.params;
+    if (!pin || !sessionId) {
+        return res.status(400).json({ error: 'Missing pin or sessionId' });
+    }
+    webTransportSessions.set(sessionId, {
+        pin,
+        socketId: req.headers['x-socket-id'] || sessionId,
+        role: req.query.role || 'receiver',
+        lastActive: Date.now()
+    });
+    if (req.headers['sec-webtransport-http3-draft'] || req.method === 'CONNECT') {
+        res.setHeader('Sec-WebTransport-Http3-Draft', req.headers['sec-webtransport-http3-draft'] || 'draft02');
+        res.status(200).end();
+    } else {
+        res.status(200).json({
+            status: 'negotiated',
+            transport: 'QUIC Datagram / HTTP/3 WebTransport',
+            pin,
+            sessionId,
+            timestamp: Date.now()
+        });
+    }
+});
+
+app.post('/api/transport-negotiate', express.json(), (req, res) => {
+    const { pin, sessionId, socketId, role } = req.body || {};
+    if (!pin || !sessionId) {
+        return res.status(400).json({ error: 'Missing pin or sessionId' });
+    }
+    webTransportSessions.set(sessionId, {
+        pin,
+        socketId: socketId || sessionId,
+        role: role || 'receiver',
+        lastActive: Date.now()
+    });
+    res.status(200).json({
+        status: 'ok',
+        wtUrl: `/transport/${pin}/${sessionId}`,
+        capabilities: ['QUIC', 'Datagrams', 'TripletRedundancy']
+    });
+});
+
 // ── Socket State ────────────────────────────────────────────────────────────
 const activeBroadcasters = new Set();
 const activeReceivers = new Map();
@@ -453,10 +508,24 @@ io.on('connection', (socket) => {
 
         if (activeReceivers.has(socket.id) && socket.role === 'receiver') {
             const existing = activeReceivers.get(socket.id);
-            const targetBroadcaster = existing.broadcasterId || broadcasterId;
+            const targetBroadcaster = broadcasterId || existing.broadcasterId;
+            existing.pin = pin || existing.pin;
+            existing.broadcasterId = targetBroadcaster;
+            existing.sessionId = sessionId || existing.sessionId;
+            socket.pin = existing.pin;
+            socket.broadcasterId = targetBroadcaster;
+            socket.sessionId = existing.sessionId;
+            socket.join(`room:${targetBroadcaster}`);
+            socket.emit('receiver-registered', {
+                id: socket.id,
+                sessionId: existing.sessionId,
+                connType,
+                broadcasterId: targetBroadcaster,
+                pin: existing.pin
+            });
             io.to(targetBroadcaster).emit('viewer-joined', {
                 viewerId: socket.id,
-                sessionId: existing.sessionId || sessionId,
+                sessionId: existing.sessionId,
                 viewerIp: cleanIp,
                 connType
             });
@@ -655,10 +724,14 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('audio-stream-chunk-targeted', ({ target, chunk }) => {
+    socket.on('audio-stream-chunk-targeted', ({ target, chunk, path }) => {
         if (!checkRateLimit('chunk', 30000)) return;
         if (socket.role === 'broadcaster' && target && chunk) {
-            io.to(target).volatile.emit('audio-stream-chunk-targeted', chunk);
+            if (path) {
+                io.to(target).volatile.emit('audio-stream-chunk-targeted', { chunk, path });
+            } else {
+                io.to(target).volatile.emit('audio-stream-chunk-targeted', chunk);
+            }
         } else if (socket.role !== 'broadcaster') {
             socket.emit('role-error', { message: 'Only a registered broadcaster can emit targeted audio chunks.' });
         }

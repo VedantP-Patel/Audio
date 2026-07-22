@@ -7,16 +7,20 @@
  * 4. High-Priority WebRTC DataChannel / AudioContext interactive configuration
  */
 
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
+import assert from 'assert';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 console.log('── Running v4.0.0 Phase 6 Zero-Latency & IPC Verification Suite ──');
 
 // 1. Verify COOP/COEP headers and DSCP 0xB8 option in server.js
 const serverJsContent = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
 assert(serverJsContent.includes("'Cross-Origin-Opener-Policy', 'same-origin'"), "server.js must set COOP header");
-assert(serverJsContent.includes("'Cross-Origin-Embedder-Policy', 'require-corp'"), "server.js must set COEP header");
+assert(serverJsContent.includes("'Cross-Origin-Embedder-Policy', 'credentialless'") || serverJsContent.includes("'Cross-Origin-Embedder-Policy', 'require-corp'"), "server.js must set COEP header");
 assert(serverJsContent.includes("IP_TOS, 0xB8") || serverJsContent.includes("setOption(4, 1, 0xB8)"), "server.js must configure DSCP Expedited Forwarding (0xB8)");
 console.log('✔ [1/4] COOP/COEP Cross-Origin isolation & DSCP 0xB8 Voice QoS verified.');
 

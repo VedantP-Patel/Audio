@@ -29,6 +29,7 @@ export const dspkernel_process_batch_playback: (a: number, b: number, c: number,
 export const dspkernel_set_read_idx: (a: number, b: number) => void;
 export const dspkernel_set_write_idx: (a: number, b: number) => void;
 export const dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
+export const dspkernel_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => number;
 export const ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
 export const ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
 export const ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
@@ -41,6 +42,7 @@ export const roomcorrectionfilter_new: () => number;
 export const roomcorrectionfilter_process_calibration: (a: number, b: number, c: number) => number;
 export const roomcorrectionfilter_set_band_coeffs: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
 export const roomcorrectionfilter_set_enabled: (a: number, b: number) => void;
+export const simd_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => number;
 export const spectraldenoiser_new: () => number;
 export const spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
 export const spectraldenoiser_set_threshold: (a: number, b: number) => void;

@@ -2741,6 +2741,9 @@
         let statsInterval = null;
         let audioHealthInterval = null;
         let audioTimeoutTimer = null;
+        let handshakeWatchdogTimer = null;
+        let offerWatchdogTimer = null;
+        let handshakeRetryCount = 0;
         let lastAudioReceivedTime = 0;
 
         const canvas = document.getElementById('visualizerCanvas');
@@ -2889,7 +2892,9 @@
                                     fecEnabled: window._fecEnabled !== false,
                                     rtt: rtt || 0,
                                     jitter: jitter || 0,
-                                    packetsLost: packetsLost || 0
+                                    packetsLost: packetsLost || 0,
+                                    hitlessDedup: window._latestHitlessDedup || 0,
+                                    ptpTransitMs: window._latestPtpTransitMs || 0
                                 });
                             }
                             if (!window._profileSuggestionShown && rtt > 0 && rtt < 12 && jitter < 2 && depthMs > 12) {
@@ -2984,6 +2989,7 @@
             if (isReceiving) {
                 setupPeerConnection();
                 socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                startHandshakeWatchdog();
                 if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().then(() => { nextPlayTime = audioCtx.currentTime + LookAheadBuffer; });
             }
         });
@@ -2993,6 +2999,8 @@
         let lastUdpPacketTime = 0;
 
         socket.on('receiver-registered', ({ id, connType, pin, broadcasterId }) => {
+            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
+            handshakeRetryCount = 0;
             const cType = (connType && connType.type) ? connType.type : (typeof connType === 'string' ? connType : 'LAN');
             logEvent('INFO', `Registered with hub via ${cType} (PIN: ${pin || activePin}).`);
             const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = `Ready (${cType} | PIN: ${pin || activePin})`;
@@ -3009,12 +3017,15 @@
             if (isReceiving) {
                 const pt = document.getElementById('readyPillText');
                 if (pt && pt.textContent.includes('INITIALIZING')) pt.textContent = 'SYNC ACTIVE · WAITING FOR AUDIO STREAM...';
+                startOfferWatchdog();
             }
             const errEl = document.getElementById('pinErrorBanner');
             if (errEl) errEl.style.display = 'none';
         });
 
         socket.on('join-error', ({ reason }) => {
+            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
+            if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
             logEvent('ERR', `Join Failed: ${reason}`);
             const errEl = document.getElementById('pinErrorBanner');
             if (errEl) {
@@ -3040,6 +3051,47 @@
         fetch('/api/ice-servers').then(r => r.json()).then(data => {
             if (data && data.iceServers) rtcConfig.iceServers = data.iceServers;
         }).catch(e => console.warn('[WebRTC] Could not fetch dynamic ICE servers:', e));
+
+        function startHandshakeWatchdog() {
+            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
+            handshakeWatchdogTimer = setTimeout(() => {
+                if (!isReceiving) return;
+                handshakeRetryCount++;
+                if (handshakeRetryCount <= 3) {
+                    logEvent('WARN', `Handshake timed out (attempt ${handshakeRetryCount}/3) — reconnecting socket and retrying join...`);
+                    const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = `Retrying sync (${handshakeRetryCount}/3)...`;
+                    if (!socket.connected) socket.connect();
+                    if (peerConnection) setupPeerConnection();
+                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    startHandshakeWatchdog();
+                } else {
+                    logEvent('ERR', 'Signaling connection timed out after multiple retries.');
+                    const errEl = document.getElementById('pinErrorBanner');
+                    if (errEl) {
+                        errEl.textContent = 'Signaling connection timed out. Please verify LAN/Wi-Fi connection and try again.';
+                        errEl.style.display = 'block';
+                    }
+                    disconnectSync();
+                }
+            }, 3500);
+        }
+
+        function startOfferWatchdog() {
+            if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
+            offerWatchdogTimer = setTimeout(() => {
+                if (!isReceiving) return;
+                if (!peerConnection || peerConnection.connectionState !== 'connected') {
+                    if (remotePeerId) {
+                        logEvent('WARN', 'Waiting for SDP offer from Broadcaster — requesting direct offer...');
+                        socket.emit('request-offer', { target: remotePeerId });
+                    } else {
+                        logEvent('WARN', 'Broadcaster not yet identified — re-emitting join-receiver to refresh room membership...');
+                        socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    }
+                    startOfferWatchdog();
+                }
+            }, 4500);
+        }
 
         // Main Visily Button Trigger
         function toggleSyncAction() {
@@ -3079,10 +3131,16 @@
                     setupPeerConnection();
 
                     isReceiving = true;
+                    handshakeRetryCount = 0;
                     updateUIConnectedState(true);
                     logEvent('INFO', 'Initiated WebRTC and Socket.IO handshake with Broadcaster...');
 
+                    if (!socket.connected) {
+                        logEvent('WARN', 'Signaling socket not currently connected — reconnecting now...');
+                        socket.connect();
+                    }
                     socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    startHandshakeWatchdog();
                     startTelemetry();
                     startVisualizer();
                     startAudioHealthCheck();
@@ -3657,6 +3715,20 @@
             try {
                 await audioCtx.audioWorklet.addModule('/pcm-player.js?v=21', { type: 'module' });
                 playerNode = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
+                if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
+                    try {
+                        const sharedBuf = new SharedArrayBuffer(256 + 512 * 1024);
+                        playerNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer: sharedBuf });
+                        window._playerSharedBuffer = sharedBuf;
+                        window._playerSharedPointers = new Int32Array(sharedBuf, 0, 64);
+                        window._playerSharedPayload = new Uint8Array(sharedBuf, 256);
+                    } catch (eSAB) {
+                        console.warn('SharedArrayBuffer init failed on receiver:', eSAB);
+                        window._playerSharedBuffer = null;
+                    }
+                } else {
+                    window._playerSharedBuffer = null;
+                }
 
                 // Catch processor-level crashes that leave the port alive but audio dead
                 playerNode.onprocessorerror = (evt) => {
@@ -3682,10 +3754,18 @@
                     const data = e.data;
                     if (data && data.type === 'telemetry') {
                         if (isReceiving && isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
-                        window._burstLossRate = (data.droppedPackets || 0) / Math.max(1, (data.receivedPackets || 100));
+                        const curDropped = data.droppedPackets || 0;
+                        const curReceived = data.receivedPackets || 1;
+                        const deltaDropped = Math.max(0, curDropped - (window._prevDropped || 0));
+                        const deltaReceived = Math.max(1, curReceived - (window._prevReceived || 0));
+                        window._prevDropped = curDropped;
+                        window._prevReceived = curReceived;
+                        window._burstLossRate = deltaDropped / Math.max(1, deltaReceived + deltaDropped);
                         window._fecEnabled = data.fecEnabled !== false;
                         window._latestDriftPpm = data.realigns || 0;
                         window._latestBufferMs = data.bufferMs || 0;
+                        window._latestHitlessDedup = data.hitlessDedup || 0;
+                        window._latestPtpTransitMs = data.ptpTransitMs || 0;
                         const hwLatMs = audioCtx ? ((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000 : 0;
                         const hwStr = hwLatMs > 0 ? ` (+${hwLatMs.toFixed(1)} ms HW)` : '';
                         const cb = document.getElementById('chipBuffer'); if (cb) cb.textContent = `${data.bufferMs} ms${hwStr}`;
@@ -3730,16 +3810,18 @@
                         if (elDrift) {
                             const ppm = data.realigns || 0;
                             const sign = ppm >= 0 ? '+' : '';
-                            elDrift.textContent = `${sign}${(ppm * 0.005).toFixed(2)} ms (${sign}${ppm} PPM)`;
+                            const ptpStr = data.ptpTransitMs > 0 ? ` / PTP: ${data.ptpTransitMs}ms` : '';
+                            elDrift.textContent = `${sign}${(ppm * 0.005).toFixed(2)} ms (${sign}${ppm} PPM${ptpStr})`;
                         }
                         if (elDspDrift) {
                             const ppmVal = data.realigns || 0;
                             elDspDrift.textContent = `${ppmVal >= 0 ? '+' : ''}${ppmVal} PPM`;
                         }
                         if (elUnder) {
-                            if (totalDrops === 0 && actualTrims === 0) { elUnder.textContent = '• 0 Realigns'; elUnder.style.color = 'var(--green)'; }
-                            else if (data.droppedPackets > 0 || data.outOfOrderPackets > 0) { elUnder.textContent = `• ${data.droppedPackets || 0} Lost / ${data.outOfOrderPackets || 0} Reordered`; elUnder.style.color = '#ef4444'; }
-                            else { elUnder.textContent = `• ${totalDrops} Drops`; elUnder.style.color = '#ef4444'; }
+                            const dedupStr = data.hitlessDedup > 0 ? ` (${data.hitlessDedup} Hitless Dedup)` : '';
+                            if (totalDrops === 0 && actualTrims === 0) { elUnder.textContent = `• 0 Realigns${dedupStr}`; elUnder.style.color = 'var(--green)'; }
+                            else if (data.droppedPackets > 0 || data.outOfOrderPackets > 0) { elUnder.textContent = `• ${data.droppedPackets || 0} Lost / ${data.outOfOrderPackets || 0} Reordered${dedupStr}`; elUnder.style.color = '#ef4444'; }
+                            else { elUnder.textContent = `• ${totalDrops} Drops${dedupStr}`; elUnder.style.color = '#ef4444'; }
                         }
                         if (elTarget) elTarget.textContent = `• ${data.targetMs || 15} ms Target`;
                     }
@@ -3771,8 +3853,11 @@
             lastUdpPacketTime = 0; // P9: reset so TCP fallback isn't blocked on rapid reconnect
             stopKeepAlive(); stopSwPing(); stopAudioHealthCheck();
             if (audioTimeoutTimer) { clearTimeout(audioTimeoutTimer); audioTimeoutTimer = null; }
+            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
+            if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
+            handshakeRetryCount = 0;
             releaseWakeLock(); clearMediaSession();
-            if (playerNode) { try { playerNode.port.postMessage({ command: 'reset' }); playerNode.disconnect(); } catch (e) { } playerNode = null; }
+            if (playerNode) { try { playerNode.port.postMessage({ command: 'reset' }); playerNode.disconnect(); } catch (e) { } playerNode = null; window._playerSharedBuffer = null; }
             if (fallbackScriptNode) { try { fallbackScriptNode.disconnect(); } catch (e) { } fallbackScriptNode = null; }
             if (peerConnection) { peerConnection.close(); peerConnection = null; }
             if (audioCtx) { try { audioCtx.close(); } catch (e) { } audioCtx = null; }
@@ -3901,15 +3986,29 @@
             }
 
             const headerView = new Uint8Array(ab, 0, 8);
-            // Byte 0: bit 7 = FEC-attached flag, bits 0-6 = format tag. Must mask off the FEC
-            // bit or an FEC packet (0x80 | tag) misreads as an unknown format and falls through
-            // to the int16 branch — decoding the payload with the wrong sample size (silence/noise).
-            const hasFec = (headerView[0] & 0x80) !== 0;
-            const formatTag = headerView[0] & 0x7F;
-            // Bytes 1-3: 24-bit little-endian sample rate, written verbatim by the extractor
-            // (pcm-extractor.js writeHeader) — it is the actual Hz value, NOT a value scaled by 10.
+            const hasFec1 = (headerView[0] & 0x80) !== 0;
+            const hasFec2 = (headerView[0] & 0x40) !== 0;
+            const hasPtp = (headerView[0] & 0x20) !== 0;
+            const formatTag = headerView[0] & 0x1F;
+            const headerLen = hasPtp ? 16 : 8;
             const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
             const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
+            if (!window._receiverSeenSeqRing) {
+                window._receiverSeenSeqRing = new Uint32Array(512);
+                window._receiverSeenSeqIdx = 0;
+                window._receiverHitlessDedupCount = 0;
+            }
+            if (sequenceNumber !== 0) {
+                const ring = window._receiverSeenSeqRing;
+                for (let d = 0; d < 512; d++) {
+                    if (ring[d] === sequenceNumber) {
+                        window._receiverHitlessDedupCount++;
+                        return;
+                    }
+                }
+                ring[window._receiverSeenSeqIdx] = sequenceNumber;
+                window._receiverSeenSeqIdx = (window._receiverSeenSeqIdx + 1) & 511;
+            }
             const remoteSampleRate = sampleRateCode;
             if (remoteSampleRate && remoteSampleRate !== activeSampleRate) {
                 const prevRate = activeSampleRate;
@@ -3933,25 +4032,50 @@
                 else if (formatTag === 1) activeFormatText = `• 32-Bit Float Native / ${activeSampleRate}Hz`;
                 else activeFormatText = `• 16-Bit PCM / ${activeSampleRate}Hz`;
 
+                if (window._playerSharedBuffer && window._playerSharedPointers && window._playerSharedPayload) {
+                    const pointers = window._playerSharedPointers;
+                    const payloadRing = window._playerSharedPayload;
+                    const ringCap = payloadRing.length;
+                    const pktBytes = new Uint8Array(ab);
+                    const len = pktBytes.length;
+                    if (len <= ringCap) {
+                        const writeHead = Atomics.load(pointers, 0);
+                        const offset = writeHead % ringCap;
+                        if (offset + len <= ringCap) {
+                            payloadRing.set(pktBytes, offset);
+                        } else {
+                            const firstPart = ringCap - offset;
+                            payloadRing.set(pktBytes.subarray(0, firstPart), offset);
+                            payloadRing.set(pktBytes.subarray(firstPart), 0);
+                        }
+                        const idxSeqNum = pointers.length >= 64 ? 32 : 2;
+                        const idxByteLen = pointers.length >= 64 ? 48 : 3;
+                        Atomics.store(pointers, idxSeqNum, sequenceNumber);
+                        Atomics.store(pointers, idxByteLen, len);
+                        Atomics.store(pointers, 0, writeHead + len);
+                        return;
+                    }
+                }
                 playerNode.port.postMessage({ buffer: ab }, [ab]);
                 return;
             }
 
             let frameCount;
             let L, R;
-            // When FEC is attached the payload is doubled (primary followed by XOR parity).
-            // Decode only the primary half — otherwise the parity bytes get played as audio (noise).
-            const payloadLen = hasFec ? ((ab.byteLength - 8) >> 1) : (ab.byteLength - 8);
+            let payloadLen = (ab.byteLength - headerLen);
+            if (hasFec1 && hasFec2) payloadLen = Math.floor((ab.byteLength - headerLen) / 3);
+            else if (hasFec1) payloadLen = Math.floor((ab.byteLength - headerLen) / 2);
+
             if (formatTag === 3) {
                 frameCount = (payloadLen >> 3) >> 1;
-                const samples = new Float64Array(ab, 8, frameCount * 2);
+                const samples = new Float64Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { L[i] = samples[i * 2]; R[i] = samples[i * 2 + 1]; }
                 activeFormatText = `• 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
             } else if (formatTag === 4) {
                 frameCount = payloadLen / 6;
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
-                const bytes = new Uint8Array(ab, 8); const inv8388608 = 1.0 / 8388608.0; let ptr = 0;
+                const bytes = new Uint8Array(ab, headerLen); const inv8388608 = 1.0 / 8388608.0; let ptr = 0;
                 for (let i = 0; i < frameCount; i++) {
                     const b0L = bytes[ptr++]; const b1L = bytes[ptr++]; const b2L = (bytes[ptr++] << 24) >> 16;
                     L[i] = (b0L | (b1L << 8) | b2L) * inv8388608;
@@ -3962,9 +4086,9 @@
             } else if (formatTag === 5) {
                 frameCount = Math.floor(payloadLen / 6);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
-                const bytes = new Uint8Array(ab, 8);
+                const bytes = new Uint8Array(ab, headerLen);
                 const dv = new DataView(ab);
-                const hasResidual = (ab.byteLength >= 8 + frameCount * 6);
+                const hasResidual = (ab.byteLength >= headerLen + frameCount * 6);
                 let bPtr = 0;
                 let resPtr = frameCount * 2;
                 for (let i = 0; i < frameCount; i++) {
@@ -3972,9 +4096,9 @@
                     const baseR_int = bytes[bPtr++] - 128;
                     const baseL_float = baseL_int / 127.0;
                     const baseR_float = baseR_int / 127.0;
-                    if (hasResidual && (8 + resPtr + 4) <= ab.byteLength) {
-                        const diffL = dv.getInt16(8 + resPtr, true) / 32767.0; resPtr += 2;
-                        const diffR = dv.getInt16(8 + resPtr, true) / 32767.0; resPtr += 2;
+                    if (hasResidual && (headerLen + resPtr + 4) <= ab.byteLength) {
+                        const diffL = dv.getInt16(headerLen + resPtr, true) / 32767.0; resPtr += 2;
+                        const diffR = dv.getInt16(headerLen + resPtr, true) / 32767.0; resPtr += 2;
                         L[i] = Math.max(-1.0, Math.min(1.0, baseL_float + diffL));
                         R[i] = Math.max(-1.0, Math.min(1.0, baseR_float + diffR));
                     } else {
@@ -3985,13 +4109,13 @@
                 activeFormatText = `• Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
             } else if (formatTag === 1) {
                 frameCount = (payloadLen >> 2) >> 1;
-                const samples = new Float32Array(ab, 8, frameCount * 2);
+                const samples = new Float32Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { L[i] = samples[i * 2]; R[i] = samples[i * 2 + 1]; }
                 activeFormatText = `• 32-Bit Float Native / ${activeSampleRate}Hz`;
             } else {
                 frameCount = (payloadLen >> 1) >> 1;
-                const samples = new Int16Array(ab, 8, frameCount * 2);
+                const samples = new Int16Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { const ls = samples[i * 2]; const rs = samples[i * 2 + 1]; L[i] = ls / (ls < 0 ? 32768 : 32767); R[i] = rs / (rs < 0 ? 32768 : 32767); }
                 activeFormatText = `• 16-Bit PCM / ${activeSampleRate}Hz`;
@@ -4035,6 +4159,7 @@
         }
 
         socket.on('broadcaster-offer', async ({ sender, offer, senderIp }) => {
+            if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
             if (!peerConnection || !isReceiving) return;
             remotePeerId = sender;
             peerConnection.remotePeerId = sender;
@@ -4061,14 +4186,18 @@
 
         socket.on('audio-stream-chunk', (buf) => {
             if (!isReceiving || !buf) return;
-            if (Date.now() - lastUdpPacketTime < 150) return; // P2: was 500ms — too aggressive, caused 500ms silence window on DC open
             processAudioPacket(buf, 'Direct TCP Pipe');
         });
 
-        socket.on('audio-stream-chunk-targeted', (buf) => {
-            if (!isReceiving || !buf) return;
-            if (Date.now() - lastUdpPacketTime < 150) return; // P2: same fix
-            processAudioPacket(buf, 'Targeted TCP Pipe');
+        socket.on('audio-stream-chunk-targeted', (data) => {
+            if (!isReceiving || !data) return;
+            let buf = data;
+            let pipeName = 'Targeted TCP Pipe';
+            if (data.chunk) {
+                buf = data.chunk;
+                if (data.path === 'C') pipeName = 'WebTransport QUIC';
+            }
+            processAudioPacket(buf, pipeName);
         });
 
         socket.on('clock-pong', ({ t0, t1, t2 }) => {

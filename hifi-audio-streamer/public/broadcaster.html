@@ -1671,6 +1671,8 @@
             <div class="bar-status-wrap">
                 <div id="statusRing" class="status-ring"></div>
                 <span id="statusText">Studio Offline</span>
+                <span id="qosBadge" style="display:none;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--teal);font-weight:700;">AUTO-QOS</span>
+                <span id="hitlessBadge" style="display:none;background:rgba(59,130,246,0.15);border:1px solid rgba(59,130,246,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--cyan);font-weight:700;">HITLESS 2022-7</span>
             </div>
 
             <div id="pinBadgeWrap"
@@ -1746,6 +1748,7 @@
         }
 
         let isStreaming = false; // P8: declared first — socket.on('connect') references it immediately
+        var _allNetworkUrls = window._allNetworkUrls || []; // Hoisted global array to prevent Temporal Dead Zone when fetchNetworkInfo() is called early
         // Note on PIN security: PINs passed via ?pin= in query strings or to /api/qr are convenient for local home Wi-Fi pairing.
         // For untrusted LANs or public internet deployments, use TLS (HTTPS/WSS) and consider requiring manual PIN entry to avoid URL leakage in browser history or reverse proxy logs.
         let activeRoomPin = null;
@@ -1789,6 +1792,15 @@
         let audioCtx = null;
         let mediaStream = null;
         let extractorNode = null;
+        let sharedInterval = null;
+        const qosProfileState = {
+            autoQosActive: true,
+            currentMode: 'float32',
+            lastAdjustmentTime: 0,
+            consecutiveCleanTicks: 0,
+            consecutiveBadTicks: 0
+        };
+        let isHitlessRedundancyActive = true;
         let silentSink = null;
         let splitterNode = null;
         let analyserLeft = null;
@@ -2120,6 +2132,7 @@
                 if (lbl) lbl.textContent = 'TCP Fallback';
             };
             dataChannels.set(viewerId, dc);
+            setupWebTransportForViewer(viewerId, listenerRegistry.get(viewerId)?.sessionId);
             pc.onicecandidate = (event) => { if (event.candidate) socket.emit('ice-candidate', { target: viewerId, candidate: event.candidate }); };
             pc.onconnectionstatechange = () => { if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) cleanupPeerRTC(viewerId); };
             const offer = await pc.createOffer();
@@ -2127,7 +2140,21 @@
             socket.emit('broadcaster-offer', { target: viewerId, offer });
         }
 
+        async function setupWebTransportForViewer(viewerId, sessionId) {
+            if (typeof WebTransport === 'undefined') return;
+            try {
+                const wtUrl = `https://${window.location.hostname || 'localhost'}:${window.location.port || '443'}/transport/${activeRoomPin || 'sync'}/${sessionId || viewerId}?role=broadcaster`;
+                const wtSession = new WebTransport(wtUrl);
+                await wtSession.ready;
+                const writer = wtSession.datagrams.writable.getWriter();
+                webTransportWriters.set(viewerId, writer);
+            } catch (e) {
+                // WebTransport Datagram negotiation not supported or server rejected
+            }
+        }
+
         function cleanupPeerRTC(viewerId) {
+            if (webTransportWriters.has(viewerId)) { try { webTransportWriters.get(viewerId).close(); } catch (e) { } webTransportWriters.delete(viewerId); }
             if (dataChannels.has(viewerId)) { try { dataChannels.get(viewerId).close(); } catch (e) { } dataChannels.delete(viewerId); }
             if (peerConnections.has(viewerId)) { try { peerConnections.get(viewerId).close(); } catch (e) { } peerConnections.delete(viewerId); }
             pendingIceCandidates.delete(viewerId);
@@ -2149,7 +2176,8 @@
                 info.netStats = data;
                 const statsEl = document.getElementById(`netstats-${data.viewerId}`);
                 if (statsEl) {
-                    statsEl.innerHTML = `RTT: ${data.rtt || 0}ms | Jitter: ${data.jitter || 0}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%`;
+                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` | 🛡️ Dedup: ${data.hitlessDedup}` : '';
+                    statsEl.innerHTML = `RTT: ${data.rtt || 0}ms | Jitter: ${data.jitter || 0}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${hitlessTxt}`;
                 }
             }
             if (extractorNode && extractorNode.port) {
@@ -2327,24 +2355,19 @@
                     processorOptions: { mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode, batchSize: (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 24 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 48 : 60 }
                 });
                 extractorNode.port.postMessage({ mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode });
+                if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
+                    const sharedBuffer = new SharedArrayBuffer(256 + 512 * 1024);
+                    extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer });
+                }
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                     }
                 }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
-                if (typeof window.SharedArrayBuffer !== 'undefined') {
-                    try {
-                        window._sharedCaptureRing = new SharedArrayBuffer(16 + 65536 * 4);
-                        extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer: window._sharedCaptureRing });
-                    } catch (eSab) { }
-                }
-                extractorNode.port.onmessage = (event) => {
+                const sendAudioPacketToListeners = (packet) => {
                     if (!isStreaming) return;
                     if (isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
-                    let packet = event.data;
-                    if (packet && packet.type === 'SHARED_PACKET_READY' && window._sharedCaptureRing) {
-                        packet = new Uint8Array(window._sharedCaptureRing, 16, packet.length).slice().buffer;
-                    }
+                    if (!packet || !(packet instanceof ArrayBuffer)) return;
                     // B2: Only send if there are listeners — skip pointless empty broadcast
                     if (listenerRegistry.size === 0) {
                         totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
@@ -2354,33 +2377,39 @@
                     for (const [viewerId] of listenerRegistry) {
                         const dc = dataChannels.get(viewerId);
                         const wtWriter = webTransportWriters.get(viewerId);
+                        let sentViaPrimary = false;
                         if (dc && dc.readyState === 'open') {
-                            // Dynamic Profile Backpressure: Drop packet if SCTP buffer exceeds profile tolerance so real-time audio drops frames rather than queuing >1s of stale packets
                             const maxBuf = (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 16384
                                 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 32768
                                     : (sampleRateMode === 'bluetooth' || sampleRateMode === 'max') ? 524288
                                         : 65536;
-                            if (dc.bufferedAmount > maxBuf) continue;
-                            try { dc.send(packet); } catch (eDc) { }
-                        } else if (wtWriter) {
-                            try { wtWriter.write(packet); } catch (eWt) { }
-                        } else {
+                            if (dc.bufferedAmount <= maxBuf) {
+                                try { dc.send(packet); sentViaPrimary = true; } catch (eDc) { }
+                            }
+                        }
+                        if (wtWriter) {
+                            try { wtWriter.write(packet); sentViaPrimary = true; } catch (eWt) { }
+                        }
+                        if (!sentViaPrimary) {
                             fallbackViewerIds.push(viewerId);
+                        }
+                        // SMPTE ST 2022-7 Hitless Triplet Redundancy: send duplicate datagram over Path B & Path C concurrently
+                        if (sentViaPrimary && isHitlessRedundancyActive) {
+                            if (socket.connected && socket.io && socket.io.engine && !socket.io.engine.transport.writable) {
+                                // Skip Path B if signaling socket is currently backpressured
+                            } else {
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'B' });
+                            }
+                            if (!wtWriter) {
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'C' });
+                            }
                         }
                     }
                     if (fallbackViewerIds.length > 0) {
-                        // Prevent TCP/WebSocket flood if transport buffer is backpressured
                         if (!(socket.connected && socket.io && socket.io.engine && !socket.io.engine.transport.writable)) {
-                            // FIX: always use the room-wide broadcast path, even for a single fallback viewer.
-                            // The previous 1-listener branch used 'audio-stream-chunk-targeted', which requires
-                            // the server to correlate a preceding text frame (naming the target) with the very
-                            // next binary frame it receives (`pending_binary_target` in main.rs). Under load that
-                            // ordering isn't guaranteed, so a text header could get matched to the wrong packet's
-                            // binary payload -> corrupted/misaligned PCM -> audible noise/spikes on the receiver.
-                            // The comment below (from the original 2+ listener branch) already establishes this
-                            // broadcast path is safe even when some listeners are on a faster WebRTC/WebTransport
-                            // path — they self-suppress redundant packets via their own recent-packet guard.
-                            socket.emit('audio-stream-chunk', packet);
+                            for (const viewerId of fallbackViewerIds) {
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet });
+                            }
                         }
                     }
                     totalBytesSent += packet.byteLength;
@@ -2430,6 +2459,7 @@
         function stopBroadcast() {
             isStreaming = false;
             if (listenerInterval) { clearInterval(listenerInterval); listenerInterval = null; } // P12: clear render loop
+            if (sharedInterval) { clearInterval(sharedInterval); sharedInterval = null; }
             if (extractorNode) { try { extractorNode.disconnect(); } catch (e) { } extractorNode = null; }
             if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
             if (audioCtx) { audioCtx.close(); audioCtx = null; }
@@ -2443,9 +2473,8 @@
 
             document.getElementById('statusRing').classList.remove('live');
             document.getElementById('statusText').textContent = 'Studio Offline';
-            activeRoomPin = null;
-            const pinWrap = document.getElementById('pinBadgeWrap');
-            if (pinWrap) pinWrap.style.display = 'none';
+            const qb = document.getElementById('qosBadge'); if (qb) qb.style.display = 'none';
+            const hb = document.getElementById('hitlessBadge'); if (hb) hb.style.display = 'none';
             stopTelemetry(); stopVisualizer();
             document.getElementById('metricBitrate').textContent = '0 kbps';
             document.getElementById('barBitrate').textContent = '0 kbps';
@@ -2469,15 +2498,11 @@
                 lastBytesSent = totalBytesSent;
                 updateListenersMetric();
 
-                // Adaptive quality ladder (float32 -> int24 -> int16), now BIDIRECTIONAL.
-                // We aggregate the WORST-case loss/RTT across all viewers into a single decision
-                // per tick (instead of reacting per-viewer inside forEach, which caused flip-flops),
-                // then step DOWN immediately on congestion and step UP only after a sustained
-                // healthy streak — never above the user's chosen format (`_preferredFormat`).
+                // Autonomous Closed-Loop QoS Controller & Ladder Evaluation across all transport channels
                 const currentFormatElem = document.getElementById('audioFormat');
-                const LADDER = ['int16', 'int24', 'float32']; // ascending quality
-                if (currentFormatElem && peerConnections.size > 0) {
-                    let worstLoss = 0, worstRtt = 0, sampled = false;
+                const LADDER = ['int16', 'int24', 'float32', 'float64']; // ascending quality
+                if (currentFormatElem && qosProfileState.autoQosActive && (peerConnections.size > 0 || listenerRegistry.size > 0)) {
+                    let worstLoss = 0, worstRtt = 0, maxBuffered = 0, sampled = false;
                     for (const [, pc] of peerConnections) {
                         try {
                             const stats = await pc.getStats();
@@ -2485,8 +2510,8 @@
                                 if (report.type === 'remote-inbound-rtp' || report.type === 'inbound-rtp') {
                                     const lost = report.packetsLost || 0;
                                     const total = (report.packetsReceived || 0) + lost;
-                                    const rtt = report.roundTripTime || 0;
-                                    if (total > 100) {
+                                    const rtt = (report.roundTripTime || 0) * 1000; // convert seconds to ms
+                                    if (total > 50) {
                                         sampled = true;
                                         worstLoss = Math.max(worstLoss, lost / total);
                                         worstRtt = Math.max(worstRtt, rtt);
@@ -2495,40 +2520,64 @@
                             });
                         } catch (e) { }
                     }
+                    for (const [viewerId, info] of listenerRegistry) {
+                        if (info.netStats) {
+                            sampled = true;
+                            worstLoss = Math.max(worstLoss, info.netStats.burstLossRate || info.netStats.lossRate || 0);
+                            worstRtt = Math.max(worstRtt, info.netStats.rtt || 0);
+                        }
+                        const dc = dataChannels.get(viewerId);
+                        if (dc) maxBuffered = Math.max(maxBuffered, dc.bufferedAmount || 0);
+                    }
                     if (sampled) {
                         const cur = currentFormatElem.value;
                         const curRank = LADDER.indexOf(cur);
                         const ceilingRank = LADDER.indexOf(window._preferredFormat || 'float32');
                         const st = document.getElementById('statusText');
-                        const congested = (worstLoss > 0.02 || worstRtt > 0.015);
-                        const mildJitter = (worstLoss > 0.005 || worstRtt > 0.010);
+                        const qb = document.getElementById('qosBadge');
+                        const congested = (worstLoss > 0.02 || worstRtt > 80 || maxBuffered > 32768);
+                        const mildJitter = (worstLoss > 0.005 || worstRtt > 40 || maxBuffered > 16384);
+
                         if (congested && curRank > 0) {
-                            // Hard congestion: drop straight to the bottom rung.
-                            window._adaptiveGoodTicks = 0;
-                            currentFormatElem.value = 'int16';
-                            extractorNode?.port.postMessage({ mode: 'int16' });
-                            if (st) st.textContent = '⚡ ADAPTIVE: LADDER DOWN TO 16-BIT PCM';
+                            qosProfileState.consecutiveBadTicks++;
+                            qosProfileState.consecutiveCleanTicks = 0;
+                            if (qosProfileState.consecutiveBadTicks >= 2 && (performance.now() - qosProfileState.lastAdjustmentTime > 2000)) {
+                                qosProfileState.lastAdjustmentTime = performance.now();
+                                const next = (worstLoss > 0.05 || worstRtt > 150) ? 'int16' : LADDER[curRank - 1];
+                                currentFormatElem.value = next;
+                                qosProfileState.currentMode = next;
+                                extractorNode?.port.postMessage({ mode: next });
+                                extractorNode?.port.postMessage({ command: 'network-stats', stats: { burstLossRate: worstLoss, jitter: worstRtt / 2 } });
+                                if (st) st.textContent = `⚡ AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
+                                if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
+                            }
                         } else if (mildJitter && curRank > 0) {
-                            // Mild jitter: step down one rung.
-                            window._adaptiveGoodTicks = 0;
-                            const next = LADDER[curRank - 1];
-                            currentFormatElem.value = next;
-                            extractorNode?.port.postMessage({ mode: next });
-                            if (st) st.textContent = `⚡ ADAPTIVE: STEP-DOWN TO ${next === 'int24' ? '24' : '16'}-BIT PCM`;
+                            qosProfileState.consecutiveBadTicks++;
+                            qosProfileState.consecutiveCleanTicks = 0;
+                            if (qosProfileState.consecutiveBadTicks >= 3 && (performance.now() - qosProfileState.lastAdjustmentTime > 3000)) {
+                                qosProfileState.lastAdjustmentTime = performance.now();
+                                const next = LADDER[curRank - 1];
+                                currentFormatElem.value = next;
+                                qosProfileState.currentMode = next;
+                                extractorNode?.port.postMessage({ mode: next });
+                                if (st) st.textContent = `⚡ AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
+                                if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
+                            }
                         } else if (!mildJitter && curRank < ceilingRank) {
-                            // Healthy link and we're below the user's chosen quality: recover UP,
-                            // but only after ~5 consecutive clean ticks so we don't oscillate.
-                            window._adaptiveGoodTicks = (window._adaptiveGoodTicks || 0) + 1;
-                            if (window._adaptiveGoodTicks >= 5) {
-                                window._adaptiveGoodTicks = 0;
+                            qosProfileState.consecutiveCleanTicks++;
+                            qosProfileState.consecutiveBadTicks = 0;
+                            if (qosProfileState.consecutiveCleanTicks >= 10 && (performance.now() - qosProfileState.lastAdjustmentTime > 5000)) {
+                                qosProfileState.lastAdjustmentTime = performance.now();
+                                qosProfileState.consecutiveCleanTicks = 0;
                                 const next = LADDER[curRank + 1];
                                 currentFormatElem.value = next;
+                                qosProfileState.currentMode = next;
                                 extractorNode?.port.postMessage({ mode: next });
-                                const label = next === 'float32' ? '32-Bit Float' : '24-Bit PCM';
-                                if (st) st.textContent = `⬆ ADAPTIVE: RECOVERED TO ${label}`;
+                                if (st) st.textContent = `⬆ AUTO-QOS: RECOVERED TO ${next.toUpperCase()}`;
+                                if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
                             }
                         } else {
-                            window._adaptiveGoodTicks = 0;
+                            qosProfileState.consecutiveBadTicks = 0;
                         }
                     }
                 }
@@ -2766,7 +2815,7 @@
             if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: _bcastVizMode });
         }
 
-        let _allNetworkUrls = []; // U2: track all URLs for copy-all
+        var _allNetworkUrls = window._allNetworkUrls || []; // U2: track all URLs for copy-all
 
         async function fetchNetworkInfo() {
             try {
@@ -2775,36 +2824,41 @@
                 const hub = document.getElementById('networkHubGrid');
                 if (!hub) return;
                 hub.innerHTML = '';
-                if (!data.interfaces || data.interfaces.length === 0) {
+                if (!data || !data.interfaces || !Array.isArray(data.interfaces) || data.interfaces.length === 0) {
                     hub.innerHTML = '<div style="color:#ef4444;font-size:0.78rem;">No adapters found.</div>';
                     _allNetworkUrls = [];
                     return;
                 }
-                _allNetworkUrls = data.interfaces.map(i => i.url);
+                _allNetworkUrls = data.interfaces.map(i => i.url || '');
                 data.interfaces.forEach(iface => {
-                    const c = iface.color || '#6366f1';
-                    const card = document.createElement('div');
-                    card.className = 'hub-card';
-                    card.style.borderColor = c + '33';
-                    const pinParam = activeRoomPin ? `?pin=${activeRoomPin}` : '';
-                    const fullUrl = iface.url + pinParam;
-                    const qrSrc = iface.qr && !activeRoomPin ? iface.qr : (`/api/qr?url=${encodeURIComponent(fullUrl)}`);
-                    const safeUrl = fullUrl.replace(/'/g, '');
-                    card.innerHTML = `
-                        <div class="hub-card-type" style="color:${escapeHtml(c)};">${escapeHtml(iface.type)}</div>
-                        <div class="hub-card-name">Adapter: ${escapeHtml(iface.name)}</div>
-                        <div class="hub-url" onclick="copyUrl('${safeUrl}',this)" title="Click to Copy">${escapeHtml(fullUrl)}</div>
-                        <div style="display:flex;gap:0.4rem;margin-top:0.3rem;">
-                            <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)">📋 Copy URL</button>
-                            <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')">📱 QR Code</button>
-                        </div>
-                        <div class="qr-box" style="display:block;text-align:center;margin-top:0.6rem;padding:0.5rem;background:rgba(0,0,0,0.3);border-radius:8px;">
-                            <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="display:block;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;"></canvas>
-                            <img class="hub-qr-img" src="${escapeHtml(qrSrc)}" alt="QR Code" style="display:none;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;" />
-                            <div style="font-size:0.65rem;color:var(--text2);margin-top:0.3rem;">Scan with camera on ${escapeHtml(iface.label || 'Mobile')}</div>
-                        </div>
-                    `;
-                    hub.appendChild(card);
+                    try {
+                        const c = iface.color || '#6366f1';
+                        const card = document.createElement('div');
+                        card.className = 'hub-card';
+                        card.style.borderColor = c + '33';
+                        const pinParam = activeRoomPin ? '?pin=' + activeRoomPin : '';
+                        const fullUrl = (iface.url || '') + pinParam;
+                        const qrSrc = iface.qr && !activeRoomPin ? iface.qr : ('/api/qr?url=' + encodeURIComponent(fullUrl));
+                        const safeUrl = fullUrl.replace(/'/g, '');
+                        card.innerHTML = `
+                            <div class="hub-card-type" style="color:${escapeHtml(c)};">${escapeHtml(iface.type)}</div>
+                            <div class="hub-card-name">Adapter: ${escapeHtml(iface.name)}</div>
+                            <div class="hub-url" onclick="copyUrl('${safeUrl}',this)" title="Click to Copy">${escapeHtml(fullUrl)}</div>
+                            <div style="display:flex;gap:0.4rem;margin-top:0.3rem;">
+                                <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)">📋 Copy URL</button>
+                                <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')">📱 QR Code</button>
+                            </div>
+                            <div class="qr-box" style="display:block;text-align:center;margin-top:0.6rem;padding:0.5rem;background:rgba(0,0,0,0.3);border-radius:8px;">
+                                <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="display:block;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;"></canvas>
+                                <img class="hub-qr-img" src="${escapeHtml(qrSrc)}" alt="QR Code" style="display:none;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;" />
+                                <div style="font-size:0.65rem;color:var(--text2);margin-top:0.3rem;">Scan with camera on ${escapeHtml(iface.label || 'Mobile')}</div>
+                            </div>
+                        `;
+                        hub.appendChild(card);
+                    } catch (e) {
+                        hub.innerHTML += '<div style="color:red;font-size:0.8rem;">Card Error: ' + String(e.message) + '</div>';
+                        console.error('Card Error:', e);
+                    }
                 });
 
                 // Also populate main waiting area with rich QR cards when empty so user immediately sees all connection options
@@ -2817,9 +2871,9 @@
                         <div style="display:flex;flex-wrap:wrap;gap:1rem;justify-content:center;width:100%;">
                             ${data.interfaces.map(iface => {
                         const c = iface.color || '#6366f1';
-                        const pinParam = activeRoomPin ? `?pin=${activeRoomPin}` : '';
+                        const pinParam = activeRoomPin ? ('?pin=' + activeRoomPin) : '';
                         const fullUrl = iface.url + pinParam;
-                        const qr = iface.qr && !activeRoomPin ? iface.qr : (`/api/qr?url=${encodeURIComponent(fullUrl)}`);
+                        const qr = iface.qr && !activeRoomPin ? iface.qr : ('/api/qr?url=' + encodeURIComponent(fullUrl));
                         const sUrl = fullUrl.replace(/'/g, '');
                         return `
                                     <div style="background:var(--surface);border:1px solid ${escapeHtml(c)}44;border-radius:12px;padding:1rem;width:240px;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,0.3);">
@@ -2847,7 +2901,11 @@
                         cv.style.display = 'none'; const im = cv.nextElementSibling; if (im) im.style.display = 'block';
                     }
                 });
-            } catch (e) { console.warn('Network error:', e); }
+            } catch (e) {
+                const hub = document.getElementById('networkHubGrid');
+                if (hub) hub.innerHTML += '<div style="color:red;font-size:0.8rem;">Network Error: ' + String(e.message) + '</div>';
+                console.error('Network Error:', e);
+            }
         }
         function copyUrl(url, el) {
             navigator.clipboard.writeText(url).catch(() => { });

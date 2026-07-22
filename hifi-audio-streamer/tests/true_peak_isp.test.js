@@ -12,9 +12,13 @@
  *      discrete sample peak by several dB; the old fake still reported only +0.42 dB.
  */
 
-const fs = require('fs');
-const path = require('path');
-const assert = require('assert');
+import fs from 'fs';
+import path from 'path';
+import assert from 'assert';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 console.log('── Running True-Peak (ISP) 4x Oversampling Verification ──\n');
 

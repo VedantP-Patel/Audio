@@ -60,6 +60,7 @@ export class DspKernel {
      * Kalman Filter / Delay-Locked Loop (DLL) adaptive jitter tracking inside Wasm.
      */
     update_kalman_dll(jitter_error_ms: number, base_block_ms: number): number;
+    xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
 }
 
 /**
@@ -129,6 +130,11 @@ export class StereoSample {
     r: number;
 }
 
+/**
+ * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
+ */
+export function simd_xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -161,6 +167,7 @@ export interface InitOutput {
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;
     readonly dspkernel_set_write_idx: (a: number, b: number) => void;
     readonly dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
+    readonly dspkernel_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => number;
     readonly ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
@@ -173,6 +180,7 @@ export interface InitOutput {
     readonly roomcorrectionfilter_process_calibration: (a: number, b: number, c: number) => number;
     readonly roomcorrectionfilter_set_band_coeffs: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly roomcorrectionfilter_set_enabled: (a: number, b: number) => void;
+    readonly simd_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => number;
     readonly spectraldenoiser_new: () => number;
     readonly spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
     readonly spectraldenoiser_set_threshold: (a: number, b: number) => void;

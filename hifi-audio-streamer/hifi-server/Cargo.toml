@@ -18,6 +18,8 @@ env_logger = "0.11"
 http = "1.1"
 uuid = { version = "1.8", features = ["v4"] }
 rand = "0.8"
+qrcode = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 lto = "fat"

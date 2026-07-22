@@ -26,10 +26,13 @@ const DSCP_VOICE_QOS: u32 = 0xB8; // Expedited Forwarding (Voice Priority 0xB8)
 // Static Socket.IO binary-attachment placeholder header. Fully constant, so we keep it
 // as a &str instead of rebuilding it with format! on every audio packet.
 const CHUNK_HEADER: &str = r#"451-["audio-stream-chunk",{"_placeholder":true,"num":0}]"#;
+// Header for single-receiver fallback delivery (see PendingBinary::Targeted). Distinct event
+// name so receiver.html can log it separately ("Targeted TCP Pipe") without affecting playback.
+const CHUNK_HEADER_TARGETED: &str = r#"451-["audio-stream-chunk-targeted",{"_placeholder":true,"num":0}]"#;
 
 #[derive(Clone)]
 struct AppState {
-    clients: Arc<Mutex<HashMap<String, mpsc::Sender<Message>>>>,
+    clients: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<Message>>>>>,
     broadcasters: Arc<Mutex<HashMap<String, String>>>, // client_id -> pin
     receivers: Arc<Mutex<HashMap<String, ReceiverInfo>>>, // client_id -> ReceiverInfo
     rooms: Arc<Mutex<HashMap<String, RoomInfo>>>,       // pin -> RoomInfo
@@ -52,6 +55,17 @@ struct RoomInfo {
     broadcaster_id: String,
     #[allow(dead_code)]
     created_at: u64,
+}
+
+// Replaces the old `is_broadcaster_binary: bool`. A bare bool can only say "the next binary
+// frame belongs to the broadcaster's audio stream" — it can't say WHO that frame is for, so
+// audio-stream-chunk-targeted had nowhere to put its destination and silently fell through to
+// `_ => {}` in the event dispatcher. This carries the destination in the same value that
+// gates whether the frame is consumed at all.
+#[derive(Clone, Debug)]
+enum PendingBinary {
+    Broadcast,
+    Targeted(String), // receiver client_id
 }
 
 #[tokio::main]
@@ -83,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let coop_header = HeaderName::from_static("cross-origin-opener-policy");
     let coop_val = HeaderValue::from_static("same-origin");
     let coep_header = HeaderName::from_static("cross-origin-embedder-policy");
-    let coep_val = HeaderValue::from_static("require-corp");
+    let coep_val = HeaderValue::from_static("credentialless");
     let cache_header = HeaderName::from_static("cache-control");
     let cache_val = HeaderValue::from_static("no-cache, no-store, must-revalidate");
 
@@ -249,9 +263,38 @@ async fn receivers_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn qr_handler() -> impl IntoResponse {
-    // Return empty 204 response since QR codes are rendered via canvas on client
-    (http::StatusCode::NO_CONTENT, "")
+#[derive(serde::Deserialize)]
+struct QrParams {
+    url: Option<String>,
+}
+
+async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrParams>) -> impl IntoResponse {
+    let url = params.url.unwrap_or_else(|| "http://localhost:3000/receiver.html".to_string());
+    if url.len() > 512 || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return (http::StatusCode::BAD_REQUEST, [(axum::http::header::CONTENT_TYPE, "text/plain")], vec![]).into_response();
+    }
+    match qrcode::QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let image = code.render::<image::Luma<u8>>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build();
+            let mut buf = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            if image.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
+                return (
+                    http::StatusCode::OK,
+                    [
+                        (axum::http::header::CONTENT_TYPE, "image/png"),
+                        (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+                    ],
+                    buf,
+                ).into_response();
+            }
+        }
+        Err(_) => {}
+    }
+    (http::StatusCode::INTERNAL_SERVER_ERROR, [(axum::http::header::CONTENT_TYPE, "text/plain")], vec![]).into_response()
 }
 
 fn classify_receiver_ip(ip: &str) -> serde_json::Value {
@@ -339,15 +382,18 @@ fn coarse_now_ms() -> u64 {
 }
 
 async fn send_sio_event(
-    clients: &Arc<Mutex<HashMap<String, mpsc::Sender<Message>>>>,
+    clients: &Arc<Mutex<HashMap<String, mpsc::Sender<Vec<Message>>>>>,
     target_id: &str,
     event: &str,
     payload: serde_json::Value,
 ) {
     let msg_str = format!(r#"42["{}",{}]"#, event, payload);
-    let guard = clients.lock().await;
-    if let Some(tx) = guard.get(target_id) {
-        let _ = tx.send(Message::Text(msg_str)).await;
+    let tx_opt = {
+        let guard = clients.lock().await;
+        guard.get(target_id).cloned()
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(vec![Message::Text(msg_str)]).await;
     }
 }
 
@@ -378,23 +424,28 @@ async fn broadcast_listener_update(state: &AppState, broadcaster_id: &str) {
     )
     .await;
 
-    let rec_guard = state.receivers.lock().await;
-    for rec in rec_guard.values() {
-        if rec.broadcaster_id == broadcaster_id {
-            send_sio_event(
-                &state.clients,
-                &rec.id,
-                "profile-update",
-                serde_json::json!({ "profile": profile }),
-            )
-            .await;
-        }
+    let target_ids: Vec<String> = {
+        let rec_guard = state.receivers.lock().await;
+        rec_guard
+            .values()
+            .filter(|rec| rec.broadcaster_id == broadcaster_id)
+            .map(|rec| rec.id.clone())
+            .collect()
+    };
+    for rec_id in target_ids {
+        send_sio_event(
+            &state.clients,
+            &rec_id,
+            "profile-update",
+            serde_json::json!({ "profile": profile }),
+        )
+        .await;
     }
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (client_tx, mut client_rx) = mpsc::channel::<Message>(256);
+    let (client_tx, mut client_rx) = mpsc::channel::<Vec<Message>>(256);
 
     let client_id = Uuid::new_v4().to_string();
     let conn_type = classify_receiver_ip(&client_ip);
@@ -416,15 +467,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     let sio_connect = format!(r#"40{{"sid":"{}"}}"#, client_id);
     let _ = ws_sender.send(Message::Text(sio_connect)).await;
 
-    let mut is_broadcaster_binary = false;
+    let mut pending_binary: Option<PendingBinary> = None;
 
-    // Task to forward messages to WebSocket
+    // Task to forward batches of messages atomically to WebSocket
     let forward_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                Some(msg) = client_rx.recv() => {
-                    if ws_sender.send(msg).await.is_err() {
-                        break;
+                Some(batch) = client_rx.recv() => {
+                    for msg in batch {
+                        if ws_sender.send(msg).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 else => break,
@@ -438,7 +491,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
         interval.tick().await; // first tick fires immediately — skip it, handshake already just happened
         loop {
             interval.tick().await;
-            if ping_tx.send(Message::Text("2".to_string())).await.is_err() {
+            if ping_tx.send(vec![Message::Text("2".to_string())]).await.is_err() {
                 break;
             }
         }
@@ -447,35 +500,58 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     while let Some(Ok(msg)) = ws_receiver.next().await {
         match msg {
             Message::Binary(bin) => {
-                if is_broadcaster_binary {
-                    is_broadcaster_binary = false;
-                    if let Some(udp) = &state.udp_socket {
-                        let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
-                    }
-                    // Collect just the matching receiver IDs (cheap String clones) instead of
-                    // deep-cloning the whole ReceiverInfo map on every audio packet.
-                    let targets: Vec<String> = {
-                        let recs = state.receivers.lock().await;
-                        recs.values()
-                            .filter(|info| info.broadcaster_id == client_id)
-                            .map(|info| info.id.clone())
-                            .collect()
-                    };
-                    if !targets.is_empty() {
-                        let guard = state.clients.lock().await;
-                        for rec_id in &targets {
-                            if let Some(tx) = guard.get(rec_id) {
-                                let _ = tx.send(Message::Text(CHUNK_HEADER.to_string())).await;
-                                let _ = tx.send(Message::Binary(bin.clone())).await;
-                            }
+                // .take() so a stray/duplicate binary frame (no matching announcement) is a no-op
+                // instead of silently reusing whatever the last announcement was.
+                match pending_binary.take() {
+                    Some(PendingBinary::Broadcast) => {
+                        if let Some(udp) = &state.udp_socket {
+                            let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
                         }
+                        // Collect matching receiver senders while holding locks briefly, then drop locks
+                        // immediately and use non-blocking try_send so slow/stalled connections cannot block signaling.
+                        let targets: Vec<mpsc::Sender<Vec<Message>>> = {
+                            let recs = state.receivers.lock().await;
+                            let guard = state.clients.lock().await;
+                            recs.values()
+                                .filter(|info| info.broadcaster_id == client_id)
+                                .filter_map(|info| guard.get(&info.id).cloned())
+                                .collect()
+                        };
+                        for tx in targets {
+                            let _ = tx.try_send(vec![
+                                Message::Text(CHUNK_HEADER.to_string()),
+                                Message::Binary(bin.clone()),
+                            ]);
+                        }
+                    }
+                    Some(PendingBinary::Targeted(target_id)) => {
+                        // Re-validate the target still belongs to this broadcaster at delivery time
+                        // (it may have disconnected between the announcement and this frame) rather
+                        // than trusting the id blindly.
+                        let target_tx = {
+                            let recs = state.receivers.lock().await;
+                            let guard = state.clients.lock().await;
+                            recs.get(&target_id)
+                                .filter(|info| info.broadcaster_id == client_id)
+                                .and_then(|_| guard.get(&target_id).cloned())
+                        };
+                        if let Some(tx) = target_tx {
+                            let _ = tx.try_send(vec![
+                                Message::Text(CHUNK_HEADER_TARGETED.to_string()),
+                                Message::Binary(bin),
+                            ]);
+                        }
+                    }
+                    None => {
+                        // Binary frame with no preceding announcement recognized for this
+                        // connection — drop rather than guess.
                     }
                 }
             }
             Message::Text(text) => {
                 // Handle Engine.IO Ping (`2`) -> Pong (`3`)
                 if text == "2" {
-                    let _ = client_tx.send(Message::Text("3".to_string())).await;
+                    let _ = client_tx.send(vec![Message::Text("3".to_string())]).await;
                     continue;
                 }
 
@@ -617,7 +693,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                             broadcast_listener_update(&state, &client_id).await;
                         }
                         "join-receiver" => {
-                            let pin = payload
+                            let mut pin = payload
                                 .get("pin")
                                 .or_else(|| payload.get("room"))
                                 .and_then(|v| v.as_str())
@@ -636,15 +712,32 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                                 if let Some(room) = r_guard.get(&pin) {
                                     Some(room.broadcaster_id.clone())
                                 } else if r_guard.len() == 1 {
-                                    r_guard.values().next().map(|r| r.broadcaster_id.clone())
+                                    if let Some((actual_pin, room)) = r_guard.iter().next() {
+                                        pin = actual_pin.clone();
+                                        Some(room.broadcaster_id.clone())
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
                             };
 
                             if let Some(broadcaster_id) = b_id {
-                                {
+                                let existing_slot = {
                                     let mut rec_guard = state.receivers.lock().await;
+                                    let mut found = None;
+                                    for (rec_id, info) in rec_guard.iter() {
+                                        if info.session_id == session_id && rec_id != &client_id {
+                                            found = Some(info.clone());
+                                            break;
+                                        }
+                                    }
+                                    if let Some(ref old) = found {
+                                        rec_guard.remove(&old.id);
+                                        let mut c_guard = state.clients.lock().await;
+                                        c_guard.remove(&old.id);
+                                    }
                                     rec_guard.insert(
                                         client_id.clone(),
                                         ReceiverInfo {
@@ -653,41 +746,78 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                                             ip: client_ip.clone(),
                                             pin: pin.clone(),
                                             broadcaster_id: broadcaster_id.clone(),
-                                            connected_at: coarse_now_ms(),
+                                            connected_at: found.as_ref().map(|f| f.connected_at).unwrap_or_else(coarse_now_ms),
                                         },
                                     );
+                                    found
+                                };
+
+                                if let Some(old_slot) = existing_slot {
+                                    info!(
+                                        "[Receiver] Reconnected: {} -> {} (Session: {} | PIN: {} | Broadcaster: {} | IP: {})",
+                                        old_slot.id, client_id, session_id, pin, broadcaster_id, client_ip
+                                    );
+
+                                    send_sio_event(
+                                        &state.clients,
+                                        &client_id,
+                                        "receiver-registered",
+                                        serde_json::json!({
+                                            "id": client_id,
+                                            "sessionId": session_id,
+                                            "connType": conn_type.clone(),
+                                            "broadcasterId": broadcaster_id,
+                                            "pin": pin
+                                        }),
+                                    )
+                                    .await;
+
+                                    send_sio_event(
+                                        &state.clients,
+                                        &broadcaster_id,
+                                        "viewer-reconnected",
+                                        serde_json::json!({
+                                            "oldViewerId": old_slot.id,
+                                            "newViewerId": client_id,
+                                            "sessionId": session_id,
+                                            "viewerIp": client_ip.clone(),
+                                            "connType": conn_type.clone()
+                                        }),
+                                    )
+                                    .await;
+                                } else {
+                                    info!(
+                                        "[Receiver] Registered: {} (PIN: {}, Broadcaster: {}, IP: {})",
+                                        client_id, pin, broadcaster_id, client_ip
+                                    );
+
+                                    send_sio_event(
+                                        &state.clients,
+                                        &client_id,
+                                        "receiver-registered",
+                                        serde_json::json!({
+                                            "id": client_id,
+                                            "sessionId": session_id,
+                                            "connType": conn_type.clone(),
+                                            "broadcasterId": broadcaster_id,
+                                            "pin": pin
+                                        }),
+                                    )
+                                    .await;
+
+                                    send_sio_event(
+                                        &state.clients,
+                                        &broadcaster_id,
+                                        "viewer-joined",
+                                        serde_json::json!({
+                                            "viewerId": client_id,
+                                            "sessionId": session_id,
+                                            "viewerIp": client_ip.clone(),
+                                            "connType": conn_type.clone()
+                                        }),
+                                    )
+                                    .await;
                                 }
-                                info!(
-                                    "[Receiver] Registered: {} (PIN: {}, Broadcaster: {}, IP: {})",
-                                    client_id, pin, broadcaster_id, client_ip
-                                );
-
-                                send_sio_event(
-                                    &state.clients,
-                                    &client_id,
-                                    "receiver-registered",
-                                    serde_json::json!({
-                                        "id": client_id,
-                                        "sessionId": session_id,
-                                        "connType": conn_type.clone(),
-                                        "broadcasterId": broadcaster_id,
-                                        "pin": pin
-                                    }),
-                                )
-                                .await;
-
-                                send_sio_event(
-                                    &state.clients,
-                                    &broadcaster_id,
-                                    "viewer-joined",
-                                    serde_json::json!({
-                                        "viewerId": client_id,
-                                        "sessionId": session_id,
-                                        "viewerIp": client_ip.clone(),
-                                        "connType": conn_type.clone()
-                                    }),
-                                )
-                                .await;
 
                                 broadcast_listener_update(&state, &broadcaster_id).await;
                             } else {
@@ -808,6 +938,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                                 .await;
                             }
                         }
+                        "request-offer" => {
+                            if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
+                                send_sio_event(
+                                    &state.clients,
+                                    target,
+                                    "request-offer",
+                                    serde_json::json!({ "sender": client_id }),
+                                )
+                                .await;
+                            }
+                        }
                         "kick-viewer" => {
                             if let Some(viewer_id) = payload.get("viewerId").and_then(|v| v.as_str()) {
                                 send_sio_event(
@@ -884,19 +1025,60 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                                     }
                                 }
                             } else {
-                                is_broadcaster_binary = true;
+                                pending_binary = Some(PendingBinary::Broadcast);
+                            }
+                        }
+                        "audio-stream-chunk-targeted" => {
+                            // targetId always travels in the same JSON payload as the binary
+                            // placeholder (or, for the no-attachment variant, alongside "chunk"),
+                            // so there's no separate frame to correlate/lose track of.
+                            if let Some(target_id) =
+                                payload.get("targetId").and_then(|v| v.as_str())
+                            {
+                                if let Some(chunk) = payload.get("chunk") {
+                                    let is_valid_target = {
+                                        let recs = state.receivers.lock().await;
+                                        recs.get(target_id)
+                                            .map(|info| info.broadcaster_id == client_id)
+                                            .unwrap_or(false)
+                                    };
+                                    if is_valid_target {
+                                        send_sio_event(
+                                            &state.clients,
+                                            target_id,
+                                            "audio-stream-chunk-targeted",
+                                            chunk.clone(),
+                                        )
+                                        .await;
+                                    }
+                                } else {
+                                    pending_binary =
+                                        Some(PendingBinary::Targeted(target_id.to_string()));
+                                }
                             }
                         }
                         _ => {}
                     }
                 } else if text.starts_with("45") {
-                    // Binary packet header (`451-["audio-stream-chunk"]`)
+                    // Binary packet header (`451-["audio-stream-chunk", ...]` or
+                    // `451-["audio-stream-chunk-targeted", {"targetId": "...", "packet": {"_placeholder":true,"num":0}}]`)
                     if let Some(idx) = text.find('[') {
                         let json_str = &text[idx..];
                         if let Ok(arr) = serde_json::from_str::<serde_json::Value>(json_str) {
                             if let Some(event) = arr.get(0).and_then(|v| v.as_str()) {
                                 if event == "audio-stream-chunk" {
-                                    is_broadcaster_binary = true;
+                                    pending_binary = Some(PendingBinary::Broadcast);
+                                } else if event == "audio-stream-chunk-targeted" {
+                                    // targetId rides in the same object as the placeholder, not
+                                    // a separate frame — nothing to correlate or lose track of.
+                                    let target_id = arr
+                                        .get(1)
+                                        .and_then(|p| p.get("targetId"))
+                                        .and_then(|v| v.as_str());
+                                    if let Some(target_id) = target_id {
+                                        pending_binary =
+                                            Some(PendingBinary::Targeted(target_id.to_string()));
+                                    }
                                 }
                             }
                         }

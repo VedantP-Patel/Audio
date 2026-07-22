@@ -28,7 +28,21 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.droppedPacketsCount = 0;
         this.outOfOrderPacketsCount = 0;
         this.fecRecoveredPacketsCount = 0;
+        this.receivedPacketsCount = 0;
         this.lastPrimaryPayload = null;
+        this.concealmentStitchActive = false;
+        this.stitchRemaining = 0;
+        this.stitchTotal = 0;
+        this.stitchSampleL = 0;
+        this.stitchSampleR = 0;
+        this.packetQueue = new Map();
+        this.MAX_REORDER_WINDOW = 6;
+
+        // SMPTE ST 2022-7 Hitless Sequence Deduplication Ring & Precision PTP State
+        this.seenSeqRing = new Uint32Array(512);
+        this.seenSeqIdx = 0;
+        this.hitlessDedupCount = 0;
+        this.ptpTransitMs = 0;
 
         // Buffer profiles: 'auto' (AI adaptive), 'esports' (~3.5ms), 'studio' (~5ms), 'max' (~150ms)
         this.profile = 'auto';
@@ -38,6 +52,13 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         // Option D: Kalman Filter / Delay-Locked Loop (DLL) & SharedArrayBuffer Atomics IPC state
         this.lastPacketTimestampMs = 0;
         this.sigmaRttMs = 0.5;
+        this.sharedBuffer = null;
+        this.sharedPointers = null;
+        this.sharedPayload = null;
+        this.idxWriteHead = 0;
+        this.idxReadTail = 1;
+        this.idxSeqNum = 2;
+        this.idxByteLen = 3;
 
         // Proportional-Integral (PI) Clock Drift Recovery Loop state
         this.readStep = 1.0;
@@ -105,19 +126,52 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 return;
             }
+            if (data && data.type === 'INIT_SHARED_BUFFER' && data.sharedBuffer) {
+                this.sharedBuffer = data.sharedBuffer;
+                const headerInt32Count = this.sharedBuffer.byteLength >= (256 + 1024) ? 64 : 4;
+                const payloadOffset = headerInt32Count * 4;
+                this.sharedPointers = new Int32Array(this.sharedBuffer, 0, headerInt32Count);
+                this.sharedPayload = new Uint8Array(this.sharedBuffer, payloadOffset);
+                this.idxWriteHead = 0;
+                this.idxReadTail = headerInt32Count === 64 ? 16 : 1;
+                this.idxSeqNum = headerInt32Count === 64 ? 32 : 2;
+                this.idxByteLen = headerInt32Count === 64 ? 48 : 3;
+                return;
+            }
             if (data && data.buffer) {
                 const ab = data.buffer;
                 if (ab.byteLength <= 8) return;
                 const headerView = new Uint8Array(ab, 0, 8);
-                const hasFec = (headerView[0] & 0x80) !== 0;
-                const formatTag = headerView[0] & 0x7F;
+                const hasFec1 = (headerView[0] & 0x80) !== 0;
+                const hasFec2 = (headerView[0] & 0x40) !== 0;
+                const hasPtp = (headerView[0] & 0x20) !== 0;
+                const formatTag = headerView[0] & 0x1F;
+                const headerLen = hasPtp ? 16 : 8;
+                const originTimeMs = hasPtp ? new Float64Array(ab, 8, 1)[0] : 0;
+
                 const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
                 if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
                     this.setSampleRate(sampleRateCode);
                 }
                 const seq = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
 
-                const payloadLen = hasFec ? ((ab.byteLength - 8) >> 1) : (ab.byteLength - 8);
+                // SMPTE ST 2022-7 Hitless Multi-Path Deduplication
+                if (this.seenSeqRing) {
+                    let isDuplicate = false;
+                    for (let d = 0; d < 512; d++) {
+                        if (this.seenSeqRing[d] === seq && seq !== 0) { isDuplicate = true; break; }
+                    }
+                    if (isDuplicate) {
+                        this.hitlessDedupCount++;
+                        return;
+                    }
+                    this.seenSeqRing[this.seenSeqIdx] = seq;
+                    this.seenSeqIdx = (this.seenSeqIdx + 1) & 511;
+                }
+
+                let payloadLen = (ab.byteLength - headerLen);
+                if (hasFec1 && hasFec2) payloadLen = Math.floor((ab.byteLength - headerLen) / 3);
+                else if (hasFec1) payloadLen = Math.floor((ab.byteLength - headerLen) / 2);
                 let frameCount = 0;
                 if (formatTag === 3) frameCount = payloadLen >> 4;
                 else if (formatTag === 4 || formatTag === 5) frameCount = Math.floor(payloadLen / 6);
@@ -132,21 +186,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     const jitterError = Math.abs(deltaMs - baseBlockMs);
                     this.sigmaRttMs = 0.95 * this.sigmaRttMs + 0.05 * jitterError;
                     if (this.profile === 'instant' || this.profile === 'zero' || this.profile === 'esports') {
-                        // Deliberate ultra-low-latency opt-in: keep the jitter buffer tight (≤5ms).
                         const dynamicHeadroomMs = Math.max(0.33, Math.min(5.0, baseBlockMs + 3.0 * this.sigmaRttMs));
                         this.TARGET_HEADROOM = Math.max(16 * this.scale, Math.round((dynamicHeadroomMs / 1000) * this.sampleRateVal));
                         this.MAX_HEADROOM = this.TARGET_HEADROOM * 2.5;
                     } else if (this.profile === 'auto' || this.profile === 'auto-max' || this.profile === 'native' || this.profile === 'studio') {
-                        // Adaptive default: size the jitter buffer to the network's MEASURED jitter so
-                        // real Wi-Fi (bursty 20–60ms jitter) plays glitch-free, while a clean LAN still
-                        // converges to a low latency. Previously this was hard-clamped to 5ms, which made
-                        // "auto" unable to grow and guaranteed underruns/drops on any real wireless link.
                         const dynamicHeadroomMs = Math.max(4.0, Math.min(60.0, baseBlockMs + 4.0 * this.sigmaRttMs));
                         const target = Math.round((dynamicHeadroomMs / 1000) * this.sampleRateVal);
-                        // Ratchet UP fast (react to jitter immediately) but ease DOWN gradually, so a
-                        // single well-timed packet can't collapse the buffer and re-trigger dropouts.
-                        // Balanced decay (0.95/0.05): after a jitter spike subsides, latency recovers
-                        // toward the network's true floor in a couple of seconds instead of many.
                         if (target > this.TARGET_HEADROOM) {
                             this.TARGET_HEADROOM = target;
                         } else {
@@ -158,58 +203,29 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 this.lastPacketTimestampMs = nowMs;
 
-                if (this.expectedSequence === null) {
+                if (this.expectedSequence === null || Math.abs((seq - this.expectedSequence) | 0) > 256) {
+                    if (this.packetQueue) this.packetQueue.clear();
                     this.expectedSequence = seq;
-                } else {
-                    const diff = ((seq - this.expectedSequence) | 0);
-                    if (diff < 0 && diff >= -10) {
-                        this.outOfOrderPacketsCount++;
-                        return;
-                    } else if (Math.abs(diff) > 10) {
-                        this.expectedSequence = seq;
-                    } else if (diff > 0) {
-                        let recoveredViaFec = false;
-                        if (diff === 1 && hasFec && payloadLen > 0) {
-                            // FEC encoding on the sender is parity(N) = primary(N) XOR primary(N-1)
-                            // (see pcm-extractor.js sendAudioPacket). To recover the LOST primary(N-1),
-                            // XOR the CURRENT packet's own primary payload with its attached parity —
-                            // NOT with this.lastPrimaryPayload (that's primary(N-2), two packets back).
-                            // Using lastPrimaryPayload here produced
-                            // primary(N-2) XOR primary(N) XOR primary(N-1) — pure noise — which is
-                            // what was surfacing as harsh static/clicking interleaved with real audio.
-                            const primaryView = new Uint8Array(ab, 8, payloadLen);
-                            const parityView = new Uint8Array(ab, 8 + payloadLen, payloadLen);
-                            const recoveredBuffer = new ArrayBuffer(8 + payloadLen);
-                            const recPayload = new Uint8Array(recoveredBuffer, 8);
-                            for (let i = 0; i < payloadLen; i++) {
-                                recPayload[i] = primaryView[i] ^ parityView[i];
-                            }
-                            this.writePayloadToRing(recoveredBuffer, 8, formatTag, frameCount);
-                            this.fecRecoveredPacketsCount++;
-                            recoveredViaFec = true;
-                        }
-
-                        if (!recoveredViaFec) {
-                            this.droppedPacketsCount += diff;
-                            const pktLen = this.lastPacketFrames || frameCount;
-                            const missingSamples = Math.min(diff * pktLen, this.BUFFER_SIZE - this.count);
-                            const slopeL = (this.lastSampleL - this.prevSampleL) * 0.92;
-                            const slopeR = (this.lastSampleR - this.prevSampleR) * 0.92;
-                            for (let m = 0; m < missingSamples; m++) {
-                                if (this.count >= this.BUFFER_SIZE) break;
-                                const hann = 0.5 * (1.0 + Math.cos(Math.min(Math.PI, m * 0.02454369260617026)));
-                                this.ringL[this.writeIdx] = (this.lastSampleL + slopeL * m) * hann;
-                                this.ringR[this.writeIdx] = (this.lastSampleR + slopeR * m) * hann;
-                                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                                this.count++;
-                            }
-                        }
+                }
+                const diff = ((seq - this.expectedSequence) | 0);
+                this.receivedPacketsCount++;
+                if (diff === 0) {
+                    this.writeQueuedItem({ type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    this.expectedSequence = (seq + 1) >>> 0;
+                    this.drainPacketQueue(this.MAX_REORDER_WINDOW);
+                } else if (diff < 0) {
+                    if (diff >= -128) this.outOfOrderPacketsCount++;
+                    if (Math.abs(diff) <= this.MAX_REORDER_WINDOW) {
+                        this.writeQueuedItem({ type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    }
+                } else if (diff > 0) {
+                    this.packetQueue.set(seq, { type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    if (diff > this.MAX_REORDER_WINDOW || this.packetQueue.size > this.MAX_REORDER_WINDOW) {
+                        this.drainPacketQueue(0);
+                    } else {
+                        this.drainPacketQueue(this.MAX_REORDER_WINDOW);
                     }
                 }
-                this.expectedSequence = (seq + 1) >>> 0;
-                this.lastPacketFrames = frameCount;
-                this.writePayloadToRing(ab, 8, formatTag, frameCount);
-                this.lastPrimaryPayload = new Uint8Array(ab, 8, payloadLen).slice();
             } else if (data && data.left && data.right) {
                 const L = data.left;
                 const R = data.right;
@@ -217,43 +233,31 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
                 if (data.sequenceNumber !== undefined && data.sequenceNumber !== null) {
                     const seq = data.sequenceNumber >>> 0;
-                    if (this.expectedSequence === null) {
+                    if (this.expectedSequence === null || Math.abs((seq - this.expectedSequence) | 0) > 256) {
+                        if (this.packetQueue) this.packetQueue.clear();
                         this.expectedSequence = seq;
-                    } else {
-                        const diff = ((seq - this.expectedSequence) | 0);
-                        if (diff < 0 && diff >= -10) {
-                            this.outOfOrderPacketsCount++;
-                            return;
-                        } else if (Math.abs(diff) > 10) {
-                            this.expectedSequence = seq;
-                        } else if (diff > 0) {
-                            this.droppedPacketsCount += diff;
-                            const pktLen = this.lastPacketFrames || len;
-                            const missingSamples = Math.min(diff * pktLen, this.BUFFER_SIZE - this.count);
-                            const slopeL = (this.lastSampleL - this.prevSampleL) * 0.92;
-                            const slopeR = (this.lastSampleR - this.prevSampleR) * 0.92;
-                            for (let m = 0; m < missingSamples; m++) {
-                                if (this.count >= this.BUFFER_SIZE) break;
-                                const hann = 0.5 * (1.0 + Math.cos(Math.min(Math.PI, m * 0.02454369260617026)));
-                                const extL = (this.lastSampleL + slopeL * m) * hann;
-                                const extR = (this.lastSampleR + slopeR * m) * hann;
-                                this.ringL[this.writeIdx] = extL;
-                                this.ringR[this.writeIdx] = extR;
-                                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                                this.count++;
-                            }
+                    }
+                    const diff = ((seq - this.expectedSequence) | 0);
+                    this.receivedPacketsCount++;
+                    if (diff === 0) {
+                        this.writeQueuedItem({ type: 'pcm', left: L, right: R, len });
+                        this.expectedSequence = (seq + 1) >>> 0;
+                        this.drainPacketQueue(this.MAX_REORDER_WINDOW);
+                    } else if (diff < 0) {
+                        if (diff >= -128) this.outOfOrderPacketsCount++;
+                        if (Math.abs(diff) <= this.MAX_REORDER_WINDOW) {
+                            this.writeQueuedItem({ type: 'pcm', left: L, right: R, len });
+                        }
+                    } else if (diff > 0) {
+                        this.packetQueue.set(seq, { type: 'pcm', left: L, right: R, len });
+                        if (diff > this.MAX_REORDER_WINDOW || this.packetQueue.size > this.MAX_REORDER_WINDOW) {
+                            this.drainPacketQueue(0);
+                        } else {
+                            this.drainPacketQueue(this.MAX_REORDER_WINDOW);
                         }
                     }
-                    this.expectedSequence = (seq + 1) >>> 0;
-                    this.lastPacketFrames = len;
-                }
-
-                for (let i = 0; i < len; i++) {
-                    if (this.count >= this.BUFFER_SIZE) break;
-                    this.ringL[this.writeIdx] = L[i];
-                    this.ringR[this.writeIdx] = R[i];
-                    this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                    this.count++;
+                } else {
+                    this.writeQueuedItem({ type: 'pcm', left: L, right: R, len });
                 }
             } else if (data && (data.command === 'set-profile' || data.command === 'set-rate' || data.sampleRate)) {
                 if (data.profile) this.profile = data.profile;
@@ -311,14 +315,19 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.realignCount = 0;
                 this.stableFrames = 0;
                 this.expectedSequence = null;
+                if (this.packetQueue) this.packetQueue.clear();
                 this.droppedPacketsCount = 0;
                 this.outOfOrderPacketsCount = 0;
                 this.fecRecoveredPacketsCount = 0;
+                this.receivedPacketsCount = 0;
+                this.concealmentStitchActive = false;
                 this.lastSampleL = 0; this.prevSampleL = 0;
                 this.lastSampleR = 0; this.prevSampleR = 0;
                 this.lastPrimaryPayload = null;
             } else if (data && data.command === 'reset-sequence') {
                 this.expectedSequence = null;
+                this.concealmentStitchActive = false;
+                if (this.packetQueue) this.packetQueue.clear();
                 this.smoothedCount = this.TARGET_HEADROOM;
                 this.readStep = 1.0;
                 this.driftIntegral = 0.0;
@@ -400,31 +409,106 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         const output = outputs[0];
         if (!output || !output[0]) return true;
 
-        // NOTE: The SharedArrayBuffer playback-ring IPC path was removed here.
-        // Nothing in the codebase ever writes into window._sharedPlaybackRing (no producer),
-        // so `head` never advanced, and once the real postMessage-based audio path moved
-        // `writeIdx`, this loop would run tens of thousands of iterations per render quantum,
-        // blow the audio-thread time budget, and overwrite real audio with zeros/garbage
-        // (sharedRingL/R are fixed at 65536 samples while writeIdx ranges over BUFFER_SIZE,
-        // which is usually larger, causing out-of-bounds reads too). All real-time audio
-        // arrives via port.postMessage({buffer}) below, which is unaffected by this removal.
-        // If a true zero-copy SharedArrayBuffer transport is wanted later, it needs a real
-        // producer (e.g. in the WebRTC datachannel/socket handler) writing samples AND
-        // advancing sharedPointers[0], plus a read cursor here masked to the shared ring's
-        // own fixed size (not BUFFER_SIZE) — see INIT_SHARED_BUFFER handler above.
+        // Option D: Lock-Free SharedArrayBuffer Atomics IPC packet consumption
+        if (this.sharedBuffer && this.sharedPointers && this.sharedPayload) {
+            const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
+            let readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
+            const ringCapacity = this.sharedPayload.length;
+            while (readTail < writeHead) {
+                const len = Atomics.load(this.sharedPointers, this.idxByteLen);
+                if (len <= 8 || len > ringCapacity) break;
+                const ab = new ArrayBuffer(len);
+                const dest = new Uint8Array(ab);
+                const offset = readTail % ringCapacity;
+                if (offset + len <= ringCapacity) {
+                    dest.set(this.sharedPayload.subarray(offset, offset + len));
+                } else {
+                    const firstPart = ringCapacity - offset;
+                    dest.set(this.sharedPayload.subarray(offset, ringCapacity), 0);
+                    dest.set(this.sharedPayload.subarray(0, len - firstPart), firstPart);
+                }
+                readTail += len;
+                Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
+
+                const headerView = new Uint8Array(ab, 0, 8);
+                const hasFec1 = (headerView[0] & 0x80) !== 0;
+                const hasFec2 = (headerView[0] & 0x40) !== 0;
+                const hasPtp = (headerView[0] & 0x20) !== 0;
+                const formatTag = headerView[0] & 0x1F;
+                const headerLen = hasPtp ? 16 : 8;
+                const originTimeMs = hasPtp ? new Float64Array(ab, 8, 1)[0] : 0;
+
+                const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
+                if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
+                    this.setSampleRate(sampleRateCode);
+                }
+                const seq = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
+
+                // SMPTE ST 2022-7 Hitless Multi-Path Deduplication
+                if (this.seenSeqRing) {
+                    let isDuplicate = false;
+                    for (let d = 0; d < 512; d++) {
+                        if (this.seenSeqRing[d] === seq && seq !== 0) { isDuplicate = true; break; }
+                    }
+                    if (isDuplicate) {
+                        this.hitlessDedupCount++;
+                        continue;
+                    }
+                    this.seenSeqRing[this.seenSeqIdx] = seq;
+                    this.seenSeqIdx = (this.seenSeqIdx + 1) & 511;
+                }
+
+                let payloadLen = (ab.byteLength - headerLen);
+                if (hasFec1 && hasFec2) payloadLen = Math.floor((ab.byteLength - headerLen) / 3);
+                else if (hasFec1) payloadLen = Math.floor((ab.byteLength - headerLen) / 2);
+                let frameCount = 0;
+                if (formatTag === 3) frameCount = payloadLen >> 4;
+                else if (formatTag === 4 || formatTag === 5) frameCount = Math.floor(payloadLen / 6);
+                else if (formatTag === 1) frameCount = payloadLen >> 3;
+                else frameCount = payloadLen >> 2;
+
+                if (this.expectedSequence === null || Math.abs((seq - this.expectedSequence) | 0) > 256) {
+                    if (this.packetQueue) this.packetQueue.clear();
+                    this.expectedSequence = seq;
+                }
+                const diff = ((seq - this.expectedSequence) | 0);
+                this.receivedPacketsCount++;
+                if (diff === 0) {
+                    this.writeQueuedItem({ type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    this.expectedSequence = (seq + 1) >>> 0;
+                    this.drainPacketQueue(this.MAX_REORDER_WINDOW);
+                } else if (diff < 0) {
+                    if (diff >= -128) this.outOfOrderPacketsCount++;
+                    if (Math.abs(diff) <= this.MAX_REORDER_WINDOW) {
+                        this.writeQueuedItem({ type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    }
+                } else if (diff > 0) {
+                    this.packetQueue.set(seq, { type: 'ab', ab, formatTag, frameCount, payloadLen, hasFec1, hasFec2, headerLen, originTimeMs });
+                    if (diff > this.MAX_REORDER_WINDOW || this.packetQueue.size > this.MAX_REORDER_WINDOW) {
+                        this.drainPacketQueue(0);
+                    } else {
+                        this.drainPacketQueue(this.MAX_REORDER_WINDOW);
+                    }
+                }
+            }
+        }
 
         const outL = output[0];
         const outR = output[1] || outL;
         const frameCount = outL.length;
         const gain = this.outputGain;
 
+        if (this.packetQueue && this.packetQueue.size > 0 && this.count < Math.max(frameCount * 2, Math.floor(this.TARGET_HEADROOM * 0.6))) {
+            this.drainPacketQueue(0);
+        }
+
         const currentReadInt = this.readIdxFloat | 0;
         this.count = (this.writeIdx - currentReadInt + this.BUFFER_SIZE) & (this.BUFFER_SIZE - 1);
         if (this.count === 0 && this.writeIdx !== currentReadInt) this.count = this.BUFFER_SIZE;
 
-        // Fast-forward / resync jump: when ring buffer exceeds MAX_HEADROOM ceiling (e.g. after network stall or reconnect burst),
-        // snap read pointer forward instantly to restore TARGET_HEADROOM instead of waiting for slow PI loop drainage.
-        if (this.count > this.MAX_HEADROOM && this.MAX_HEADROOM > 0) {
+        // Fast-forward / resync jump: only when ring buffer exceeds extreme ceiling (> 3.5x TARGET_HEADROOM or > 150ms) after major network stall
+        const extremeOverflowCeiling = Math.max(this.TARGET_HEADROOM * 3.5, 3600 * this.scale);
+        if (this.count > extremeOverflowCeiling && extremeOverflowCeiling > 0) {
             const excess = Math.floor(this.count - this.TARGET_HEADROOM);
             if (excess > 0) {
                 const oldReadIdx = Math.floor(this.readIdxFloat);
@@ -452,27 +536,36 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.smoothedCount = 0.992 * this.smoothedCount + 0.008 * this.count;
 
         if (this.count >= frameCount) {
-            // Proportional-Integral (PI) clock drift tracking with Quartz Phase Lock for exact synchronization & zero math overhead
+            // Proportional-Integral (PI) clock drift tracking with Quartz Phase Lock & Anti-Windup
             let driftError = this.smoothedCount - this.TARGET_HEADROOM;
+            if (this.ptpTransitMs > 0) {
+                // Precision PTP Phase Synchronization across multi-receiver setups
+                const ptpTargetSamples = (this.ptpTransitMs / 1000.0) * this.sampleRateVal;
+                const ptpPhaseOffset = (this.smoothedCount - ptpTargetSamples) * 0.05;
+                driftError += ptpPhaseOffset;
+            }
             const deadband = (this.profile === 'instant' || this.profile === 'zero') ? Math.max(6 * this.scale, Math.round(this.TARGET_HEADROOM * 0.08))
                 : (this.profile === 'esports' || this.profile === 'ultra-fast') ? Math.max(12 * this.scale, Math.round(this.TARGET_HEADROOM * 0.08))
-                    : (this.profile === 'bluetooth' || this.profile === 'max') ? 720 * this.scale : 36 * this.scale;
+                    : (this.profile === 'bluetooth' || this.profile === 'max') ? 720 * this.scale : Math.max(24 * this.scale, Math.round(this.TARGET_HEADROOM * 0.10));
+
             if (Math.abs(driftError) < deadband) {
                 driftError = 0; // Inside dead-band: zero out active drift error
-                this.driftIntegral *= 0.998; // Gently relax integral offset toward absolute 0 zero-drift lock
-            } else {
+                this.driftIntegral *= 0.995; // Gently relax integral offset toward absolute 0 zero-drift lock
+            } else if (this.count > 0 && Math.abs(driftError) < this.TARGET_HEADROOM * 0.6) {
+                // Integral Anti-Windup: only accumulate when stream is stable and inside normal operating range
                 this.driftIntegral += driftError * 0.0000003;
-                this.driftIntegral = Math.max(-0.0012, Math.min(0.0012, this.driftIntegral));
+                this.driftIntegral = Math.max(-0.0008, Math.min(0.0008, this.driftIntegral));
             }
 
             const pGain = (this.profile === 'instant' || this.profile === 'zero') ? 0.000018
                 : (this.profile === 'esports' || this.profile === 'ultra-fast') ? 0.000012
                     : 0.000006;
             this.readStep = 1.0 + driftError * pGain + this.driftIntegral;
-            this.readStep = Math.max(0.9975, Math.min(1.0025, this.readStep)); // Clamp max drift compensation to ±2500 PPM to support consumer USB DACs
+            // Clamp max drift compensation during normal operation to ±800 PPM (`0.9992` to `1.0008`) for 100% inaudible pitch variation
+            this.readStep = Math.max(0.9992, Math.min(1.0008, this.readStep));
 
             // Quartz Phase Lock: When drift is nominal, snap readIdxFloat to integer for exact 1:1 bit-perfect pass-through and 0% CPU math
-            if (driftError === 0 && Math.abs(this.driftIntegral) < 0.00003) {
+            if (driftError === 0 && Math.abs(this.driftIntegral) < 0.00004) {
                 this.readStep = 1.0;
                 const distToRound = Math.abs(this.readIdxFloat - Math.round(this.readIdxFloat));
                 if (distToRound < 0.08) {
@@ -734,8 +827,11 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 underruns: this.underrunCount,
                 realigns: this.activeDriftPpm,
                 droppedPackets: this.droppedPacketsCount,
+                receivedPackets: this.receivedPacketsCount,
                 fecRecoveredPackets: this.fecRecoveredPacketsCount,
                 outOfOrderPackets: this.outOfOrderPacketsCount,
+                hitlessDedup: this.hitlessDedupCount,
+                ptpTransitMs: parseFloat(this.ptpTransitMs.toFixed(2)),
                 profile: this.profile,
                 gain: this.outputGain,
                 executionMs: parseFloat(execMs.toFixed(3)),
@@ -754,11 +850,29 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         return true;
     }
 
+    applySampleToRing(sampleL, sampleR) {
+        if (this.count >= this.BUFFER_SIZE) return;
+        let sL = sampleL;
+        let sR = sampleR;
+        if (this.concealmentStitchActive && this.stitchRemaining > 0) {
+            const alpha = (this.stitchTotal - this.stitchRemaining + 0.5) / this.stitchTotal;
+            const wNew = Math.sin(alpha * Math.PI * 0.5);
+            const wOld = Math.cos(alpha * Math.PI * 0.5);
+            sL = this.stitchSampleL * wOld + sL * wNew;
+            sR = this.stitchSampleR * wOld + sR * wNew;
+            this.stitchRemaining--;
+            if (this.stitchRemaining <= 0) {
+                this.concealmentStitchActive = false;
+            }
+        }
+        this.ringL[this.writeIdx] = sL;
+        this.ringR[this.writeIdx] = sR;
+        this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
+        this.count++;
+    }
+
     writePayloadToRing(ab, offset, formatTag, frameCount) {
         // In dsp-kernel mode this.ringL/ringR are Float32Array views over WASM linear memory.
-        // Growing that memory detaches the views (byteLength becomes 0); re-map them so decoded
-        // audio always lands in the same buffer the playback path reads from (no more silent
-        // writes-to-nowhere, which would surface as static).
         if (this.useDspKernel && this.dspKernel && this.dspMemory && this.ringL.buffer !== this.dspMemory.buffer) {
             this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
             this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
@@ -767,10 +881,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         let ptr = offset;
         if (formatTag === 3) {
             for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
-                this.ringL[this.writeIdx] = dv.getFloat64(ptr, true); ptr += 8;
-                this.ringR[this.writeIdx] = dv.getFloat64(ptr, true); ptr += 8;
-                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                this.count++;
+                const sL = dv.getFloat64(ptr, true); ptr += 8;
+                const sR = dv.getFloat64(ptr, true); ptr += 8;
+                this.applySampleToRing(sL, sR);
             }
         } else if (formatTag === 4) {
             const bytes = new Uint8Array(ab, offset);
@@ -780,23 +893,18 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const b0L = bytes[bPtr++]; const b1L = bytes[bPtr++]; const b2L = bytes[bPtr++];
                 let vL = b0L | (b1L << 8) | (b2L << 16);
                 if (vL & 0x800000) vL -= 0x1000000;
-                this.ringL[this.writeIdx] = vL * inv8388608;
                 const b0R = bytes[bPtr++]; const b1R = bytes[bPtr++]; const b2R = bytes[bPtr++];
                 let vR = b0R | (b1R << 8) | (b2R << 16);
                 if (vR & 0x800000) vR -= 0x1000000;
-                this.ringR[this.writeIdx] = vR * inv8388608;
-                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                this.count++;
+                this.applySampleToRing(vL * inv8388608, vR * inv8388608);
             }
         } else if (formatTag === 1) {
             for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
-                this.ringL[this.writeIdx] = dv.getFloat32(ptr, true); ptr += 4;
-                this.ringR[this.writeIdx] = dv.getFloat32(ptr, true); ptr += 4;
-                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                this.count++;
+                const sL = dv.getFloat32(ptr, true); ptr += 4;
+                const sR = dv.getFloat32(ptr, true); ptr += 4;
+                this.applySampleToRing(sL, sR);
             }
         } else if (formatTag === 5) {
-            // v4.0.0 Phase 2: Hybrid Perceptual Base + Differential PCM Residual decoding
             const bytes = new Uint8Array(ab, offset);
             const hasResidual = (ab.byteLength >= offset + frameCount * 6);
             let bPtr = 0;
@@ -806,26 +914,137 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const baseR_int = bytes[bPtr++] - 128;
                 const baseL_float = baseL_int / 127.0;
                 const baseR_float = baseR_int / 127.0;
+                let sL = baseL_float, sR = baseR_float;
                 if (hasResidual && (offset + resPtr + 4) <= ab.byteLength) {
                     const diffL = dv.getInt16(offset + resPtr, true) / 32767.0; resPtr += 2;
                     const diffR = dv.getInt16(offset + resPtr, true) / 32767.0; resPtr += 2;
-                    this.ringL[this.writeIdx] = Math.max(-1.0, Math.min(1.0, baseL_float + diffL));
-                    this.ringR[this.writeIdx] = Math.max(-1.0, Math.min(1.0, baseR_float + diffR));
-                } else {
-                    this.ringL[this.writeIdx] = baseL_float;
-                    this.ringR[this.writeIdx] = baseR_float;
+                    sL = Math.max(-1.0, Math.min(1.0, baseL_float + diffL));
+                    sR = Math.max(-1.0, Math.min(1.0, baseR_float + diffR));
                 }
-                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                this.count++;
+                this.applySampleToRing(sL, sR);
             }
         } else {
             for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
                 const ls = dv.getInt16(ptr, true); ptr += 2;
                 const rs = dv.getInt16(ptr, true); ptr += 2;
-                this.ringL[this.writeIdx] = ls / (ls < 0 ? 32768 : 32767);
-                this.ringR[this.writeIdx] = rs / (rs < 0 ? 32768 : 32767);
-                this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-                this.count++;
+                this.applySampleToRing(ls / (ls < 0 ? 32768 : 32767), rs / (rs < 0 ? 32768 : 32767));
+            }
+        }
+    }
+
+    drainPacketQueue(maxQueueSize) {
+        if (!this.packetQueue) return;
+        while (this.packetQueue.size > maxQueueSize && this.expectedSequence !== null) {
+            if (this.packetQueue.has(this.expectedSequence)) {
+                const item = this.packetQueue.get(this.expectedSequence);
+                this.packetQueue.delete(this.expectedSequence);
+                this.writeQueuedItem(item);
+                this.expectedSequence = (this.expectedSequence + 1) >>> 0;
+            } else {
+                const nextSeq = (this.expectedSequence + 1) >>> 0;
+                const nextSeq2 = (this.expectedSequence + 2) >>> 0;
+                let recoveredViaFec = false;
+                if (this.packetQueue.has(nextSeq)) {
+                    const nextItem = this.packetQueue.get(nextSeq);
+                    if (nextItem && nextItem.type === 'ab' && (nextItem.hasFec1 || nextItem.hasFec) && nextItem.payloadLen > 0) {
+                        const ab = nextItem.ab;
+                        const payloadLen = nextItem.payloadLen;
+                        const headerLen = nextItem.headerLen || 8;
+                        const primaryView = new Uint8Array(ab, headerLen, payloadLen);
+                        const parityView = new Uint8Array(ab, headerLen + payloadLen, payloadLen);
+                        const recoveredBuffer = new ArrayBuffer(headerLen + payloadLen);
+                        const recPayload = new Uint8Array(recoveredBuffer, headerLen);
+                        if (this.useDspKernel && this.dspKernel && typeof this.dspKernel.xor_recover_batch === 'function') {
+                            this.dspKernel.xor_recover_batch(primaryView, parityView, recPayload);
+                        } else {
+                            for (let i = 0; i < payloadLen; i++) {
+                                recPayload[i] = primaryView[i] ^ parityView[i];
+                            }
+                        }
+                        this.writePayloadToRing(recoveredBuffer, headerLen, nextItem.formatTag, nextItem.frameCount);
+                        this.fecRecoveredPacketsCount++;
+                        recoveredViaFec = true;
+                    }
+                } else if (this.packetQueue.has(nextSeq2)) {
+                    // Multi-packet sliding-window recovery: recover packet N using parity_B of N+2
+                    const nextItem2 = this.packetQueue.get(nextSeq2);
+                    if (nextItem2 && nextItem2.type === 'ab' && nextItem2.hasFec2 && nextItem2.payloadLen > 0) {
+                        const ab = nextItem2.ab;
+                        const payloadLen = nextItem2.payloadLen;
+                        const headerLen2 = nextItem2.headerLen || 8;
+                        const primaryView = new Uint8Array(ab, headerLen2, payloadLen);
+                        const parityOffset2 = headerLen2 + (nextItem2.hasFec1 ? payloadLen : 0) + payloadLen;
+                        if (parityOffset2 + payloadLen <= ab.byteLength) {
+                            const parityView2 = new Uint8Array(ab, parityOffset2, payloadLen);
+                            const recoveredBuffer = new ArrayBuffer(headerLen2 + payloadLen);
+                            const recPayload = new Uint8Array(recoveredBuffer, headerLen2);
+                            if (this.useDspKernel && this.dspKernel && typeof this.dspKernel.xor_recover_batch === 'function') {
+                                this.dspKernel.xor_recover_batch(primaryView, parityView2, recPayload);
+                            } else {
+                                for (let i = 0; i < payloadLen; i++) {
+                                    recPayload[i] = primaryView[i] ^ parityView2[i];
+                                }
+                            }
+                            this.writePayloadToRing(recoveredBuffer, headerLen2, nextItem2.formatTag, nextItem2.frameCount);
+                            this.fecRecoveredPacketsCount++;
+                            recoveredViaFec = true;
+                        }
+                    }
+                }
+                if (!recoveredViaFec) {
+                    this.droppedPacketsCount++;
+                    const pktLen = this.lastPacketFrames || 60;
+                    const missingSamples = Math.min(pktLen, this.BUFFER_SIZE - this.count);
+                    const slopeL = (this.lastSampleL - this.prevSampleL) * 0.92;
+                    const slopeR = (this.lastSampleR - this.prevSampleR) * 0.92;
+                    for (let m = 0; m < missingSamples; m++) {
+                        if (this.count >= this.BUFFER_SIZE) break;
+                        const hann = 0.5 * (1.0 + Math.cos(Math.min(Math.PI, m * 0.02454369260617026)));
+                        this.ringL[this.writeIdx] = (this.lastSampleL + slopeL * m) * hann;
+                        this.ringR[this.writeIdx] = (this.lastSampleR + slopeR * m) * hann;
+                        this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
+                        this.count++;
+                    }
+                    // Activate Clickless Gap Stitching for incoming valid packet
+                    this.concealmentStitchActive = true;
+                    this.stitchTotal = Math.min(32, pktLen || 32);
+                    this.stitchRemaining = this.stitchTotal;
+                    const lastIdx = (this.writeIdx - 1 + this.BUFFER_SIZE) & (this.BUFFER_SIZE - 1);
+                    this.stitchSampleL = this.ringL[lastIdx] || 0;
+                    this.stitchSampleR = this.ringR[lastIdx] || 0;
+                }
+                this.expectedSequence = (this.expectedSequence + 1) >>> 0;
+            }
+        }
+        while (this.expectedSequence !== null && this.packetQueue.has(this.expectedSequence)) {
+            const item = this.packetQueue.get(this.expectedSequence);
+            this.packetQueue.delete(this.expectedSequence);
+            this.writeQueuedItem(item);
+            this.expectedSequence = (this.expectedSequence + 1) >>> 0;
+        }
+    }
+
+    writeQueuedItem(item) {
+        if (!item) return;
+        if (item.type === 'ab') {
+            const hLen = item.headerLen || 8;
+            this.lastPacketFrames = item.frameCount;
+            this.writePayloadToRing(item.ab, hLen, item.formatTag, item.frameCount);
+            this.lastPrimaryPayload = (item.hasFec1 || item.hasFec) ? new Uint8Array(item.ab, hLen, item.payloadLen).slice() : null;
+            if (item.originTimeMs && item.originTimeMs > 0) {
+                const nowNetworkMs = (typeof performance !== 'undefined' && performance.timeOrigin) ? (performance.timeOrigin + performance.now()) : Date.now();
+                const networkTransitMs = nowNetworkMs - item.originTimeMs;
+                if (networkTransitMs > 0 && networkTransitMs < 5000) {
+                    this.ptpTransitMs = 0.98 * (this.ptpTransitMs || networkTransitMs) + 0.02 * networkTransitMs;
+                }
+            }
+        } else if (item.type === 'pcm') {
+            const L = item.left;
+            const R = item.right;
+            const len = item.len;
+            this.lastPacketFrames = len;
+            for (let i = 0; i < len; i++) {
+                this.applySampleToRing(L[i], R[i]);
             }
         }
     }

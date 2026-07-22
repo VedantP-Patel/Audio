@@ -1,4 +1,4 @@
-const assert = require('assert');
+import assert from 'assert';
 
 console.log('── Running v4.0.0 Phase 2 Hybrid Opus/PCM Residual Codec Unit Tests ──\n');
 

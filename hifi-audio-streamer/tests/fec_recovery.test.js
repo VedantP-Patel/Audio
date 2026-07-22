@@ -1,4 +1,4 @@
-const assert = require('assert');
+import assert from 'assert';
 
 console.log('── Running XOR Parity FEC Recovery Unit Tests ──\n');
 

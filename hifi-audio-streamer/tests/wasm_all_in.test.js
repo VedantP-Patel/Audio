@@ -2,9 +2,13 @@
  * HiFi Audio Streamer v5.0.0 — All-In-One Wasm DSP & Rust Architecture Verification Suite
  */
 
-const fs = require('fs');
-const path = require('path');
-const assert = require('assert');
+import fs from 'fs';
+import path from 'path';
+import assert from 'assert';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 console.log('── Running v5.0.0 All-In-One Wasm DSP & Pruning Verification Suite ──\n');
 
@@ -32,8 +36,16 @@ const wasmExp = wasmInstance.exports;
 assert.ok(typeof wasmExp.dspkernel_process_batch_capture === 'function', 'dspkernel_process_batch_capture must be exported');
 assert.ok(typeof wasmExp.dspkernel_process_batch_playback === 'function', 'dspkernel_process_batch_playback must be exported');
 assert.ok(typeof wasmExp.dspkernel_update_kalman_dll === 'function', 'dspkernel_update_kalman_dll must be exported');
+assert.ok(typeof wasmExp.dspkernel_xor_recover_batch === 'function', 'dspkernel_xor_recover_batch must be exported');
 assert.ok(wasmExp.memory instanceof WebAssembly.Memory, 'Wasm linear memory must be exported');
-console.log('✔ All Wasm batch capture, playback, and Kalman DLL exports verified.\n');
+
+const simdWasmPath = path.join(__dirname, '../public/dsp-kernel.simd.wasm');
+assert.ok(fs.existsSync(simdWasmPath), 'dsp-kernel.simd.wasm must exist in public/ directory');
+const simdBuffer = fs.readFileSync(simdWasmPath);
+const simdModule = new WebAssembly.Module(simdBuffer);
+const simdInstance = new WebAssembly.Instance(simdModule, importsObject);
+assert.ok(typeof simdInstance.exports.dspkernel_xor_recover_batch === 'function', 'dspkernel_xor_recover_batch must be exported in SIMD variant');
+console.log('✔ All Wasm scalar & SIMD batch capture, playback, Kalman DLL, and XOR recovery exports verified.\n');
 
 // Test 3: Test update_kalman_dll sub-millisecond DLL convergence step
 console.log('Test 3: Wasm Kalman DLL clock tracking convergence check');

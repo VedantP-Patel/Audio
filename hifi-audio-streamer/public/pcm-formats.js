@@ -59,7 +59,8 @@ if (typeof module !== 'undefined' && module.exports) {
         unpackSampleRateCode,
         checkSequenceDiff
     };
-} else if (typeof globalThis !== 'undefined') {
+}
+if (typeof globalThis !== 'undefined') {
     globalThis.PCMFormats = {
         FORMAT_TAGS,
         unpackInt24,
@@ -69,3 +70,11 @@ if (typeof module !== 'undefined' && module.exports) {
         checkSequenceDiff
     };
 }
+export {
+    FORMAT_TAGS,
+    unpackInt24,
+    packInt24,
+    packSampleRateCode,
+    unpackSampleRateCode,
+    checkSequenceDiff
+};

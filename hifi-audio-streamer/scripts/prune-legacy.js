@@ -11,8 +11,12 @@
  *   (or simply run: npm run prune-legacy)
  */
 
-const fs = require('fs');
-const path = require('path');
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const TARGET_FILES = [
     path.join(__dirname, '../public/pcm-extractor.js'),

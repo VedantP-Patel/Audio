@@ -1,4 +1,4 @@
-const assert = require('assert');
+import assert from 'assert';
 
 console.log('── Running v4.0.0 Studio Acoustic Calibration & EBU R128 LUFS Unit Tests ──\n');
 
