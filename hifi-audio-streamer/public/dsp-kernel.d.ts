@@ -1,6 +1,32 @@
 /* tslint:disable */
 /* eslint-disable */
 
+/**
+ * Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
+ */
+export class AsrcPllEngine {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Get current active PPM drift compensation offset.
+     */
+    get_current_ppm(): number;
+    /**
+     * Get current fractional phase increment (`1.0 + ppm * 1e-6`).
+     */
+    get_phase_increment(): number;
+    constructor(sample_rate: number);
+    /**
+     * Process input stereo sample block (`in_l`, `in_r`) and write continuous resampled
+     * output into (`out_l`, `out_r`). Returns number of output samples generated.
+     */
+    process_block(in_l: Float32Array, in_r: Float32Array, out_l: Float32Array, out_r: Float32Array): number;
+    /**
+     * Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
+     */
+    set_ppm_offset(ppm: number): void;
+}
+
 export class AudioCrypto {
     private constructor();
     free(): void;
@@ -61,6 +87,39 @@ export class DspKernel {
      */
     update_kalman_dll(jitter_error_ms: number, base_block_ms: number): number;
     xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
+}
+
+/**
+ * Background Worker Orchestrator structure managing offscreen worker state and ring pointers.
+ */
+export class DspWorkerOrchestrator {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Get count of packets recovered via SIMD XOR parity inside the offscreen worker.
+     */
+    get_fec_recovered_count(): bigint;
+    /**
+     * Get total count of packets processed by the offscreen worker.
+     */
+    get_processed_count(): bigint;
+    constructor(audio_ring_cap: number);
+    /**
+     * Set 6-band room acoustic calibration biquad coefficients for background processing.
+     */
+    set_room_correction(enabled: boolean, coeffs: Float32Array): void;
+    /**
+     * Decode raw datagram packet, apply background biquad room correction if active,
+     * and push decoded float stereo samples into the target `alignas(64)` SPSC SharedArrayBuffer.
+     * Returns number of stereo samples pushed.
+     *
+     * `ring_header_ptr` points to the 64-byte aligned header of the SharedArrayBuffer:
+     *   offset 0: write_head (u32)
+     *   offset 16: read_tail (u32)
+     *   offset 32: capacity (u32)
+     *   offset 64: payload start (Float32Array interleaving L/R or byte payload)
+     */
+    worker_decode_and_push(packet_data: Uint8Array, ring_header_ptr: number, ring_payload_ptr: number, ring_payload_cap_samples: number): number;
 }
 
 /**
@@ -131,6 +190,44 @@ export class StereoSample {
 }
 
 /**
+ * Zero-GC Packet Pool struct holding linear memory slabs.
+ */
+export class WasmPacketPool {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Allocate next sequential slot from the ring automatically. Returns `(slot_id, ptr)`.
+     */
+    acquire_next_slot(): number;
+    /**
+     * Acquire next available circular slot and return pointer to its 1,500-byte memory block.
+     * Returns 0 if slot is out of bounds (should never happen with modular arithmetic).
+     */
+    acquire_slot(slot_id: number): number;
+    /**
+     * Get raw pointer to the base of the entire slab buffer in Wasm linear memory.
+     */
+    get_pool_base_ptr(): number;
+    /**
+     * Get fixed size of each slab in bytes (1,500).
+     */
+    get_slab_size(): number;
+    /**
+     * Get total number of slots in the pool (1,024).
+     */
+    get_slot_count(): number;
+    /**
+     * Check if a given slot index is currently marked active.
+     */
+    is_slot_active(slot_id: number): boolean;
+    constructor();
+    /**
+     * Release previously acquired slot back to the zero-GC pool.
+     */
+    release_slot(slot_id: number): void;
+}
+
+/**
  * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
  */
 export function simd_xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
@@ -139,8 +236,10 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_asrcpllengine_free: (a: number, b: number) => void;
     readonly __wbg_audiocrypto_free: (a: number, b: number) => void;
     readonly __wbg_dspkernel_free: (a: number, b: number) => void;
+    readonly __wbg_dspworkerorchestrator_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
     readonly __wbg_get_stereosample_l: (a: number) => number;
     readonly __wbg_get_stereosample_r: (a: number) => number;
@@ -150,6 +249,12 @@ export interface InitOutput {
     readonly __wbg_set_stereosample_r: (a: number, b: number) => void;
     readonly __wbg_spectraldenoiser_free: (a: number, b: number) => void;
     readonly __wbg_stereosample_free: (a: number, b: number) => void;
+    readonly __wbg_wasmpacketpool_free: (a: number, b: number) => void;
+    readonly asrcpllengine_get_current_ppm: (a: number) => number;
+    readonly asrcpllengine_get_phase_increment: (a: number) => number;
+    readonly asrcpllengine_new: (a: number) => number;
+    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: any) => number;
+    readonly asrcpllengine_set_ppm_offset: (a: number, b: number) => void;
     readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_from_key: (a: number, b: number) => number;
@@ -168,6 +273,11 @@ export interface InitOutput {
     readonly dspkernel_set_write_idx: (a: number, b: number) => void;
     readonly dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
     readonly dspkernel_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => number;
+    readonly dspworkerorchestrator_get_fec_recovered_count: (a: number) => bigint;
+    readonly dspworkerorchestrator_get_processed_count: (a: number) => bigint;
+    readonly dspworkerorchestrator_new: (a: number) => number;
+    readonly dspworkerorchestrator_set_room_correction: (a: number, b: number, c: number, d: number) => void;
+    readonly dspworkerorchestrator_worker_decode_and_push: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly ebur128loudnessmeter_get_integrated_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_get_phase_correlation: (a: number) => number;
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
@@ -184,6 +294,14 @@ export interface InitOutput {
     readonly spectraldenoiser_new: () => number;
     readonly spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
     readonly spectraldenoiser_set_threshold: (a: number, b: number) => void;
+    readonly wasmpacketpool_acquire_next_slot: (a: number) => number;
+    readonly wasmpacketpool_acquire_slot: (a: number, b: number) => number;
+    readonly wasmpacketpool_get_pool_base_ptr: (a: number) => number;
+    readonly wasmpacketpool_get_slab_size: (a: number) => number;
+    readonly wasmpacketpool_get_slot_count: (a: number) => number;
+    readonly wasmpacketpool_is_slot_active: (a: number, b: number) => number;
+    readonly wasmpacketpool_new: () => number;
+    readonly wasmpacketpool_release_slot: (a: number, b: number) => void;
     readonly stereosample_new: (a: number, b: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

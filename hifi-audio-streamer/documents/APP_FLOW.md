@@ -13,6 +13,7 @@ This document outlines the complete system lifecycle, signaling handshake, conne
 7. [Security Notes](#7-security-notes)
 8. [v4.0.0 Studio & Enterprise Pipeline Flows](#8-v400-studio--enterprise-pipeline-flows)
 9. [v5.0.0 All-In-One Wasm & Rust High-Performance Flows](#9-v500-all-in-one-wasm--rust-high-performance-flows)
+10. [v6.0.0 Architecture Upgrades Flow](#10-v600-architecture-upgrades-flow)
 
 ---
 
@@ -273,4 +274,44 @@ graph LR
         RS -->|IP_TOS = 0xB8 Voice QoS| UDP[UDP Multicast Local LAN Engine]
     end
 ```
+
+---
+
+## 10. v6.0.0 Architecture Upgrades Flow
+
+### 10.1 Wasm Offscreen Background Worker Pool & Zero-Copy IPC Ring (`dsp-worker.js`)
+```mermaid
+sequenceDiagram
+    participant NET as Network Listener (`receiver.html`)
+    participant POOL as Wasm Linear Memory Slab Allocator (`packet_pool.rs`)
+    participant WORKER as Background Offscreen Worker (`dsp-worker.js`)
+    participant SAB as SharedArrayBuffer (Cache-Aligned Ring)
+    participant WORKLET as AudioWorklet Thread (`pcm-player.js`)
+
+    NET->>POOL: `acquire_next_slot()` -> returns `slotId` and exact byte offset (`1500 bytes`)
+    NET->>POOL: `TypedArray.set(packet)` direct to linear memory (`wasmMemory.buffer`)
+    NET->>WORKER: `postMessage({ command: 'decode_and_push', slotId })`
+    WORKER->>POOL: `worker_decode_and_push(slotId)` (SIMD decoding + room calibration)
+    WORKER->>SAB: Atomics atomic ring push into `SharedArrayBuffer`
+    WORKER->>POOL: `release_slot(slotId)` -> returns slot to circular linear memory pool
+    WORKLET->>SAB: Lock-free read via `Atomics.load()` directly into DAC output buffers
+```
+
+### 10.2 Continuous PPM ASRC PLL & Network QoS Coordinator Flow
+```mermaid
+graph TD
+    subgraph TelemetryLayer["Network QoS Coordinator (`path_coordinator.js`)"]
+        T1[Arriving Datagram Sequence & Arrival Delta] -->|EMA Jitter + Loss Rate| QC[PathCoordinator Evaluation Engine]
+        QC -->|Loss <= 0.5% & Jitter <= 3ms| T_ULTRA[Tier 1: 32-bit Float Native / 0% FEC / 128-sample buffer]
+        QC -->|Loss 0.5% - 2.5% or Jitter 3-10ms| T_STUDIO[Tier 2: 24-bit Studio PCM / 1:2 XOR Parity / Triplet Redundancy]
+        QC -->|Loss > 2.5% or Jitter > 10ms| T_SAFE[Tier 3: Hybrid Opus Base + PCM Residual / 1:1 High FEC]
+    end
+
+    subgraph ResamplingEngine["Continuous ASRC Engine (`asrc.rs`)"]
+        QC -->|PPM Phase Error Estimation| DLL[Kalman DLL Phase Tracker]
+        DLL -->|Dynamic Phase Increment| ASRC[AsrcPllEngine: 64-Phase Windowed Sinc Filter Table]
+        ASRC -->|Absorbs ±200 PPM Crystal Drift Continuously| OUT[Bit-Perfect Zero-Dropout Audio Output]
+    end
+```
+
 

@@ -1,5 +1,75 @@
 /* @ts-self-types="./dsp-kernel.d.ts" */
 
+/**
+ * Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
+ */
+export class AsrcPllEngine {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        AsrcPllEngineFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_asrcpllengine_free(ptr, 0);
+    }
+    /**
+     * Get current active PPM drift compensation offset.
+     * @returns {number}
+     */
+    get_current_ppm() {
+        const ret = wasm.asrcpllengine_get_current_ppm(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Get current fractional phase increment (`1.0 + ppm * 1e-6`).
+     * @returns {number}
+     */
+    get_phase_increment() {
+        const ret = wasm.asrcpllengine_get_phase_increment(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {number} sample_rate
+     */
+    constructor(sample_rate) {
+        const ret = wasm.asrcpllengine_new(sample_rate);
+        this.__wbg_ptr = ret;
+        AsrcPllEngineFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Process input stereo sample block (`in_l`, `in_r`) and write continuous resampled
+     * output into (`out_l`, `out_r`). Returns number of output samples generated.
+     * @param {Float32Array} in_l
+     * @param {Float32Array} in_r
+     * @param {Float32Array} out_l
+     * @param {Float32Array} out_r
+     * @returns {number}
+     */
+    process_block(in_l, in_r, out_l, out_r) {
+        const ptr0 = passArrayF32ToWasm0(in_l, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArrayF32ToWasm0(in_r, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        var ptr3 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
+        var len3 = WASM_VECTOR_LEN;
+        const ret = wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, out_l, ptr3, len3, out_r);
+        return ret >>> 0;
+    }
+    /**
+     * Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
+     * @param {number} ppm
+     */
+    set_ppm_offset(ppm) {
+        wasm.asrcpllengine_set_ppm_offset(this.__wbg_ptr, ppm);
+    }
+}
+if (Symbol.dispose) AsrcPllEngine.prototype[Symbol.dispose] = AsrcPllEngine.prototype.free;
+
 export class AudioCrypto {
     static __wrap(ptr) {
         const obj = Object.create(AudioCrypto.prototype);
@@ -217,6 +287,80 @@ export class DspKernel {
     }
 }
 if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
+
+/**
+ * Background Worker Orchestrator structure managing offscreen worker state and ring pointers.
+ */
+export class DspWorkerOrchestrator {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DspWorkerOrchestratorFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_dspworkerorchestrator_free(ptr, 0);
+    }
+    /**
+     * Get count of packets recovered via SIMD XOR parity inside the offscreen worker.
+     * @returns {bigint}
+     */
+    get_fec_recovered_count() {
+        const ret = wasm.dspworkerorchestrator_get_fec_recovered_count(this.__wbg_ptr);
+        return BigInt.asUintN(64, ret);
+    }
+    /**
+     * Get total count of packets processed by the offscreen worker.
+     * @returns {bigint}
+     */
+    get_processed_count() {
+        const ret = wasm.dspworkerorchestrator_get_processed_count(this.__wbg_ptr);
+        return BigInt.asUintN(64, ret);
+    }
+    /**
+     * @param {number} audio_ring_cap
+     */
+    constructor(audio_ring_cap) {
+        const ret = wasm.dspworkerorchestrator_new(audio_ring_cap);
+        this.__wbg_ptr = ret;
+        DspWorkerOrchestratorFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Set 6-band room acoustic calibration biquad coefficients for background processing.
+     * @param {boolean} enabled
+     * @param {Float32Array} coeffs
+     */
+    set_room_correction(enabled, coeffs) {
+        const ptr0 = passArrayF32ToWasm0(coeffs, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.dspworkerorchestrator_set_room_correction(this.__wbg_ptr, enabled, ptr0, len0);
+    }
+    /**
+     * Decode raw datagram packet, apply background biquad room correction if active,
+     * and push decoded float stereo samples into the target `alignas(64)` SPSC SharedArrayBuffer.
+     * Returns number of stereo samples pushed.
+     *
+     * `ring_header_ptr` points to the 64-byte aligned header of the SharedArrayBuffer:
+     *   offset 0: write_head (u32)
+     *   offset 16: read_tail (u32)
+     *   offset 32: capacity (u32)
+     *   offset 64: payload start (Float32Array interleaving L/R or byte payload)
+     * @param {Uint8Array} packet_data
+     * @param {number} ring_header_ptr
+     * @param {number} ring_payload_ptr
+     * @param {number} ring_payload_cap_samples
+     * @returns {number}
+     */
+    worker_decode_and_push(packet_data, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) {
+        const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dspworkerorchestrator_worker_decode_and_push(this.__wbg_ptr, ptr0, len0, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) DspWorkerOrchestrator.prototype[Symbol.dispose] = DspWorkerOrchestrator.prototype.free;
 
 /**
  * ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
@@ -457,6 +601,87 @@ export class StereoSample {
 if (Symbol.dispose) StereoSample.prototype[Symbol.dispose] = StereoSample.prototype.free;
 
 /**
+ * Zero-GC Packet Pool struct holding linear memory slabs.
+ */
+export class WasmPacketPool {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmPacketPoolFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmpacketpool_free(ptr, 0);
+    }
+    /**
+     * Allocate next sequential slot from the ring automatically. Returns `(slot_id, ptr)`.
+     * @returns {number}
+     */
+    acquire_next_slot() {
+        const ret = wasm.wasmpacketpool_acquire_next_slot(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Acquire next available circular slot and return pointer to its 1,500-byte memory block.
+     * Returns 0 if slot is out of bounds (should never happen with modular arithmetic).
+     * @param {number} slot_id
+     * @returns {number}
+     */
+    acquire_slot(slot_id) {
+        const ret = wasm.wasmpacketpool_acquire_slot(this.__wbg_ptr, slot_id);
+        return ret >>> 0;
+    }
+    /**
+     * Get raw pointer to the base of the entire slab buffer in Wasm linear memory.
+     * @returns {number}
+     */
+    get_pool_base_ptr() {
+        const ret = wasm.wasmpacketpool_get_pool_base_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Get fixed size of each slab in bytes (1,500).
+     * @returns {number}
+     */
+    get_slab_size() {
+        const ret = wasm.wasmpacketpool_get_slab_size(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Get total number of slots in the pool (1,024).
+     * @returns {number}
+     */
+    get_slot_count() {
+        const ret = wasm.wasmpacketpool_get_slot_count(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Check if a given slot index is currently marked active.
+     * @param {number} slot_id
+     * @returns {boolean}
+     */
+    is_slot_active(slot_id) {
+        const ret = wasm.wasmpacketpool_is_slot_active(this.__wbg_ptr, slot_id);
+        return ret !== 0;
+    }
+    constructor() {
+        const ret = wasm.wasmpacketpool_new();
+        this.__wbg_ptr = ret;
+        WasmPacketPoolFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Release previously acquired slot back to the zero-GC pool.
+     * @param {number} slot_id
+     */
+    release_slot(slot_id) {
+        wasm.wasmpacketpool_release_slot(this.__wbg_ptr, slot_id);
+    }
+}
+if (Symbol.dispose) WasmPacketPool.prototype[Symbol.dispose] = WasmPacketPool.prototype.free;
+
+/**
  * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
  * @param {Uint8Array} primary
  * @param {Uint8Array} parity
@@ -498,12 +723,18 @@ function __wbg_get_imports() {
     };
 }
 
+const AsrcPllEngineFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_asrcpllengine_free(ptr, 1));
 const AudioCryptoFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_audiocrypto_free(ptr, 1));
 const DspKernelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_dspkernel_free(ptr, 1));
+const DspWorkerOrchestratorFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_dspworkerorchestrator_free(ptr, 1));
 const EbuR128LoudnessMeterFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_ebur128loudnessmeter_free(ptr, 1));
@@ -519,6 +750,9 @@ const SpectralDenoiserFinalization = (typeof FinalizationRegistry === 'undefined
 const StereoSampleFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stereosample_free(ptr, 1));
+const WasmPacketPoolFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmpacketpool_free(ptr, 1));
 
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;

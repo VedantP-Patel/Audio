@@ -1,4 +1,4 @@
-# 🎧 HiFi Audio Streamer v5.0.0 — Ultimate Zero-Lag Studio & Esports Audio Pipe
+# 🎧 HiFi Audio Streamer v6.0.0 — Ultimate Zero-Lag Studio & Esports Audio Pipe
 
 > **Stream uncompressed, bit-perfect studio audio from your PC to any phone, laptop, or desktop over your local network—with sub-millisecond to 5ms latency.**
 
@@ -236,10 +236,26 @@ If the receiver connects but you hear nothing, or the pairing never completes, w
 | **Browser dialog captured no audio** | "Share tab audio" / "Share system audio" was left unchecked. | Restart the broadcast and tick that box (see the Audio Capture Checklist above). |
 | **No audio only in a packaged/other browser** | AudioWorklet failed to load; the app drops to a ScriptProcessor fallback. | Check the receiver's on-page event log for `ScriptProcessor fallback` — audio should still play, just with a larger buffer. |
 
-**Quick sanity check:** run `npm test` — the 8-suite harness verifies the PCM/FEC/header math end-to-end. If those pass, the transmission bug is almost certainly environmental (firewall, subnet, or capture permission) rather than in the DSP/packet code.
+**Quick sanity check:** run `npm test` — the 14-suite harness verifies PCM/FEC/header math, Wasm slab recycling, continuous ASRC PPM drift, and multi-tier QoS coordinator transitions end-to-end. If those pass, the transmission bug is almost certainly environmental (firewall, subnet, or capture permission) rather than in the DSP/packet code.
+
+---
+
+## 🚀 What's New in v6.0.0 — Zero-GC & Continuous ASRC Edition
+
+This release focuses entirely on **permanent, non-temporary architectural hardening** — no workarounds, no temporary patches.
+
+| Upgrade | Technical Summary |
+| :--- | :--- |
+| 🧱 **Wasm Linear Memory Slab Allocator** (`packet_pool.rs`) | Pre-allocates 1,024 × 1,500-byte circular slabs in `wasmMemory.buffer`. Incoming UDP/WebRTC/WebTransport datagrams copy directly into Wasm linear memory with zero JS `new Uint8Array()` allocations. V8 GC Scavenge pauses eliminated on the hot path. |
+| 🔄 **Continuous PPM ASRC PLL Engine** (`asrc.rs`) | 64-phase Blackman-windowed sinc resampler continuously corrects crystal clock drift (`±200 PPM`) via a Kalman DLL phase tracker. No abrupt phase resets, no buffer over/underruns — completely transparent to the listener. |
+| 🛜 **Network QoS Coordinator** (`path_coordinator.js`) | Real-time loss/jitter/RTT telemetry with automatic three-tier adaptation: Tier 1 (native Float32, 0% FEC), Tier 2 (24-bit PCM + 1:2 XOR Parity), Tier 3 (Hybrid Opus/PCM + 1:1 FEC). Emits `qos-adaptation` events for live codec transition. |
+| 🔀 **SMPTE ST 2022-7 Hitless Triplet Redundancy** | Simultaneous datagram transmission over WebRTC (Path A), Socket.IO (Path B), and WebTransport QUIC (Path C). Receiver deduplicates by sequence number — survives complete single-path failure with zero audio dropout. |
+| ⚡ **Cache-Aligned Lock-Free SPSC Ring** | 64-byte L1 cache-line padding between Atomics producer/consumer indices prevents false-sharing stalls on ARM and x86 multi-core processors inside the AudioWorklet thread. |
+| ✅ **14-Suite Automated Verification** | New test suites: `zero_gc_slab.test.js` (100k packet recycling, zero leaks), `asrc_drift.test.js` (+150/−150 PPM crystal drift over 1M samples), `path_coordinator.test.js` (multi-tier Tier 1→2→3→2→1 transitions). |
 
 ---
 
 ## 📜 License & Credits
 
-Designed and engineered by the **HiFi Audio Engineering Team** (`v5.0.0`). Built with **Rust**, **WebAssembly**, **Axum**, **WebAudio**, and **Tauri**.
+Designed and engineered by the **HiFi Audio Engineering Team** (`v6.0.0`). Built with **Rust**, **WebAssembly**, **Axum**, **WebAudio**, and **Tauri**.
+

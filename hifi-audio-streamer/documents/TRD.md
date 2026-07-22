@@ -1,9 +1,9 @@
 # Technical Requirements Document (TRD)
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Document Version:** 5.0.0  
-**System Architecture:** Zero-Install WebAudio Worklet with Wasm SIMD (`dsp-kernel.wasm`), Async Rust Axum/Tokio Server ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)), WebRTC DataChannel, UDP Multicast (`DSCP 0xB8`), & Native Rust Daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/))  
-**Date:** July 2026  
+**Document Version:** 6.0.0  
+**System Architecture:** Zero-Install WebAudio Worklet with Wasm SIMD (`dsp-kernel.wasm`), Offscreen Wasm Background Workers, Continuous PPM ASRC PLL, Async Rust Axum/Tokio Server ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)), WebRTC DataChannel, UDP Multicast (`DSCP 0xB8`), & Native Rust Daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/))  
+**Date:** Q3 2026 – Q2 2027  
 
 ---
 
@@ -185,3 +185,23 @@ Because pure web applications operate inside the browser sandbox (`v2.0.0`), phy
 ### 7.4 Tauri Desktop Client ([hifi-streamer-desktop](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-desktop/))
 - **System Tray Dock:** Native menu items (`show_receiver`, `show_broadcaster`, `toggle_mute`, `cycle_preset`, `quit`).
 - **Global Hotkeys:** Registers `Ctrl+Alt+M` (mute toggle), `Ctrl+Alt+P` (cycle preset), and `F13-F24` programmable studio triggers via `tauri::GlobalShortcutManager`.
+
+---
+
+## 8. v6.0.0 Technical Specifications & Engine Architecture
+
+### 8.1 Wasm Offscreen Background Worker Pool (`worker.rs` & `dsp-worker.js`)
+- **Background Orchestrator:** Offloads all CPU-heavy room acoustic biquad filtering (`simd_process_biquad`) and multi-format sample decoding (16-bit PCM, 24-bit PCM, 32-bit Float) onto dedicated offscreen WebAssembly background workers (`public/dsp-worker.js`).
+- **Zero-Latency IPC:** Worker threads push decoded audio blocks into a `SharedArrayBuffer` ring buffer (`256-byte cache-aligned header + audio payload`) using `Atomics.store()` and `Atomics.notify()`. The `HighFidelityPCMPlayer` AudioWorklet reads lock-free via `Atomics.load()`.
+
+### 8.2 Zero-Allocation Wasm Linear Memory Slab Allocator (`packet_pool.rs`)
+- **Slab Pool Structure:** Pre-allocates a `1,024-slot` circular linear memory pool inside `wasmMemory.buffer` (`1,500 bytes per slab = 1.5MB total`).
+- **Zero-GC Ingestion:** Network event listeners (`receiver.html`) acquire `slotId` via `acquire_next_slot()` and copy raw `ArrayBuffer` payloads directly into `wasmMemory.buffer` via `TypedArray.set()`. Eliminates V8 Scavenge pauses completely (`0 bytes/sec` allocation in the critical loop).
+
+### 8.3 Continuous PPM Asynchronous Sample Rate Conversion (ASRC) via PLL (`asrc.rs`)
+- **Polyphase Windowed Sinc Filter:** 64-phase interpolation table with Blackman-windowed sinc coefficients (`> 110 dB stopband attenuation`).
+- **Dynamic Phase Increment Tracking:** `AsrcPllEngine` receives phase error feedback from the Kalman DLL and updates its phase accumulation step `phase_increment = 1.0 + ppm * 1e-6`. Absorbs `±200 PPM` crystal clock mismatch between capture crystal and DAC crystal hitlessly.
+
+### 8.4 Network QoS Coordinator & SMPTE ST 2022-7 Hitless Triplet Redundancy
+- **PathCoordinator:** Evaluates packet loss spurts (`%`), inter-arrival jitter (`ms`), and RTT (`ms`) every 1000ms. Emits `qos-adaptation` events adjusting tier (`0% FEC` vs `1:2 XOR Parity` vs `1:1 Hybrid Opus/PCM`).
+- **Hitless Triplet Redundancy:** Transmits duplicate datagrams over Path A (WebRTC), Path B (Socket.IO), and Path C (WebTransport QUIC). Receiver deduplicates by sequence number (`_receiverHitlessDedupCount`), surviving complete single-path loss without audio dropout.

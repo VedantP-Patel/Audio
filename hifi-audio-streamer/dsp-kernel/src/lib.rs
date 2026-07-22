@@ -5,6 +5,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod simd_ops;
+mod worker;
+pub use worker::*;
+mod packet_pool;
+pub use packet_pool::*;
+mod asrc;
+pub use asrc::*;
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unused_imports)]

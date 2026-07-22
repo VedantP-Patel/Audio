@@ -242,3 +242,41 @@ The Rust background daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-s
 
 #### Binary Audio Packet Bridge
 Binary WebSocket messages sent to `ws://127.0.0.1:3001` follow the standard 8-byte header (`formatTag`, `sampleRateCode`, `sequenceNumber`) + interleaved PCM/Float payload. The daemon parses `formatTag` (`0 = int16`, `1 = float32`, `4 = int24`, `5 = hybrid`) and writes directly into the `cpal` exclusive ring buffer.
+
+---
+
+## 10. v6.0.0 Architecture & Transport Schema Upgrades
+
+### 10.1 Multi-Path Triplet Redundancy Signaling & Datagram Schema
+To support SMPTE ST 2022-7 Hitless Triplet Redundancy across disparate network transports, `audio-stream-chunk-targeted` messages carry path identification:
+```json
+{
+  "target": "receiver-socket-id",
+  "chunk": "<ArrayBuffer / Binary Datagram>",
+  "path": "A" // 'A': WebRTC DataChannel (Primary P2P UDP), 'B': Socket.IO Volatile Relay, 'C': WebTransport QUIC Datagram
+}
+```
+
+### 10.2 Dynamic QoS Adaptation Handshake (`qos-adaptation`)
+When `PathCoordinator` evaluates packet loss spurts or high inter-arrival jitter, it emits real-time adaptation payloads:
+```json
+{
+  "type": "qos-adaptation",
+  "oldTier": 1,
+  "newTier": 2,
+  "formatTag": 4,
+  "fecDensity": "1:2",
+  "lossRatePercent": 1.48,
+  "jitterMs": 4.5,
+  "rttMs": 45.0,
+  "reason": "Moderate loss (1.48%) or jitter (4.50ms)"
+}
+```
+
+### 10.3 Wasm Linear Memory Slab Allocator Layout
+When packets arrive over WebTransport (`/transport/:pin/:sessionId`), WebRTC, or WebSocket, they bypass JavaScript `new Uint8Array` allocations and write directly into fixed-block `wasmMemory.buffer` slabs:
+- **Total Slabs (`SLAB_COUNT`)**: `1,024 slots`
+- **Slab Size (`SLAB_SIZE`)**: `1,500 bytes` (Max Ethernet MTU)
+- **Total Linear Memory Footprint**: `1.5 MB` (Pre-allocated at bootstrap)
+- **Slot Tracking**: Bitmask index inside `packet_pool.rs` with `acquire_next_slot()` and `release_slot(slotId)`.
+

@@ -1,7 +1,7 @@
 # UI/UX Design Brief & Ergonomics Specification ([UI_UX_BRIEF.md](file:///d:/Audio/documents/UI_UX_BRIEF.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Design System Name:** Obsidian Cyber-Studio (`v5.0.0` All-In-One Edition)
+**Design System Name:** Obsidian Cyber-Studio (`v6.0.0` Sub-Millisecond & Continuous ASRC Edition)
 **Design Philosophy:** Premium High-Fidelity Glassmorphism paired with High-Contrast Esports Functional Ergonomics — engineered for both audiophile precision and colorblind-safe, keyboard-accessible operation under real-time pressure.
 
 ---
@@ -145,5 +145,19 @@ When viewed on mobile devices (`isMobile = true`), the UI automatically transiti
 
 ## 5. Open Items for Engineering Review
 - Confirm actual contrast ratios for `--amber`/`--rose` at `0.75` panel opacity over worst-case bright backgrounds.
-- Decide whether preset buttons need real haptic feedback (Vibration API) on supported mobile browsers, or visual-only is sufficient.
 - Define the exact retry/backoff schedule for the receiver reconnection banner (Section 2.3).
+
+---
+
+## 6. v6.0.0 Telemetry & QoS Adaptation UI/UX
+
+### 6.1 Real-Time Auto-QOS Badge & Pill Indicators
+- **QoS Adaptation Pill:** When `PathCoordinator` triggers an automatic transition (`qos-adaptation` event), the broadcaster and receiver header pills pulse softly with state transitions:
+  - **Tier 1 (Ultra-Lossless):** Emerald `#10b981` border with `AUTO-QOS (32-BIT FLOAT / 0% FEC)`.
+  - **Tier 2 (Studio Protected):** Amber `#f59e0b` border with `AUTO-QOS (24-BIT PCM / 1:2 FEC)`.
+  - **Tier 3 (Hybrid Safe Mode):** Rose `#f43f5e` border with `⚡ AUTO-QOS: STEPPED DOWN TO HYBRID`.
+
+### 6.2 Zero-GC & Continuous ASRC Status Display
+- **Slab Pool Indicator:** Shows `LINEAR SLAB POOL: ACTIVE (0 V8 GC PAUSES)` inside receiver diagnostics when `window._wasmPacketPool` is wired.
+- **Continuous ASRC Drift Gauge:** Displays live PPM compensation offset (`e.g., PLL DRIFT: +14.2 PPM`) calculated directly by `AsrcPllEngine`.
+

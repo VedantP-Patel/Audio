@@ -1,0 +1,140 @@
+/**
+ * path_coordinator.js — Network QoS Coordinator & Dynamic Bitrate/Codec Shaping Engine
+ *
+ * Monitors real-time transport telemetry (packet loss rate, inter-arrival jitter, RTT,
+ * and multi-path deduplication rates) across WebTransport QUIC, WebRTC DataChannels, and TCP pipes.
+ * Dynamically signals `qos-adaptation` events to adjust FEC density (0%, 1:2, 1:1),
+ * codec selection (32-bit Float -> 24-bit PCM -> Hybrid Opus/PCM), and Kalman DLL target buffer
+ * depth automatically without dropping audio frames or tearing down connections.
+ */
+
+export class PathCoordinator {
+    constructor(options = {}) {
+        this.onQosAdaptation = options.onQosAdaptation || (() => {});
+        this.sampleRate = options.sampleRate || 48000;
+        this.currentTier = 1; // 1: Audiophile Ultra-Lossless, 2: Studio Protected, 3: Hybrid Safe
+        this.fecDensity = '0%'; // '0%', '1:2', '1:1'
+        this.lastLossRate = 0.0;
+        this.lastJitterMs = 0.0;
+        this.lastRttMs = 0.0;
+        this.lastSeqSeen = 0;
+        this.packetsReceived = 0;
+        this.packetsDropped = 0;
+        this.evaluationIntervalMs = options.intervalMs || 1000;
+        this._intervalId = null;
+    }
+
+    start() {
+        if (this._intervalId) return;
+        this._intervalId = setInterval(() => this.evaluateMetrics(), this.evaluationIntervalMs);
+    }
+
+    stop() {
+        if (this._intervalId) {
+            clearInterval(this._intervalId);
+            this._intervalId = null;
+        }
+    }
+
+    /**
+     * Feed per-packet sequence telemetry from transport listener (`receiver.html`).
+     * @param {number} seq - Sequence number of arriving datagram packet.
+     * @param {number} arrivalDeltaMs - Inter-arrival delta in milliseconds.
+     */
+    recordPacketArrival(seq, arrivalDeltaMs = 2.67) {
+        this.packetsReceived++;
+        if (this.lastSeqSeen !== 0 && seq > this.lastSeqSeen + 1) {
+            const gap = (seq - this.lastSeqSeen - 1) >>> 0;
+            if (gap < 100) {
+                this.packetsDropped += gap;
+            }
+        }
+        this.lastSeqSeen = seq;
+
+        // Exponential Moving Average (EMA) for Inter-Arrival Jitter calculation
+        const expectedDelta = (128 / this.sampleRate) * 1000.0; // ~2.67ms for 128 samples @ 48kHz
+        const instantaneousJitter = Math.abs(arrivalDeltaMs - expectedDelta);
+        this.lastJitterMs = 0.9 * this.lastJitterMs + 0.1 * instantaneousJitter;
+    }
+
+    /**
+     * Feed RTT telemetry from STUN/ICE heartbeat or WebTransport QUIC statistics.
+     * @param {number} rttMs - Round-trip time in milliseconds.
+     */
+    recordRtt(rttMs) {
+        this.lastRttMs = 0.8 * this.lastRttMs + 0.2 * rttMs;
+    }
+
+    /**
+     * Periodic evaluation loop deciding whether to upgrade or downgrade QoS tier.
+     */
+    evaluateMetrics() {
+        const total = this.packetsReceived + this.packetsDropped;
+        if (total === 0) return;
+
+        const lossRatePercent = (this.packetsDropped / total) * 100.0;
+        this.lastLossRate = lossRatePercent;
+
+        // Reset epoch counters
+        this.packetsReceived = 0;
+        this.packetsDropped = 0;
+
+        let newTier = this.currentTier;
+        let newFec = this.fecDensity;
+        let newFormatTag = 1; // Default 32-bit Float
+        let reason = '';
+
+        if (lossRatePercent > 2.5 || this.lastJitterMs > 10.0 || this.lastRttMs > 150.0) {
+            // Tier 3: Hybrid Perceptual Safe Mode (Severe network impairment)
+            newTier = 3;
+            newFec = '1:1';
+            newFormatTag = 5; // Hybrid Opus/PCM
+            reason = `High packet loss (${lossRatePercent.toFixed(2)}%) or jitter (${this.lastJitterMs.toFixed(2)}ms)`;
+        } else if (lossRatePercent > 0.5 || this.lastJitterMs > 3.0 || this.lastRttMs > 60.0) {
+            // Tier 2: Studio Protected Lossless Mode (Moderate network jitter/loss)
+            newTier = 2;
+            newFec = '1:2';
+            newFormatTag = 4; // 24-Bit Studio PCM with XOR Parity
+            reason = `Moderate loss (${lossRatePercent.toFixed(2)}%) or jitter (${this.lastJitterMs.toFixed(2)}ms)`;
+        } else {
+            // Tier 1: Audiophile Ultra-Lossless Mode (Clean LAN / Fiber condition)
+            newTier = 1;
+            newFec = '0%';
+            newFormatTag = 1; // 32-Bit Float Native
+            reason = `Clean channel condition (loss: ${lossRatePercent.toFixed(2)}%, jitter: ${this.lastJitterMs.toFixed(2)}ms)`;
+        }
+
+        if (newTier !== this.currentTier || newFec !== this.fecDensity) {
+            const oldTier = this.currentTier;
+            this.currentTier = newTier;
+            this.fecDensity = newFec;
+
+            const adaptationPayload = {
+                type: 'qos-adaptation',
+                oldTier,
+                newTier,
+                formatTag: newFormatTag,
+                fecDensity: newFec,
+                lossRatePercent: Number(lossRatePercent.toFixed(2)),
+                jitterMs: Number(this.lastJitterMs.toFixed(2)),
+                rttMs: Number(this.lastRttMs.toFixed(2)),
+                reason
+            };
+
+            this.onQosAdaptation(adaptationPayload);
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('qos-adaptation', { detail: adaptationPayload }));
+            }
+        }
+    }
+
+    getSummary() {
+        return {
+            tier: this.currentTier,
+            fecDensity: this.fecDensity,
+            lossRatePercent: Number(this.lastLossRate.toFixed(2)),
+            jitterMs: Number(this.lastJitterMs.toFixed(2)),
+            rttMs: Number(this.lastRttMs.toFixed(2))
+        };
+    }
+}

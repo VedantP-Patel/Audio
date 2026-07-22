@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD)
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Document Version:** 5.0.0  
-**Status:** Approved & Production Ready (All-In-One Wasm + Rust Edition)  
-**Date:** July 2026  
+**Document Version:** 6.0.0  
+**Status:** Approved & Production Ready (v6.0.0 Sub-Millisecond Zero-GC & Continuous ASRC Edition)  
+**Date:** Q3 2026 – Q2 2027  
 **Target Platforms:** Web (Chrome, Edge, Firefox, Safari), Desktop (macOS / Windows / Linux), Mobile (iOS / Android)
 
 ---
@@ -168,3 +168,14 @@ Mobile devices (`iOS Safari` and `Android Chrome`) face strict GPU and CPU power
 - **Added O(1) Local Subnet UDP Multicast (`239.255.0.1:41234`):** Broadcaster streams single packets over LAN multicast, allowing unlimited local receivers with zero server CPU scaling.
 - **Added Standalone Rust Desktop Daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/)):** Native background daemon utilizing `cpal` with a local WebSocket bridge (`ws://127.0.0.1:3001`), opening a low-latency **shared-mode** hardware output stream (32-sample buffer, time-critical thread priority). True WASAPI Exclusive / CoreAudio / ASIO mixer-bypass is scaffolded (an `exclusive` command flag exists) but **not yet implemented** — see [IMPLEMENTATION_PLAN.md](file:///d:/Audio/documents/IMPLEMENTATION_PLAN.md) §4.1.
 - **Added Tauri Native Desktop Application ([hifi-streamer-desktop](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-desktop/)):** Native desktop package bundling [receiver.html](file:///d:/Audio/hifi-audio-streamer/public/receiver.html) and [broadcaster.html](file:///d:/Audio/hifi-audio-streamer/public/broadcaster.html) with global system hotkeys (`Ctrl+Alt+M` instant mute, `Ctrl+Alt+P` preset cycling) and system tray dock integration.
+
+---
+
+## 9. Summary of Architectural Upgrades (Changelog v6.0.0)
+- **Wasm Offscreen Background Worker Pool (`dsp-worker.js` / `worker.rs`):** Offloads multi-format sample decoding and 6-band room acoustic calibration biquads out of the main browser UI and AudioWorklet threads into a dedicated offscreen Wasm worker loop. Communicates over a lock-free `SharedArrayBuffer` ring buffer for zero-latency synchronization.
+- **Zero-Allocation Wasm Linear Memory Slab Allocator (`packet_pool.rs`):** Eliminates V8 Garbage Collection (`Scavenge`) pauses during live streaming by pre-allocating a 1024-slot circular linear memory slab pool (`1,500 bytes each = 1.5MB`) inside `wasmMemory.buffer`. Network listeners copy datagrams directly into Wasm pointers without allocating temporary `Uint8Array` objects.
+- **Continuous PPM Asynchronous Sample Rate Conversion (ASRC) PLL (`asrc.rs`):** Implements a continuous fractional polyphase resampling engine with 64 Blackman-windowed sinc branches. Modulates `phase_increment` continuously based on Kalman DLL phase estimates, absorbing up to `±200 PPM` crystal clock drift between sender and receiver hardware without phase resets or buffer overruns.
+- **Network QoS Coordinator & Dynamic Shaping Engine (`path_coordinator.js`):** Evaluates real-time packet loss spurts, inter-arrival jitter (`ms`), and RTT (`ms`) across multi-path transports. Dynamically emits `qos-adaptation` events adjusting between Tier 1 (`0% FEC`), Tier 2 (`1:2 XOR Parity`), and Tier 3 (`1:1 Hybrid Opus/PCM Safe Mode`).
+- **SMPTE ST 2022-7 Hitless Triplet Redundancy:** Multi-path datagram duplication across WebRTC DataChannel (Path A), Socket.IO (Path B), and WebTransport QUIC (Path C) with sequence number deduplication (`_receiverHitlessDedupCount`).
+- **Cache-Aligned Lock-Free SPSC Ring Layout:** 64-byte L1 cache-line padding between producer and consumer indices (`indices 0, 16, 32, 48`) preventing false sharing stalls on multi-core ARM/x86 processors.
+
