@@ -418,10 +418,14 @@ impl DspKernel {
 /// ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub struct EbuR128LoudnessMeter {
-    // Stage 1 pre-filter state (High-shelf boost)
+    // Stage 1 pre-filter input history (x[n-1], x[n-2])
     z1_l1: f32, z2_l1: f32, z1_r1: f32, z2_r1: f32,
-    // Stage 2 RLB high-pass state
+    // Stage 1 pre-filter output history (y[n-1], y[n-2])
+    w1_l1: f32, w2_l1: f32, w1_r1: f32, w2_r1: f32,
+    // Stage 2 RLB high-pass input history
     z1_l2: f32, z2_l2: f32, z1_r2: f32, z2_r2: f32,
+    // Stage 2 RLB high-pass output history
+    w1_l2: f32, w2_l2: f32, w1_r2: f32, w2_r2: f32,
     // Sliding energy accumulators
     energy_sum_l: f64,
     energy_sum_r: f64,
@@ -438,7 +442,9 @@ impl EbuR128LoudnessMeter {
     pub fn new() -> Self {
         Self {
             z1_l1: 0.0, z2_l1: 0.0, z1_r1: 0.0, z2_r1: 0.0,
+            w1_l1: 0.0, w2_l1: 0.0, w1_r1: 0.0, w2_r1: 0.0,
             z1_l2: 0.0, z2_l2: 0.0, z1_r2: 0.0, z2_r2: 0.0,
+            w1_l2: 0.0, w2_l2: 0.0, w1_r2: 0.0, w2_r2: 0.0,
             energy_sum_l: 1e-12,
             energy_sum_r: 1e-12,
             cross_sum: 0.0,
@@ -455,21 +461,25 @@ impl EbuR128LoudnessMeter {
         let b0_1 = 1.53512485958697; let b1_1 = -2.69169618940638; let b2_1 = 1.19839281085285;
         let a1_1 = -1.69065929318241; let a2_1 = 0.73248077421585;
 
-        let k1_l = b0_1 * l + b1_1 * self.z1_l1 + b2_1 * self.z2_l1 - a1_1 * self.z1_l1 - a2_1 * self.z2_l1;
+        let k1_l = b0_1 * l + b1_1 * self.z1_l1 + b2_1 * self.z2_l1 - a1_1 * self.w1_l1 - a2_1 * self.w2_l1;
         self.z2_l1 = self.z1_l1; self.z1_l1 = l;
+        self.w2_l1 = self.w1_l1; self.w1_l1 = k1_l;
 
-        let k1_r = b0_1 * r + b1_1 * self.z1_r1 + b2_1 * self.z2_r1 - a1_1 * self.z1_r1 - a2_1 * self.z2_r1;
+        let k1_r = b0_1 * r + b1_1 * self.z1_r1 + b2_1 * self.z2_r1 - a1_1 * self.w1_r1 - a2_1 * self.w2_r1;
         self.z2_r1 = self.z1_r1; self.z1_r1 = r;
+        self.w2_r1 = self.w1_r1; self.w1_r1 = k1_r;
 
         // Stage 2: RLB High-pass filter (~38 Hz cutoff)
         let b0_2 = 1.0; let b1_2 = -2.0; let b2_2 = 1.0;
         let a1_2 = -1.99004745483398; let a2_2 = 0.99007225036621;
 
-        let k2_l = b0_2 * k1_l + b1_2 * self.z1_l2 + b2_2 * self.z2_l2 - a1_2 * self.z1_l2 - a2_2 * self.z2_l2;
+        let k2_l = b0_2 * k1_l + b1_2 * self.z1_l2 + b2_2 * self.z2_l2 - a1_2 * self.w1_l2 - a2_2 * self.w2_l2;
         self.z2_l2 = self.z1_l2; self.z1_l2 = k1_l;
+        self.w2_l2 = self.w1_l2; self.w1_l2 = k2_l;
 
-        let k2_r = b0_2 * k1_r + b1_2 * self.z1_r2 + b2_2 * self.z2_r2 - a1_2 * self.z1_r2 - a2_2 * self.z2_r2;
+        let k2_r = b0_2 * k1_r + b1_2 * self.z1_r2 + b2_2 * self.z2_r2 - a1_2 * self.w1_r2 - a2_2 * self.w2_r2;
         self.z2_r2 = self.z1_r2; self.z1_r2 = k1_r;
+        self.w2_r2 = self.w1_r2; self.w1_r2 = k2_r;
 
         // Accumulate mean square energy and cross correlation
         self.energy_sum_l += (k2_l as f64) * (k2_l as f64);
@@ -562,9 +572,12 @@ impl HrtfBinauralEngine {
 pub struct RoomCorrectionFilter {
     // b0, b1, b2, a1, a2 for each of 6 bands
     coeffs: [[f32; 5]; 6],
-    // State filters z1, z2 per band per channel
+    // Input history x[n-1], x[n-2] per band per channel
     z_l: [[f32; 2]; 6],
     z_r: [[f32; 2]; 6],
+    // Output history y[n-1], y[n-2] per band per channel
+    w_l: [[f32; 2]; 6],
+    w_r: [[f32; 2]; 6],
     enabled: bool,
 }
 
@@ -576,6 +589,8 @@ impl RoomCorrectionFilter {
             coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0]; 6],
             z_l: [[0.0; 2]; 6],
             z_r: [[0.0; 2]; 6],
+            w_l: [[0.0; 2]; 6],
+            w_r: [[0.0; 2]; 6],
             enabled: false,
         }
     }
@@ -600,14 +615,18 @@ impl RoomCorrectionFilter {
 
         for b in 0..6 {
             let [b0, b1, b2, a1, a2] = self.coeffs[b];
-            let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.z_l[b][0] - a2 * self.z_l[b][1];
+            let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.w_l[b][0] - a2 * self.w_l[b][1];
             self.z_l[b][1] = self.z_l[b][0];
             self.z_l[b][0] = curr_l;
+            self.w_l[b][1] = self.w_l[b][0];
+            self.w_l[b][0] = out_l;
             curr_l = out_l;
 
-            let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.z_r[b][0] - a2 * self.z_r[b][1];
+            let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.w_r[b][0] - a2 * self.w_r[b][1];
             self.z_r[b][1] = self.z_r[b][0];
             self.z_r[b][0] = curr_r;
+            self.w_r[b][1] = self.w_r[b][0];
+            self.w_r[b][0] = out_r;
             curr_r = out_r;
         }
 

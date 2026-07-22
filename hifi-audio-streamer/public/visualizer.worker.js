@@ -31,6 +31,7 @@ self.onmessage = function(e) {
             canvasWidth = offscreen.width || 800;
             canvasHeight = offscreen.height || 250;
             startLoop();
+            self.postMessage({ type: 'ready' });
         }
     } else if (data.command === 'set-hidden') {
         isHidden = !!data.hidden;
@@ -52,6 +53,9 @@ self.onmessage = function(e) {
         if (data.vizMode) vizMode = data.vizMode;
         if (typeof data.phaseCorrelation !== 'undefined') phaseCorrelation = data.phaseCorrelation;
         if (typeof data.lufsIntegrated !== 'undefined') lufsIntegrated = data.lufsIntegrated;
+        if (!isHidden && !animId && ctx) {
+            startLoop();
+        }
     } else if (data.command === 'set-mode') {
         if (data.vizMode) vizMode = data.vizMode;
     } else if (data.command === 'resize') {
@@ -64,10 +68,13 @@ self.onmessage = function(e) {
 
 function startLoop() {
     if (animId) cancelAnimationFrame(animId);
+    animId = null;
     function loop() {
         if (!isHidden && ctx) {
             renderFrame();
             animId = requestAnimationFrame(loop);
+        } else {
+            animId = null;
         }
     }
     animId = requestAnimationFrame(loop);

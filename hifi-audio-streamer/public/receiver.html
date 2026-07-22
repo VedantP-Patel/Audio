@@ -2837,6 +2837,19 @@
                     lastBytesReceived = totalBytesReceived;
                     const mf = document.getElementById('metricFormat'); if (mf) mf.textContent = activeFormatText;
 
+                    if (fallbackScriptNode) {
+                        const elPillText = document.getElementById('readyPillText');
+                        const hwLatMs = audioCtx ? ((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000 : 0;
+                        const hwStr = hwLatMs > 0 ? ` (+${hwLatMs.toFixed(1)} ms HW)` : '';
+                        const approxBufMs = Math.round((fallbackCount / (audioCtx.sampleRate || 48000)) * 1000);
+                        if (elPillText && totalBytesReceived > 0) {
+                            elPillText.textContent = `⚠️ SYNC ACTIVE · FALLBACK STREAMING (${approxBufMs}MS BUFFER${hwStr.toUpperCase()})`;
+                        }
+                        const cb = document.getElementById('chipBuffer'); if (cb) cb.textContent = `${approxBufMs} ms${hwStr}`;
+                        const cs = document.getElementById('chipStatus'); if (cs) cs.textContent = 'ScriptProcessor Fallback';
+                        const elLat = document.getElementById('metricLatency'); if (elLat) elLat.textContent = `${approxBufMs} ms${hwStr}`;
+                    }
+
                     const depthMs = Math.round(LookAheadBuffer * 1000);
                     const container = LookAheadBuffer > 0.018 ? '64-Bit Float PCM' : '32-Bit Float PCM';
                     const ct = document.getElementById('cpuLoadText'); if (ct) ct.textContent = `${depthMs} ms`;
@@ -3597,6 +3610,7 @@
         }
 
         async function initAudioEngine(sampleRate) {
+            window._attemptedSampleRate = sampleRate;
             if (audioCtx && audioCtx.sampleRate !== sampleRate) {
                 stopKeepAlive();
                 const _oldOut = document.getElementById('audioOutputEl');
@@ -3608,7 +3622,12 @@
             const isMobile = window.innerWidth <= 768 || ('ontouchstart' in window);
             if (!audioCtx) {
                 const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
-                audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 0 }); // Minimum hardware buffer
+                try {
+                    audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 0 }); // Minimum hardware buffer
+                } catch (e) {
+                    logEvent('WARN', `Browser rejected exact sample rate ${activeSampleRate}Hz (${e.message}). Using OS default mixer rate.`);
+                    audioCtx = new AudioCtxClass({ latencyHint: 0 });
+                }
                 if (audioCtx && audioCtx.sampleRate !== activeSampleRate) {
                     logEvent('WARN', `OS Mixer Mismatch: Target ${activeSampleRate}Hz vs OS Mixer ${audioCtx.sampleRate}Hz (resampling active). For exclusive bit-perfect bypass without OS mixer mediation, use Native Companion Daemon.`);
                 }
@@ -3636,8 +3655,19 @@
             window._mediaStreamDest = audioCtx.createMediaStreamDestination();
             logEvent('INFO', 'Initializing high-fidelity audio engine...');
             try {
-                await audioCtx.audioWorklet.addModule('/pcm-player.js?v=21');
+                await audioCtx.audioWorklet.addModule('/pcm-player.js?v=21', { type: 'module' });
                 playerNode = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
+
+                // Catch processor-level crashes that leave the port alive but audio dead
+                playerNode.onprocessorerror = (evt) => {
+                    console.error('AudioWorkletProcessor error:', evt);
+                    logEvent('ERR', `AudioWorklet processor crashed: ${evt.message || 'unknown error'}. Falling back to ScriptProcessor.`);
+                    const elTop = document.getElementById('topStatusText');
+                    if (elTop) elTop.textContent = 'AudioWorklet Crashed — Fallback Active';
+                    try { playerNode.disconnect(); } catch (e) { }
+                    playerNode = null;
+                    setupScriptProcessorFallback('processor crash');
+                };
 
                 // Cache DOM elements once to eliminate mobile UI lag during telemetry updates
                 const elLatency = document.getElementById('metricLatency');
@@ -3651,6 +3681,7 @@
                 playerNode.port.onmessage = (e) => {
                     const data = e.data;
                     if (data && data.type === 'telemetry') {
+                        if (isReceiving && isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
                         window._burstLossRate = (data.droppedPackets || 0) / Math.max(1, (data.receivedPackets || 100));
                         window._fecEnabled = data.fecEnabled !== false;
                         window._latestDriftPpm = data.realigns || 0;
@@ -3881,7 +3912,16 @@
             const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
             const remoteSampleRate = sampleRateCode;
             if (remoteSampleRate && remoteSampleRate !== activeSampleRate) {
+                const prevRate = activeSampleRate;
                 activeSampleRate = remoteSampleRate;
+                if (!window._reinitingAudioEngine && window._attemptedSampleRate !== remoteSampleRate && audioCtx && audioCtx.sampleRate !== remoteSampleRate) {
+                    window._attemptedSampleRate = remoteSampleRate;
+                    window._reinitingAudioEngine = true;
+                    logEvent('INFO', `Sample rate changed from ${prevRate}Hz to ${remoteSampleRate}Hz. Reinitializing audio engine...`);
+                    initAudioEngine(remoteSampleRate).finally(() => {
+                        window._reinitingAudioEngine = false;
+                    });
+                }
             }
             if (!audioCtx) return;
             if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => { });
@@ -3889,6 +3929,7 @@
             if (playerNode && playerNode.port) {
                 if (formatTag === 3) activeFormatText = `• 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
                 else if (formatTag === 4) activeFormatText = `• 24-Bit Studio PCM / ${activeSampleRate}Hz`;
+                else if (formatTag === 5) activeFormatText = `• Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
                 else if (formatTag === 1) activeFormatText = `• 32-Bit Float Native / ${activeSampleRate}Hz`;
                 else activeFormatText = `• 16-Bit PCM / ${activeSampleRate}Hz`;
 
@@ -3918,6 +3959,30 @@
                     R[i] = (b0R | (b1R << 8) | b2R) * inv8388608;
                 }
                 activeFormatText = `• 24-Bit Studio PCM / ${activeSampleRate}Hz`;
+            } else if (formatTag === 5) {
+                frameCount = Math.floor(payloadLen / 6);
+                L = new Float32Array(frameCount); R = new Float32Array(frameCount);
+                const bytes = new Uint8Array(ab, 8);
+                const dv = new DataView(ab);
+                const hasResidual = (ab.byteLength >= 8 + frameCount * 6);
+                let bPtr = 0;
+                let resPtr = frameCount * 2;
+                for (let i = 0; i < frameCount; i++) {
+                    const baseL_int = bytes[bPtr++] - 128;
+                    const baseR_int = bytes[bPtr++] - 128;
+                    const baseL_float = baseL_int / 127.0;
+                    const baseR_float = baseR_int / 127.0;
+                    if (hasResidual && (8 + resPtr + 4) <= ab.byteLength) {
+                        const diffL = dv.getInt16(8 + resPtr, true) / 32767.0; resPtr += 2;
+                        const diffR = dv.getInt16(8 + resPtr, true) / 32767.0; resPtr += 2;
+                        L[i] = Math.max(-1.0, Math.min(1.0, baseL_float + diffL));
+                        R[i] = Math.max(-1.0, Math.min(1.0, baseR_float + diffR));
+                    } else {
+                        L[i] = baseL_float;
+                        R[i] = baseR_float;
+                    }
+                }
+                activeFormatText = `• Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
             } else if (formatTag === 1) {
                 frameCount = (payloadLen >> 2) >> 1;
                 const samples = new Float32Array(ab, 8, frameCount * 2);
@@ -4125,12 +4190,31 @@
                     window._visWorker = new Worker('/visualizer.worker.js');
                     const offscreen = canvas.transferControlToOffscreen();
                     window._visWorker.postMessage({ command: 'init', offscreenCanvas: offscreen }, [offscreen]);
-                    window._visOffscreenTransferred = true;
+                    // Defer _visOffscreenTransferred until worker confirms init
+                    window._visWorker.addEventListener('message', (msg) => {
+                        if (msg.data && msg.data.type === 'ready') {
+                            window._visOffscreenTransferred = true;
+                        }
+                    });
+                    window._visWorker.onerror = (err) => {
+                        console.warn('Visualizer worker error, falling back to main thread canvas:', err);
+                        window._visWorker = null;
+                        // Canvas control was already transferred — replace with a fresh element
+                        if (!window._visOffscreenTransferred && canvas && canvas.parentNode) {
+                            const fresh = document.createElement('canvas');
+                            fresh.id = canvas.id; fresh.width = canvas.width; fresh.height = canvas.height;
+                            fresh.className = canvas.className;
+                            canvas.parentNode.replaceChild(fresh, canvas);
+                            canvas = fresh;
+                            canvasCtx = canvas.getContext('2d');
+                        }
+                    };
                     document.addEventListener('visibilitychange', () => {
                         if (window._visWorker) window._visWorker.postMessage({ command: 'set-hidden', hidden: document.hidden });
                     });
                 } catch (e) {
                     console.warn('OffscreenCanvas transfer failed, falling back to main thread canvas:', e);
+                    if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
             if (!window._visOffscreenTransferred && !canvasCtx) {
@@ -4138,15 +4222,18 @@
             }
 
             function draw() {
-                if (!isReceiving && !isVisualizerActive) return;
+                if (!isVisualizerActive) {
+                    animFrameId = null;
+                    return;
+                }
                 if (document.visibilityState !== 'visible' || document.hidden) {
-                    if (animFrameId) { clearTimeout(animFrameId); cancelAnimationFrame(animFrameId); animFrameId = null; }
+                    animFrameId = setTimeout(draw, 500);
                     return;
                 }
                 const now = performance.now();
                 const elapsed = now - _lastDrawTime;
                 if (elapsed < frameInterval) {
-                    animFrameId = setTimeout(() => { requestAnimationFrame(draw); }, frameInterval - elapsed);
+                    animFrameId = setTimeout(draw, frameInterval - elapsed);
                     return;
                 }
                 _lastDrawTime = now;
@@ -4187,7 +4274,7 @@
                         phaseCorrelation: window._latestPhase || 1.0,
                         lufsIntegrated: window._latestLufs || -24.0
                     });
-                    animFrameId = setTimeout(() => { requestAnimationFrame(draw); }, frameInterval);
+                    animFrameId = setTimeout(draw, frameInterval);
                     return;
                 }
 
@@ -4274,11 +4361,17 @@
                         canvasCtx.stroke();
                     }
                 }
-                animFrameId = setTimeout(() => { requestAnimationFrame(draw); }, frameInterval);
+                animFrameId = setTimeout(draw, frameInterval);
             }
             draw();
         }
         startVisualizer();
+
+        function stopVisualizer() {
+            isVisualizerActive = false;
+            if (animFrameId) { clearTimeout(animFrameId); cancelAnimationFrame(animFrameId); animFrameId = null; }
+            if (window._visWorker) window._visWorker.postMessage({ command: 'update-data', isPlaying: false });
+        }
 
         // ── Interactive UI Functions ──
         function handleLosslessToggle(checked) {

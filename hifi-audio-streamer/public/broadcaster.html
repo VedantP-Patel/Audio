@@ -2277,6 +2277,7 @@
                     if (selectedDeviceId && selectedDeviceId !== 'default') audioConstraints.deviceId = { exact: selectedDeviceId };
                     try { mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints }); }
                     catch (e) {
+                        console.info('[Broadcaster] Primary getUserMedia failed, retrying with relaxed constraints:', e.name, e.message);
                         const fb = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2, latency: 0 };
                         if (selectedDeviceId && selectedDeviceId !== 'default') fb.deviceId = selectedDeviceId;
                         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: fb });
@@ -2319,7 +2320,7 @@
                 splitterNode.connect(analyserLeft, 0);
                 splitterNode.connect(analyserRight, 1);
 
-                await audioCtx.audioWorklet.addModule('pcm-extractor.js?v=18');
+                await audioCtx.audioWorklet.addModule('pcm-extractor.js?v=18', { type: 'module' });
                 extractorNode = new AudioWorkletNode(audioCtx, 'pcm-extractor', {
                     numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
                     channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete',
@@ -2339,6 +2340,7 @@
                 }
                 extractorNode.port.onmessage = (event) => {
                     if (!isStreaming) return;
+                    if (isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
                     let packet = event.data;
                     if (packet && packet.type === 'SHARED_PACKET_READY' && window._sharedCaptureRing) {
                         packet = new Uint8Array(window._sharedCaptureRing, 16, packet.length).slice().buffer;
@@ -2390,6 +2392,7 @@
                 extractorNode.connect(silentSink);
                 silentSink.connect(audioCtx.destination);
                 isStreaming = true;
+                startVisualizer();
                 document.getElementById('startBtn').style.display = 'none';
                 document.getElementById('stopBtn').style.display = 'flex';
                 ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id); if (el) el.disabled = true; });
@@ -2443,7 +2446,7 @@
             activeRoomPin = null;
             const pinWrap = document.getElementById('pinBadgeWrap');
             if (pinWrap) pinWrap.style.display = 'none';
-            stopTelemetry();
+            stopTelemetry(); stopVisualizer();
             document.getElementById('metricBitrate').textContent = '0 kbps';
             document.getElementById('barBitrate').textContent = '0 kbps';
             document.getElementById('vuBarLeft').style.width = '0%';
@@ -2584,12 +2587,31 @@
                     window._visWorker = new Worker('/visualizer.worker.js');
                     const offscreen = canvas.transferControlToOffscreen();
                     window._visWorker.postMessage({ command: 'init', offscreenCanvas: offscreen }, [offscreen]);
-                    window._visOffscreenTransferred = true;
+                    // Defer _visOffscreenTransferred until worker confirms init
+                    window._visWorker.addEventListener('message', (msg) => {
+                        if (msg.data && msg.data.type === 'ready') {
+                            window._visOffscreenTransferred = true;
+                        }
+                    });
+                    window._visWorker.onerror = (err) => {
+                        console.warn('Visualizer worker error, falling back to main thread canvas:', err);
+                        window._visWorker = null;
+                        // Canvas control was already transferred — replace with a fresh element
+                        if (!window._visOffscreenTransferred && canvas && canvas.parentNode) {
+                            const fresh = document.createElement('canvas');
+                            fresh.id = canvas.id; fresh.width = canvas.width; fresh.height = canvas.height;
+                            fresh.className = canvas.className;
+                            canvas.parentNode.replaceChild(fresh, canvas);
+                            canvas = fresh;
+                            canvasCtx = canvas.getContext('2d');
+                        }
+                    };
                     document.addEventListener('visibilitychange', () => {
                         if (window._visWorker) window._visWorker.postMessage({ command: 'set-hidden', hidden: document.hidden });
                     });
                 } catch (e) {
                     console.warn('OffscreenCanvas transfer failed, falling back to main thread canvas:', e);
+                    if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
             if (!window._visOffscreenTransferred && !canvasCtx) {
@@ -2598,9 +2620,12 @@
 
             let lastDraw = 0;
             function draw(timestamp) {
-                if (!isStreaming || !isVisualizerActive) return;
+                if (!isVisualizerActive) {
+                    animFrameId = null;
+                    return;
+                }
                 if (document.hidden || document.visibilityState !== 'visible') {
-                    animFrameId = setTimeout(() => { requestAnimationFrame(draw); }, 500);
+                    animFrameId = setTimeout(draw, 500);
                     return;
                 }
                 animFrameId = requestAnimationFrame(draw);
@@ -2725,9 +2750,9 @@
         }
 
         function stopVisualizer() {
-            // B1 Fix: was incorrectly calling startVisualizer(); now correctly cancels the frame loop
             isVisualizerActive = false;
-            if (animFrameId) { cancelAnimationFrame(animFrameId); animFrameId = null; }
+            if (animFrameId) { clearTimeout(animFrameId); cancelAnimationFrame(animFrameId); animFrameId = null; }
+            if (window._visWorker) window._visWorker.postMessage({ command: 'update-data', isPlaying: false });
         }
         startVisualizer();
 

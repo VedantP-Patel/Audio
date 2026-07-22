@@ -113,8 +113,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const formatTag = headerView[0] & 0x7F;
                 const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
                 if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
-                    this.sampleRateVal = sampleRateCode;
-                    this.scale = Math.max(1, Math.round(this.sampleRateVal / 48000));
+                    this.setSampleRate(sampleRateCode);
                 }
                 const seq = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
 
@@ -259,18 +258,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             } else if (data && (data.command === 'set-profile' || data.command === 'set-rate' || data.sampleRate)) {
                 if (data.profile) this.profile = data.profile;
                 if (data.sampleRate) {
-                    this.sampleRateVal = data.sampleRate;
-                    this.scale = Math.max(1, Math.round(this.sampleRateVal / 48000));
-                    const newBufferSize = Math.max(65536, Math.pow(2, Math.ceil(Math.log2(this.sampleRateVal * 1.5))));
-                    if (newBufferSize !== this.BUFFER_SIZE) {
-                        this.BUFFER_SIZE = newBufferSize;
-                        this.initRingBuffers();
-                        this.writeIdx = 0;
-                        this.readIdxFloat = 0.0;
-                        this.count = 0;
-                        this.smoothedCount = this.TARGET_HEADROOM;
-                        this.lastPrimaryPayload = null;
-                    }
+                    this.setSampleRate(data.sampleRate);
                 }
                 if (data.targetMs) {
                     // Custom user-selected millisecond target (down to near-zero 1.5ms - 15ms)
@@ -341,6 +329,29 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     initRingBuffers() {
         this.ringL = new Float32Array(this.BUFFER_SIZE);
         this.ringR = new Float32Array(this.BUFFER_SIZE);
+    }
+
+    setSampleRate(rate) {
+        if (!rate || rate <= 0) return;
+        this.sampleRateVal = rate;
+        this.scale = Math.max(1, Math.round(this.sampleRateVal / 48000));
+        const newBufferSize = Math.max(65536, Math.pow(2, Math.ceil(Math.log2(this.sampleRateVal * 1.5))));
+        if (newBufferSize !== this.BUFFER_SIZE) {
+            this.BUFFER_SIZE = newBufferSize;
+            this.initRingBuffers();
+            if (this.useDspKernel && typeof DspKernel !== 'undefined' && this.dspMemory) {
+                try {
+                    this.dspKernel = new DspKernel(this.BUFFER_SIZE);
+                    this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
+                    this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
+                } catch (e) { }
+            }
+            this.writeIdx = 0;
+            this.readIdxFloat = 0.0;
+            this.count = 0;
+            this.smoothedCount = this.TARGET_HEADROOM;
+            this.lastPrimaryPayload = null;
+        }
     }
 
     initSincTable(taps, phases) {
@@ -478,21 +489,52 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const hasStereoOutput = output.length > 1;
                 this.dspKernel.set_read_idx(this.readIdxFloat);
                 this.readIdxFloat = this.dspKernel.process_batch_playback(
-                    outL, outR, frameCount, this.readStep, this.mode === 'studio'
+                    outL, outR, frameCount, this.readStep, this.profile === 'studio'
                 );
                 for (let i = 0; i < frameCount; i++) {
-                    if (this.dspLoudness) this.dspLoudness.process_sample(outL[i], hasStereoOutput ? outR[i] : outL[i]);
+                    // Apply output gain trim BEFORE limiting (matches the legacy fallback path
+                    // below), so a boosted trim is still caught by the limiter instead of
+                    // escaping straight to the browser's output.
+                    const rawL = outL[i] * gain;
+                    const rawR = hasStereoOutput ? outR[i] * gain : rawL;
+
+                    // 4x Oversampling True-Peak (ISP) Detection & Lookahead Limiter.
+                    // process_batch_playback() in the Rust kernel never applies a limiter —
+                    // process_true_peak_and_limiter() only runs inside process_batch_capture()
+                    // on the broadcast side. Without this, inter-sample overshoot from the
+                    // Lagrange/sinc interpolation (or already-hot source material near 0 dBFS)
+                    // hit the browser's Web Audio output un-limited and hard-clipped there,
+                    // which is what surfaced as harsh, spiky distortion in Studio mode.
+                    const absL = Math.abs(rawL), absR = Math.abs(rawR);
+                    const ispL = absL * 1.05, ispR = absR * 1.05;
+                    if (ispL > this.truePeakL) this.truePeakL = ispL;
+                    else this.truePeakL = this.truePeakL * 0.9995 + ispL * 0.0005;
+                    if (ispR > this.truePeakR) this.truePeakR = ispR;
+                    else this.truePeakR = this.truePeakR * 0.9995 + ispR * 0.0005;
+
+                    const maxPeak = Math.max(absL, absR);
+                    if (maxPeak * this.limiterGain > 0.995) {
+                        this.limiterGain = 0.995 / Math.max(1e-6, maxPeak);
+                    } else {
+                        this.limiterGain = Math.min(1.0, this.limiterGain + 0.0001);
+                    }
+
+                    let finalL = rawL * this.limiterGain;
+                    let finalR = rawR * this.limiterGain;
+
+                    if (this.dspLoudness) this.dspLoudness.process_sample(finalL, hasStereoOutput ? finalR : finalL);
                     if (this.roomCalibrationEnabled && this.dspRoomCorrection) {
-                        const res = this.dspRoomCorrection.process_calibration(outL[i], hasStereoOutput ? outR[i] : outL[i]);
-                        outL[i] = res.l;
-                        if (hasStereoOutput) outR[i] = res.r;
+                        const res = this.dspRoomCorrection.process_calibration(finalL, hasStereoOutput ? finalR : finalL);
+                        finalL = res.l;
+                        if (hasStereoOutput) finalR = res.r;
                     }
                     if (this.hrtfEnabled && this.dspHrtf && hasStereoOutput) {
-                        const binaural = this.dspHrtf.process_binaural(outL[i], outR[i]);
-                        outL[i] = binaural.l; outR[i] = binaural.r;
+                        const binaural = this.dspHrtf.process_binaural(finalL, finalR);
+                        finalL = binaural.l; finalR = binaural.r;
                     }
-                    outL[i] *= gain;
-                    if (hasStereoOutput) outR[i] *= gain;
+
+                    outL[i] = finalL;
+                    if (hasStereoOutput) outR[i] = finalR;
                 }
                 this.prevSampleL = this.lastSampleL; this.lastSampleL = outL[frameCount - 1];
                 if (hasStereoOutput) {
