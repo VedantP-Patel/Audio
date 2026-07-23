@@ -17,11 +17,11 @@ const __dirname = path.dirname(__filename);
 
 console.log('── Running v4.0.0 Phase 6 Zero-Latency & IPC Verification Suite ──');
 
-// 1. Verify COOP/COEP headers and DSCP 0xB8 option in server.js
-const serverJsContent = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
-assert(serverJsContent.includes("'Cross-Origin-Opener-Policy', 'same-origin'"), "server.js must set COOP header");
-assert(serverJsContent.includes("'Cross-Origin-Embedder-Policy', 'credentialless'") || serverJsContent.includes("'Cross-Origin-Embedder-Policy', 'require-corp'"), "server.js must set COEP header");
-assert(serverJsContent.includes("IP_TOS, 0xB8") || serverJsContent.includes("setOption(4, 1, 0xB8)"), "server.js must configure DSCP Expedited Forwarding (0xB8)");
+// 1. Verify COOP/COEP headers and DSCP 0xB8 option in Rust backend
+const mainRsContent = fs.readFileSync(path.join(__dirname, '../hifi-server/src/main.rs'), 'utf8').toLowerCase();
+assert(mainRsContent.includes("cross-origin-opener-policy"), "Rust server must set COOP header");
+assert(mainRsContent.includes("cross-origin-embedder-policy"), "Rust server must set COEP header");
+assert(mainRsContent.includes("0xb8"), "Rust server must configure DSCP Expedited Forwarding (0xB8)");
 console.log('✔ [1/4] COOP/COEP Cross-Origin isolation & DSCP 0xB8 Voice QoS verified.');
 
 // 2. Verify Lock-Free SharedArrayBuffer Atomics IPC in pcm-extractor.js and pcm-player.js

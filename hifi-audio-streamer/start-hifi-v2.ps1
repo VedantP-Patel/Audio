@@ -16,8 +16,8 @@
 #   3. Press Ctrl+C once in this window to stop BOTH processes (and their children).
 
 # ---- EDIT THESE TWO PATHS FOR YOUR MACHINE ----
-$ProjectRoot = "D:\Audio\hifi-audio-streamer"   # contains hifi-server\Cargo.toml
-$CaddyConfigDir = "D:\Audio\hifi-audio-streamer"    # contains Caddyfile, cert.pem, key.pem
+$ProjectRoot = $PSScriptRoot   # contains hifi-server\Cargo.toml
+$CaddyConfigDir = $PSScriptRoot    # contains Caddyfile, cert.pem, key.pem
 # ------------------------------------------------
 
 function Kill-Tree($procName) {
@@ -74,15 +74,13 @@ Write-Host ""
 $broadcasterUrl = "https://localhost:$($env:PUBLIC_PORT)/broadcaster.html"
 Write-Host "==> Waiting for the server to become ready..." -ForegroundColor Cyan
 $ready = $false
-for ($i = 0; $i -lt 40; $i++) {
-    try {
-        # -SkipCertificateCheck: the LAN cert is self-signed; we only need to know the port answers.
-        Invoke-WebRequest -Uri "https://localhost:$($env:PUBLIC_PORT)/api/status" -SkipCertificateCheck -TimeoutSec 2 -UseBasicParsing | Out-Null
+for ($i = 0; $i -lt 120; $i++) {
+    $res = curl.exe -k -s "https://localhost:$($env:PUBLIC_PORT)/api/status"
+    if ($res -match "ok") {
         $ready = $true
         break
-    } catch {
-        Start-Sleep -Milliseconds 500
     }
+    Start-Sleep -Seconds 1
 }
 if ($ready) {
     Write-Host "==> Server ready. Opening broadcaster page in your browser..." -ForegroundColor Green

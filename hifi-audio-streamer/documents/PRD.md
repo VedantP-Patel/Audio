@@ -110,7 +110,7 @@ The system provides user-selectable latency presets and an unlocked **AUDIO BUFF
 
 ### 4.2 Degraded TCP/WebSocket Fallback Mode (`volatile.emit`)
 When UDP/WebRTC DataChannel connectivity fails or experiences severe packet loss, the transport state machine transitions to **Degraded TCP/WebSocket Fallback Mode**. During this mode:
-- All underlying Node.js `net.Socket` connections (`http` and `io.engine`) have Nagle's algorithm explicitly disabled (`setNoDelay(true)` / `TCP_NODELAY`) so small audio packets ship immediately without `~40 ms` ACK-coalescing delay.
+- All underlying Rust `tcp` connections have Nagle's algorithm explicitly disabled (`TCP_NODELAY = true`) so small audio packets ship immediately without `~40 ms` ACK-coalescing delay.
 - The active profile's normal `MAX_HEADROOM` ceilings (`7.0 ms` for `INSTANT`, `14.0 ms` for `ESPORTS`, etc.) are **temporarily superseded**.
 - The adaptation loop dynamically expands the target buffer fill level (`TARGET_HEADROOM`) to **`10 ms – 50 ms`** (`MAX_HEADROOM` up to `150 ms`) to absorb TCP congestion and head-of-line blocking without causing audible audio dropouts or starvation.
 - When WebRTC DataChannel connection recovers, the buffer state machine immediately locks back (`RECOVERY -> LOCKED`) to the strict, low-latency profile boundaries defined above.

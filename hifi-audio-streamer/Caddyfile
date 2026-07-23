@@ -1,3 +1,7 @@
+{
+	auto_https off
+}
+
 # Catch-all HTTPS reverse proxy on :3000 -> Rust hifi-server on :3001.
 # Using ":3000" (not pinned hostnames) means it serves the SAME cert and proxy
 # for ANY host the client uses — localhost, 127.0.0.1, the LAN IP, the QR-code
@@ -6,14 +10,12 @@
 # broke socket.io.js / favicon / the Socket.IO handshake when the page was opened
 # via any other address.
 :3000 {
-    tls cert.pem key.pem
+	tls cert.pem key.pem
 
-    # Socket.IO (WebSocket upgrade + long-poll) — proxied explicitly so the
-    # Upgrade/Connection headers and the streaming handshake pass through cleanly.
-    reverse_proxy localhost:3001 {
-        header_up Host {host}
-        header_up X-Real-IP {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto {scheme}
-    }
+	# Socket.IO (WebSocket upgrade + long-poll) — proxied explicitly so the
+	# Upgrade/Connection headers and the streaming handshake pass through cleanly.
+	reverse_proxy 127.0.0.1:3001 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+	}
 }

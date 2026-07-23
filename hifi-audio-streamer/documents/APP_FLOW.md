@@ -60,7 +60,7 @@ sequenceDiagram
     autonumber
     actor User as Broadcaster User
     participant B as Broadcaster UI (broadcaster.html)
-    participant S as Node.js Signaling Server (server.js)
+    participant S as Rust Signaling Server (hifi-server)
     participant R as Receiver UI (receiver.html)
     actor Listener as Mobile Receiver User
 
@@ -233,7 +233,7 @@ sequenceDiagram
 ```mermaid
 graph TD
     subgraph BroadcasterNode["Broadcaster Studio Engine"]
-        E1[HighFidelityPCMExtractor] -->|Hybrid Opus/PCM or Float32| S1[server.js / UDP Multicast Socket]
+        E1[HighFidelityPCMExtractor] -->|Hybrid Opus/PCM or Float32| S1[hifi-server / UDP Multicast Socket]
     end
 
     subgraph MulticastLAN["LAN Multicast (239.255.0.1:41234)"]

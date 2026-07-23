@@ -51,22 +51,6 @@ Our high-performance **Rust backend server ([hifi-server](file:///d:/Audio/hifi-
 
 ---
 
-### Option 2: The Quickest & Easiest (Web-Only via Node.js Server)
-*Best for: Everyday listening, quick setup, watching movies, or environments where Rust/Cargo is not installed.*
-
-1. **Start the Node server on your PC:**
-   Open PowerShell or Terminal inside the workspace root (`d:\Audio`) and run:
-   ```bash
-   cd hifi-audio-streamer
-   node server.js
-   ```
-   *(source: [server.js](file:///d:/Audio/hifi-audio-streamer/server.js))*
-2. **Open the Broadcaster Studio on your PC:**
-   Open your browser and navigate to: **`http://localhost:3000/broadcaster.html`** (source: [broadcaster.html](file:///d:/Audio/hifi-audio-streamer/public/broadcaster.html))
-3. **Listen on your devices:**
-   Open the displayed network address (`http://<YOUR-LAN-IP>:3000/receiver.html`) on your phone or tablet. (source: [receiver.html](file:///d:/Audio/hifi-audio-streamer/public/receiver.html))
-
----
 
 ### Option 3: Low-Latency Native Playback (Rust Server + Native Daemon)
 *Best for: Audiophiles, DAW producers, and Dolby Atmos/Nahimic 3D spatial monitoring.*
@@ -175,7 +159,7 @@ The receiver and broadcaster feature-detect support at runtime (`WebAssembly.val
 ### 2. High-Priority Rust Networking (`TCP_NODELAY` & `DSCP 0xB8`)
 Standard network sockets hold onto tiny data packets for a couple of milliseconds to group them together (Nagle's algorithm). Our **Rust Server ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/))** disables this delay instantly (`TCP_NODELAY = true`) and tags the UDP multicast socket with **Expedited Forwarding Voice Priority (`DSCP 0xB8`)**, telling your Wi-Fi router to send audio packets ahead of web downloads and video streams.
 
-> **Platform note:** DSCP `IP_TOS` tagging in the Rust server is currently applied on Linux/macOS only — on Windows the `set_tos` call is compiled out (Windows requires the QoS/`qWAVE` API rather than a raw socket option), so QoS there depends on router-side WMM. The Node.js server (`server.js`) sets `IP_TOS = 0xB8` on all platforms.
+> **Platform note:** DSCP `IP_TOS` tagging in the Rust server is currently applied on Linux/macOS only — on Windows the `set_tos` call is compiled out (Windows requires the QoS/`qWAVE` API rather than a raw socket option), so QoS there depends on router-side WMM.
 
 ### 3. Smart Clock Synchronization (Kalman Filter DLL)
 Your PC clock and your phone clock tick at slightly different speeds. Over time, this drift causes buffer overruns. HiFi Streamer runs a **Kalman Filter Delay-Locked Loop (DLL)** inside WebAssembly that measures microsecond timing drift and gently nudges the playback rate (`rate_ratio`) so your buffers stay crystal clear without pitch distortion.
@@ -214,7 +198,7 @@ If you are modifying the codebase or compiling from scratch, here are all the es
 | :--- | :--- |
 | `cargo run --release --manifest-path hifi-server/Cargo.toml` | Compiles and starts the high-performance async **Rust Axum Server** with Socket2 zero-delay tuning. (config: [hifi-server/Cargo.toml](file:///d:/Audio/hifi-audio-streamer/hifi-server/Cargo.toml)) |
 | `cargo run --release --manifest-path hifi-streamer-daemon/Cargo.toml` | Compiles and starts the native low-latency **`cpal` Companion Daemon** (32-sample buffer, `ws://127.0.0.1:3001`). *(WASAPI Exclusive bypass is planned, not yet implemented — see Option 3 note.)* (config: [hifi-streamer-daemon/Cargo.toml](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/Cargo.toml)) |
-| `node server.js` | Starts the standard high-speed Node.js / Express signaling and streaming server. (source: [server.js](file:///d:/Audio/hifi-audio-streamer/server.js)) |
+
 | `npm test` | Runs the full **8-suite verification test harness** across 24-bit PCM math, Wasm SIMD parity, FEC recovery, EBU R128 LUFS metering, and Wasm All-In exports. |
 | `npm run build:wasm` | Runs [scripts/build-wasm.js](file:///d:/Audio/hifi-audio-streamer/scripts/build-wasm.js), which recompiles [dsp-kernel/src/lib.rs](file:///d:/Audio/hifi-audio-streamer/dsp-kernel/src/lib.rs) (Rust **edition 2024**) into **three** bundles sharing one wasm-bindgen JS glue: scalar `dsp-kernel.wasm`, `+simd128` `dsp-kernel.simd.wasm`, and `+relaxed-simd` `dsp-kernel.relaxed.wasm`. |
 

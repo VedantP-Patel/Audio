@@ -174,7 +174,7 @@ async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Error>> 
 async fn status_handler() -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "status": "ok",
-        "version": "5.0.0",
+        "version": "7.0.0",
         "engine": "Rust Axum + Socket2 Zero-Delay Architecture",
         "buffer_health": "optimal"
     }))

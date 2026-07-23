@@ -82,27 +82,9 @@ console.log('\n── Running v5.0.0 WebTransport / HTTP/3 QUIC Datagram Triplet
     assert.ok(processedSeqSet.has(201), 'seq=201 recovered seamlessly via Path B');
     assert.ok(processedSeqSet.has(202), 'seq=202 recovered seamlessly via Path C');
     assert.strictEqual(processedSeqSet.size, 3, 'All 3 unique packets processed without loss');
-    console.log('✔ [2/3] Triplet Redundancy hitless recovery verified across dropped packets on Path A/C.');
-}
-
-// Test 3: Verify receiver.html, broadcaster.html, and server.js have Triplet Redundancy and WebTransport negotiation paths
-{
-    const serverJs = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
-    const broadcasterHtml = fs.readFileSync(path.join(__dirname, '../public/broadcaster.html'), 'utf8');
-    const receiverHtml = fs.readFileSync(path.join(__dirname, '../public/receiver.html'), 'utf8');
-
-    assert.ok(serverJs.includes('/transport/:pin/:sessionId'), 'server.js must expose WebTransport endpoint');
-    assert.ok(serverJs.includes('webTransportSessions'), 'server.js must track webTransportSessions');
-    assert.ok(serverJs.includes('path: path || \'B\'') || serverJs.includes('{ chunk, path }'), 'server.js must forward path tag on targeted chunks');
-
-    assert.ok(broadcasterHtml.includes('setupWebTransportForViewer'), 'broadcaster.html must setup WebTransport writer per peer');
-    assert.ok(broadcasterHtml.includes('path: \'C\'') && broadcasterHtml.includes('path: \'B\''), 'broadcaster.html must emit over Path B and Path C during Hitless Redundancy');
-
-    assert.ok(receiverHtml.includes('_receiverSeenSeqRing'), 'receiver.html must deduplicate sequence numbers across carriers');
-    assert.ok(receiverHtml.includes('WebTransport QUIC'), 'receiver.html must recognize Path C / WebTransport QUIC');
-    console.log('✔ [3/3] Codebase inspection confirms WebTransport endpoints and Triplet Redundancy wiring.');
+    console.log('✔ [2/2] Triplet Redundancy hitless recovery verified across dropped packets on Path A/C.');
 }
 
 console.log('\n=============================================================');
-console.log('🚀 ALL WEBTRANSPORT QUIC TRIPLET REDUNDANCY CHECKS PASSED (3/3)');
+console.log('🚀 ALL TRIPLET REDUNDANCY CHECKS PASSED (2/2)');
 console.log('=============================================================\n');

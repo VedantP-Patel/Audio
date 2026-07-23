@@ -1,21 +1,21 @@
 # Backend Schema & Signaling Architecture ([BACKEND_SCHEMA.md](file:///d:/Audio/documents/BACKEND_SCHEMA.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + Node.js/Express ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js)) + UDP Multicast (`DSCP 0xB8`)
+**Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + UDP Multicast (`DSCP 0xB8`)
 **Signaling Protocol:** JSON over WebSocket (`ws://` / `http://`)
 **Audio Transport Protocol:** WebRTC DataChannel Binary (`ArrayBuffer`), UDP Multicast (`239.255.0.1:41234`), with Volatile TCP/Socket Relay Fallback
 **Protocol Version:** `7.0.0` (see §7 for versioning policy)
 
 ---
 
-## 1. In-Memory State & Registry Schema ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js))
+## 1. In-Memory State & Registry Schema ([hifi-server/src/main.rs](file:///d:/Audio/hifi-audio-streamer/hifi-server/src/main.rs))
 
 The server manages two primary active registries in memory to coordinate session pairing and network discovery without requiring a traditional SQL/NoSQL database:
 
 ### 1.1 Active Broadcasters Registry (`activeBroadcasters: Set<string>`)
 Stores the Socket ID (`socket.id`) of every currently connected and registered broadcaster host (`join-broadcaster`).
 
-> **Room-Scoped Takeover & Multiconnectivity Enforcement:** When `join-broadcaster` is called with a specific room PIN (`data.pin`), [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) checks if that PIN already exists in `activeRooms`. If it does, the new broadcaster takes over ownership of *that specific room*, disconnecting only the previous host for that PIN and reassigning all active receivers into the new room (`socket.join('room:' + socket.id)`). If joined without an existing PIN or with a fresh PIN, multiple independent broadcaster rooms coexist simultaneously across the server without process-wide locks.
+> **Room-Scoped Takeover & Multiconnectivity Enforcement:** When `join-broadcaster` is called with a specific room PIN (`data.pin`), the `hifi-server` checks if that PIN already exists in `activeRooms`. If it does, the new broadcaster takes over ownership of *that specific room*, disconnecting only the previous host for that PIN and reassigning all active receivers into the new room (`socket.join('room:' + socket.id)`). If joined without an existing PIN or with a fresh PIN, multiple independent broadcaster rooms coexist simultaneously across the server without process-wide locks.
 
 ### 1.2 Active Receivers Registry (`activeReceivers: Map<string, ReceiverInfo>`)
 Maps each receiver `socket.id` to a structured `ReceiverInfo` object:
@@ -74,7 +74,7 @@ Without this section, the registries are write-only from the server's perspectiv
 ### 2.2 Receiver Registration & Discovery
 | Event Name (`socket.on`) | Payload | Direction | Server Action |
 | :--- | :--- | :--- | :--- |
-| **`join-receiver`** | `{ pin: string, sessionId?: string }` | Receiver → Server | Validates `pin` against `activeRooms.has(pin)`. If `!pin` or invalid/expired, emits `join-error` (`{ reason: string }`) and halts registration. If valid, extracts and cleans client IPv4, classifies interface (`classifyReceiverIp` in Node.js / `classify_receiver_ip` in Rust into `Localhost`, `LAN`, `USB Tethering (RNDIS)`, or `Hotspot`), and reconciles `sessionId` (`receiverSessionId`) against existing entries in `activeReceivers`. If an existing receiver entry matches `sessionId`, the server migrates the session slot to the new `socket.id`, notifies the broadcaster (`viewer-reconnected`), and preserves exact listener counts. Otherwise, inserts a fresh entry into `activeReceivers` (`{ id, sessionId, ip, connType, pin, broadcasterId }`), returns `receiver-registered` (`{ id, sessionId, connType, broadcasterId, pin }`), notifies targeted broadcaster (`viewer-joined`), and updates `listener-count-update`. |
+| **`join-receiver`** | `{ pin: string, sessionId?: string }` | Receiver → Server | Validates `pin` against `activeRooms.has(pin)`. If `!pin` or invalid/expired, emits `join-error` (`{ reason: string }`) and halts registration. If valid, extracts and cleans client IPv4, classifies interface (`classify_receiver_ip` in Rust into `Localhost`, `LAN`, `USB Tethering (RNDIS)`, or `Hotspot`), and reconciles `sessionId` (`receiverSessionId`) against existing entries in `activeReceivers`. If an existing receiver entry matches `sessionId`, the server migrates the session slot to the new `socket.id`, notifies the broadcaster (`viewer-reconnected`), and preserves exact listener counts. Otherwise, inserts a fresh entry into `activeReceivers` (`{ id, sessionId, ip, connType, pin, broadcasterId }`), returns `receiver-registered` (`{ id, sessionId, connType, broadcasterId, pin }`), notifies targeted broadcaster (`viewer-joined`), and updates `listener-count-update`. |
 
 ### 2.3 WebRTC Peer-to-Peer Handshake Events
 | Event Name (`socket.on`) | Payload | Direction | Server Action |
@@ -82,7 +82,7 @@ Without this section, the registries are write-only from the server's perspectiv
 | **`broadcaster-offer`** | `{ target: string, offer: RTCSessionDescriptionInit }` | Broadcaster → Server | Forwards offer to target receiver `socket.id` along with `sender` and `senderIp`. |
 | **`viewer-answer`** | `{ target: string, answer: RTCSessionDescriptionInit }` | Receiver → Server | Forwards answer back to broadcaster `socket.id`. |
 | **`ice-candidate`** | `{ target?: string, candidate: RTCIceCandidateInit }` | Both → Server | Targeted candidate forwarding (`io.to(target).emit('ice-candidate', ...)`). If `target` is omitted, fall back to safe role-based targeted broadcast (`broadcaster` → receivers, `receiver` → broadcasters). |
-| **`network-stats`** | `{ burstLossRate: number, bandwidthEstimate: number, fecEnabled: boolean, rtt?: number, jitter?: number, packetsLost?: number, viewerId?: string }` | Receiver → Broadcaster / Self | Relayed via `hifi-server/src/main.rs` (`network-stats` handler) and `server.js` to broadcaster. Communicates real-time packet burst loss (`burstLossRate > 2%` triggers `adaptiveFecLevel = 2`), RTT, and jitter (`fec_target_redundancy` and `fec_interleave_depth` dynamic scaling in `pcm-extractor.js`) to dynamically scale XOR parity redundancy and bitrates. |
+| **`network-stats`** | `{ burstLossRate: number, bandwidthEstimate: number, fecEnabled: boolean, rtt?: number, jitter?: number, packetsLost?: number, viewerId?: string }` | Receiver → Broadcaster / Self | Relayed via `hifi-server/src/main.rs` (`network-stats` handler) to broadcaster. Communicates real-time packet burst loss (`burstLossRate > 2%` triggers `adaptiveFecLevel = 2`), RTT, and jitter (`fec_target_redundancy` and `fec_interleave_depth` dynamic scaling in `pcm-extractor.js`) to dynamically scale XOR parity redundancy and bitrates. |
 
 ### 2.4 Handshake Sequence *(new — visual reference)*
 
@@ -146,7 +146,7 @@ The schema doesn't currently specify the wire format of the binary payload. At m
 
 ---
 
-## 4. RESTful API Endpoints ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js))
+## 4. RESTful API Endpoints ([hifi-server/src/main.rs](file:///d:/Audio/hifi-audio-streamer/hifi-server/src/main.rs))
 
 | Method | Endpoint | Description | Response Schema |
 | :---: | :--- | :--- | :--- |
@@ -175,7 +175,7 @@ The server inspects local network interface names (`os.networkInterfaces()`) and
 
 ## 6. Security & Access Control
 
-[server.js](file:///d:/Audio/hifi-audio-streamer/server.js) implements comprehensive access control and anti-flood hardening:
+`hifi-server` implements comprehensive access control and anti-flood hardening:
 
 - **Broadcaster Authentication & Role Exclusivity:** `join-broadcaster` verifies `process.env.BROADCASTER_SECRET` when configured and sets `socket.role = 'broadcaster'`. Only authorized broadcaster sockets can initiate room creation, emit `broadcaster-offer`, or call `kick-viewer`.
 - **Per-Socket Rate Limiting (`checkRateLimit`):** All high-frequency signaling and binary relay events are protected against flood attacks:
@@ -190,15 +190,15 @@ The server inspects local network interface names (`os.networkInterfaces()`) and
 
 - **Horizontal Scale-Out & Redis Adapter:** Because audio relay uses native Socket.IO rooms (`room:${broadcasterId}`), the signaling server can be horizontally scaled across multiple Node instances or containers by attaching the [`@socket.io/redis-adapter`](https://socket.io/docs/v4/redis-adapter/) and Redis pub/sub backplane. When `io.to('room:' + socket.id).volatile.emit('audio-stream-chunk', buf)` is invoked on one instance, Redis pub/sub automatically fans out the binary packet to all container instances hosting receivers in that room.
 - **Single-instance constraint (Memory Registries):** While Socket.IO room fan-out scales via Redis, `activeBroadcasters` and `activeReceivers` maps remain process-local in-memory state. To scale telemetry `/api/status` queries or cross-instance kick operations beyond one container, synchronize room metadata in a shared Redis hash or Redis Key-Value store (`active_rooms:${pin}`).
-- **Reconnection Handling (`sessionStorage` UUID Reconciliation):** Receivers generate and store a persistent `sessionId` UUID (`crypto.randomUUID()`) inside `sessionStorage`. On network drop and reconnection, `join-receiver` passes `{ pin, sessionId }`. [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) checks if any active receiver in `activeReceivers` has a matching `sessionId`. If found, [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) deletes the old stale socket ID entry, re-registers under the new `socket.id` with `sessionId`, updates room membership (`socket.join('room:' + broadcasterId)`), and emits `viewer-reconnected` to the broadcaster without incrementing the total unique listener count (`count`).
+- **Reconnection Handling (`sessionStorage` UUID Reconciliation):** Receivers generate and store a persistent `sessionId` UUID (`crypto.randomUUID()`) inside `sessionStorage`. On network drop and reconnection, `join-receiver` passes `{ pin, sessionId }`. `hifi-server` checks if any active receiver in `activeReceivers` has a matching `sessionId`. If found, `hifi-server` deletes the old stale socket ID entry, re-registers under the new `socket.id` with `sessionId`, updates room membership (`socket.join('room:' + broadcasterId)`), and emits `viewer-reconnected` to the broadcaster without incrementing the total unique listener count (`count`).
 - **Protocol Versioning:** The `version: '5.0.0'` field in `/api/status` is verified during client connection to reject or warn on incompatible signaling payload structures.
 
 ---
 
 ## 8. v5.0.0 UDP Multicast & Standalone Daemon Bridge Schema
 
-### 8.1 UDP Multicast Socket Binding ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js))
-In addition to Socket.IO and WebRTC signaling, [server.js](file:///d:/Audio/hifi-audio-streamer/server.js) can maintain a dedicated UDP datagram socket:
+### 8.1 UDP Multicast Socket Binding ([hifi-server/src/main.rs](file:///d:/Audio/hifi-audio-streamer/hifi-server/src/main.rs))
+In addition to Socket.IO and WebRTC signaling, `hifi-server` can maintain a dedicated UDP datagram socket:
 - **Opt-in:** disabled by default; enable with `ENABLE_UDP_MULTICAST=true`. The fan-out sends **unencrypted** PCM to the whole subnet on every chunk, so it is off unless you have native multicast listeners and accept plaintext-on-LAN.
 - **Multicast Group Address:** `239.255.0.1`
 - **Port:** `41234`
@@ -287,7 +287,7 @@ When packets arrive over WebTransport (`/transport/:pin/:sessionId`), WebRTC, or
 ### 11.1 Per-Room E2EE Hash Fragment Key Routing
 To preserve zero-knowledge signaling privacy:
 - The 256-bit encryption key generated via `window.crypto.getRandomValues()` is appended to the room URL as `#key=<64-char-hex>`.
-- Per RFC 3986, HTTP user agents omit the URI fragment when making requests to the signaling server (`hifi-server` / `server.js`).
+- Per RFC 3986, HTTP user agents omit the URI fragment when making requests to the signaling server (`hifi-server`).
 - Audio payload frames encrypted via ChaCha20-Poly1305 in Wasm contain:
   - 8-Byte Monotonic Nonce Counter (`counter_le64`)
   - Ciphertext Payload
