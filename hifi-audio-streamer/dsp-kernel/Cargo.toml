@@ -1,6 +1,6 @@
 [package]
 name = "dsp-kernel"
-version = "5.0.0"
+version = "7.0.0"
 edition = "2024"
 description = "High-Fidelity Wasm SIMD Audio DSP Kernel for HiFi Audiophile & Esports Real-Time Streamer"
 

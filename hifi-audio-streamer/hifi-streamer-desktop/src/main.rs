@@ -3,10 +3,12 @@
     windows_subsystem = "windows"
 )]
 
-use tauri::{
-    CustomMenuItem, GlobalShortcutManager, Manager, SystemTray, SystemTrayEvent, SystemTrayMenu,
-    SystemTrayMenuItem,
-};
+use tauri::{Manager, Emitter};
+use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState, GlobalShortcutExt};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{TrayIconBuilder, MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::WebviewUrl;
+use tauri::WebviewWindowBuilder;
 
 #[derive(Clone, serde::Serialize)]
 struct HotkeyPayload {
@@ -15,78 +17,103 @@ struct HotkeyPayload {
 
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-    log::info!("── Starting Hi-Fi Lossless Studio Desktop App v5.0.0 ──");
-
-    let tray_menu = SystemTrayMenu::new()
-        .add_item(CustomMenuItem::new("show_receiver".to_string(), "🎧 Open Receiver Studio"))
-        .add_item(CustomMenuItem::new("show_broadcaster".to_string(), "🎙️ Open Broadcaster Monitor"))
-        .add_native_item(SystemTrayMenuItem::Separator)
-        .add_item(CustomMenuItem::new("toggle_mute".to_string(), "🔇 Toggle Mute (Ctrl+Alt+M)"))
-        .add_item(CustomMenuItem::new("cycle_preset".to_string(), "⚡ Cycle DSP Preset (Ctrl+Alt+P)"))
-        .add_native_item(SystemTrayMenuItem::Separator)
-        .add_item(CustomMenuItem::new("quit".to_string(), "❌ Exit Studio"));
-
-    let system_tray = SystemTray::new().with_menu(tray_menu);
+    log::info!("── Starting Hi-Fi Lossless Studio Desktop App v7.0.0 ──");
 
     tauri::Builder::default()
-        .system_tray(system_tray)
-        .on_system_tray_event(|app, event| match event {
-            SystemTrayEvent::MenuItemClick { id, .. } => match id.as_str() {
-                "show_receiver" => {
-                    if let Some(window) = app.get_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+        .plugin(tauri_plugin_shell::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        let action = if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyM) {
+                            "toggle_mute"
+                        } else if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyP) {
+                            "cycle_preset"
+                        } else if shortcut.matches(Modifiers::empty(), Code::F13) {
+                            "f13_trigger"
+                        } else {
+                            ""
+                        };
+
+                        if !action.is_empty() {
+                            let _ = app.emit("global-hotkey", HotkeyPayload {
+                                action: action.to_string(),
+                            });
+                        }
                     }
-                }
-                "show_broadcaster" => {
-                    let _ = tauri::WindowBuilder::new(
-                        app,
-                        "broadcaster",
-                        tauri::WindowUrl::External("http://localhost:3000/broadcaster.html".parse().unwrap()),
-                    )
-                    .title("Hi-Fi Broadcaster Monitor v5.0.0")
-                    .inner_size(1400.0, 900.0)
-                    .build();
-                }
-                "toggle_mute" => {
-                    let _ = app.emit_all("global-hotkey", HotkeyPayload { action: "toggle_mute".to_string() });
-                }
-                "cycle_preset" => {
-                    let _ = app.emit_all("global-hotkey", HotkeyPayload { action: "cycle_preset".to_string() });
-                }
-                "quit" => {
-                    std::process::exit(0);
-                }
-                _ => {}
-            },
-            SystemTrayEvent::DoubleClick { .. } => {
-                if let Some(window) = app.get_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
-            _ => {}
-        })
+                })
+                .build(),
+        )
         .setup(|app| {
-            let mut shortcut_manager = app.global_shortcut_manager();
-            let handle = app.handle();
-
-            let _ = shortcut_manager.register("Ctrl+Alt+M", move || {
-                let _ = handle.emit_all("global-hotkey", HotkeyPayload { action: "toggle_mute".to_string() });
-            });
-
-            let handle_p = app.handle();
-            let _ = shortcut_manager.register("Ctrl+Alt+P", move || {
-                let _ = handle_p.emit_all("global-hotkey", HotkeyPayload { action: "cycle_preset".to_string() });
-            });
-
-            // Register F13-F24 and Media Keys if supported
-            let handle_f = app.handle();
-            let _ = shortcut_manager.register("F13", move || {
-                let _ = handle_f.emit_all("global-hotkey", HotkeyPayload { action: "f13_trigger".to_string() });
-            });
-
-            log::info!("✔ Global system hotkeys (Ctrl+Alt+M, Ctrl+Alt+P, F13) and System Tray dock registered.");
+            let ctrl_alt_m = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyM);
+            let ctrl_alt_p = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
+            let f13 = Shortcut::new(None, Code::F13);
+            
+            let _ = app.global_shortcut().register(ctrl_alt_m);
+            let _ = app.global_shortcut().register(ctrl_alt_p);
+            let _ = app.global_shortcut().register(f13);
+            
+            // Build tray menu
+            let show_receiver = MenuItemBuilder::new("🎧 Open Receiver Studio").id("show_receiver").build(app)?;
+            let show_broadcaster = MenuItemBuilder::new("🎙️ Open Broadcaster Monitor").id("show_broadcaster").build(app)?;
+            let toggle_mute = MenuItemBuilder::new("🔇 Toggle Mute (Ctrl+Alt+M)").id("toggle_mute").build(app)?;
+            let cycle_preset = MenuItemBuilder::new("⚡ Cycle DSP Preset (Ctrl+Alt+P)").id("cycle_preset").build(app)?;
+            let quit = MenuItemBuilder::new("❌ Exit Studio").id("quit").build(app)?;
+            
+            let menu = MenuBuilder::new(app)
+                .item(&show_receiver)
+                .item(&show_broadcaster)
+                .separator()
+                .item(&toggle_mute)
+                .item(&cycle_preset)
+                .separator()
+                .item(&quit)
+                .build()?;
+                
+            let _tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .on_menu_event(|app, event| {
+                    match event.id().as_ref() {
+                        "show_receiver" => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                        "show_broadcaster" => {
+                            let _ = WebviewWindowBuilder::new(
+                                app,
+                                "broadcaster",
+                                WebviewUrl::External("http://localhost:3000/broadcaster.html".parse().unwrap())
+                            )
+                            .title("Hi-Fi Broadcaster Monitor v7.0.0")
+                            .inner_size(1400.0, 900.0)
+                            .build();
+                        }
+                        "toggle_mute" => {
+                            let _ = app.emit("global-hotkey", HotkeyPayload { action: "toggle_mute".to_string() });
+                        }
+                        "cycle_preset" => {
+                            let _ = app.emit("global-hotkey", HotkeyPayload { action: "cycle_preset".to_string() });
+                        }
+                        "quit" => {
+                            std::process::exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button, button_state, .. } = event {
+                        if button == MouseButton::Left && button_state == MouseButtonState::Up {
+                            if let Some(window) = tray.app_handle().get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+                
             Ok(())
         })
         .run(tauri::generate_context!())

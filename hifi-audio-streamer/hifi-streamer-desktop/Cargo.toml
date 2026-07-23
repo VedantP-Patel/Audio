@@ -1,6 +1,6 @@
 [package]
 name = "hifi-streamer-desktop"
-version = "5.0.0"
+version = "7.0.0"
 # NOTE: stays on edition 2021 — Tauri v1.5's tauri-build manifest parser rejects
 # edition "2024" ("data did not match any variant of untagged enum Inheritable").
 # Bump to 2024 only after migrating to Tauri v2.
@@ -9,10 +9,12 @@ authors = ["Hi-Fi Audio Engineering Team"]
 description = "Tauri Native Desktop Client with Global Hotkeys & System Tray Dock Integration"
 
 [build-dependencies]
-tauri-build = { version = "1.5", features = [] }
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "1.5", features = ["system-tray", "global-shortcut-all", "shell-open"] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-shell = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"

@@ -1,6 +1,6 @@
 {
   "name": "hifi-audio-streamer",
-  "version": "6.0.0",
+  "version": "7.0.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -10,7 +10,7 @@
     "start": "node server.js",
     "build:wasm": "node scripts/build-wasm.js",
     "prune-legacy": "node scripts/prune-legacy.js --confirm",
-    "test": "node tests/pcm_roundtrip.test.js && node tests/dsp_math.test.js && node tests/fec_recovery.test.js && node tests/wasm_dsp.test.js && node tests/vectorscope_lufs.test.js && node tests/hybrid_codec.test.js && node tests/zero_latency_ipc.test.js && node tests/wasm_all_in.test.js && node tests/true_peak_isp.test.js && node tests/spsc_alignment.test.js && node tests/triplet_redundancy.test.js && node tests/zero_gc_slab.test.js && node tests/asrc_drift.test.js && node tests/path_coordinator.test.js"
+    "test": "node tests/pcm_roundtrip.test.js && node tests/dsp_math.test.js && node tests/fec_recovery.test.js && node tests/wasm_dsp.test.js && node tests/vectorscope_lufs.test.js && node tests/hybrid_codec.test.js && node tests/zero_latency_ipc.test.js && node tests/wasm_all_in.test.js && node tests/true_peak_isp.test.js && node tests/spsc_alignment.test.js && node tests/triplet_redundancy.test.js && node tests/zero_gc_slab.test.js && node tests/asrc_drift.test.js && node tests/path_coordinator.test.js && node tests/e2ee_crypto.test.mjs && node tests/integer_fastpath.test.js && node tests/noise_shaping.test.js && node tests/plc_concealment.test.js && node tests/pqs_hysteresis.test.js"
   },
   "keywords": [],
   "author": "",

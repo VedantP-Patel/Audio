@@ -1,4 +1,4 @@
-# 🎧 HiFi Audio Streamer v6.0.0 — Ultimate Zero-Lag Studio & Esports Audio Pipe
+# 🎧 HiFi Audio Streamer v7.0.0 — Ultimate Zero-Lag Studio & Esports Audio Pipe
 
 > **Stream uncompressed, bit-perfect studio audio from your PC to any phone, laptop, or desktop over your local network—with sub-millisecond to 5ms latency.**
 
@@ -240,22 +240,24 @@ If the receiver connects but you hear nothing, or the pairing never completes, w
 
 ---
 
-## 🚀 What's New in v6.0.0 — Zero-GC & Continuous ASRC Edition
+## 🚀 What's New in v7.0.0 — Modernized Engine & E2EE Edition
 
-This release focuses entirely on **permanent, non-temporary architectural hardening** — no workarounds, no temporary patches.
+This major release unifies all monorepo components to version `7.0.0` and upgrades the underlying desktop app and networking stack:
 
 | Upgrade | Technical Summary |
 | :--- | :--- |
-| 🧱 **Wasm Linear Memory Slab Allocator** (`packet_pool.rs`) | Pre-allocates 1,024 × 1,500-byte circular slabs in `wasmMemory.buffer`. Incoming UDP/WebRTC/WebTransport datagrams copy directly into Wasm linear memory with zero JS `new Uint8Array()` allocations. V8 GC Scavenge pauses eliminated on the hot path. |
-| 🔄 **Continuous PPM ASRC PLL Engine** (`asrc.rs`) | 64-phase Blackman-windowed sinc resampler continuously corrects crystal clock drift (`±200 PPM`) via a Kalman DLL phase tracker. No abrupt phase resets, no buffer over/underruns — completely transparent to the listener. |
-| 🛜 **Network QoS Coordinator** (`path_coordinator.js`) | Real-time loss/jitter/RTT telemetry with automatic three-tier adaptation: Tier 1 (native Float32, 0% FEC), Tier 2 (24-bit PCM + 1:2 XOR Parity), Tier 3 (Hybrid Opus/PCM + 1:1 FEC). Emits `qos-adaptation` events for live codec transition. |
-| 🔀 **SMPTE ST 2022-7 Hitless Triplet Redundancy** | Simultaneous datagram transmission over WebRTC (Path A), Socket.IO (Path B), and WebTransport QUIC (Path C). Receiver deduplicates by sequence number — survives complete single-path failure with zero audio dropout. |
-| ⚡ **Cache-Aligned Lock-Free SPSC Ring** | 64-byte L1 cache-line padding between Atomics producer/consumer indices prevents false-sharing stalls on ARM and x86 multi-core processors inside the AudioWorklet thread. |
-| ✅ **14-Suite Automated Verification** | New test suites: `zero_gc_slab.test.js` (100k packet recycling, zero leaks), `asrc_drift.test.js` (+150/−150 PPM crystal drift over 1M samples), `path_coordinator.test.js` (multi-tier Tier 1→2→3→2→1 transitions). |
+| 🔒 **Per-Room E2EE (ChaCha20-Poly1305)** | Zero-overhead payload ciphering running directly in Wasm linear memory. Room keys generated via `window.crypto.getRandomValues()` stay in the URL fragment (`#key=`) and are never sent to the signaling server. Includes live `🔒 E2EE SECURED` UI badges. |
+| 🖥️ **Tauri v2.11 Engine Upgrade** | Desktop client migrated to Tauri v2.11 with capability-based security (`capabilities/default.json`), `tauri::tray::TrayIconBuilder`, and modular `tauri-plugin-global-shortcut` & `tauri-plugin-shell` plugins. |
+| ⚡ **Axum 0.8 & Tokio Stack** | Async Rust server upgraded to Axum 0.8 with `tower-http 0.6` and `axum::serve`. High-throughput WebSocket frames use zero-copy `Utf8Bytes`. |
+| 🔄 **v7.0.0 Monorepo Alignment** | Synchronized versioning across `package.json`, `hifi-server`, `dsp-kernel`, `daemon`, and `hifi-streamer-desktop` to `7.0.0`. |
+| 🧱 **Wasm Linear Memory Slab Allocator** | Pre-allocates 1,024 × 1,500-byte circular slabs in `wasmMemory.buffer`. Copying datagrams directly into Wasm linear memory eliminates V8 GC Scavenge pauses. |
+| 🔄 **Continuous PPM ASRC PLL Engine** | 64-phase Blackman-windowed sinc resampler continuously corrects crystal clock drift (`±200 PPM`) via a Kalman DLL phase tracker. |
+| 🛜 **Network QoS Coordinator** | Real-time loss/jitter/RTT telemetry with automatic three-tier adaptation: Tier 1 (Float32, 0% FEC), Tier 2 (24-bit PCM + 1:2 XOR Parity), Tier 3 (Hybrid Opus/PCM + 1:1 FEC). |
+| 🧪 **19-Suite Automated Verification** | Full test suite expanded to 19 suites covering all DSP, E2EE, ASRC, SPSC, and zero-allocation features. |
 
 ---
 
 ## 📜 License & Credits
 
-Designed and engineered by the **HiFi Audio Engineering Team** (`v6.0.0`). Built with **Rust**, **WebAssembly**, **Axum**, **WebAudio**, and **Tauri**.
+Designed and engineered by the **HiFi Audio Engineering Team** (`v7.0.0`). Built with **Rust**, **WebAssembly**, **Axum**, **WebAudio**, and **Tauri v2**.
 

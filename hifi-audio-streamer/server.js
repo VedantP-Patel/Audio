@@ -1,9 +1,11 @@
 import express from 'express';
 import crypto from 'crypto';
 import { createServer } from 'http';
+import { createServer as createHttpsServer } from 'https';
 import { Server as SocketIOServer } from 'socket.io';
 import os from 'os';
 import path from 'path';
+import fs from 'fs';
 import QRCode from 'qrcode';
 import dgram from 'dgram';
 import { fileURLToPath } from 'url';
@@ -13,19 +15,41 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const http = createServer(app);
-const io = new SocketIOServer(http, {
+
+// ── Optional HTTPS server using cert.pem / key.pem from the project root ─────
+// Enables AudioWorklet, SharedArrayBuffer, and WebRTC on phones that connect
+// via LAN IP (non-localhost). Falls back silently if the cert files are absent.
+const HTTPS_PORT = parseInt(process.env.HTTPS_PORT || '3443', 10);
+let httpsServer = null;
+let tlsCert = null;
+try {
+    const certPath = path.join(__dirname, 'cert.pem');
+    const keyPath = path.join(__dirname, 'key.pem');
+    if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
+        tlsCert = { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) };
+        httpsServer = createHttpsServer(tlsCert, app);
+        console.log(`[TLS] cert.pem + key.pem loaded — HTTPS server will start on :${HTTPS_PORT}`);
+    }
+} catch (tlsErr) {
+    console.warn('[TLS] Could not load cert/key — HTTPS disabled:', tlsErr.message);
+}
+
+// Attach Socket.IO to BOTH transports so phones on HTTPS get the same signaling hub
+const io = new SocketIOServer(httpsServer || http, {
     maxHttpBufferSize: 1e7,
     pingTimeout: 60000,
     pingInterval: 15000,
     transports: ['websocket', 'polling']
 });
+if (httpsServer) {
+    // Also attach to the plain HTTP server so localhost dev still works
+    io.attach(http);
+}
 
 // Disable Nagle's algorithm (TCP_NODELAY) on all underlying net.Socket connections to eliminate ~40ms coalescing delay on small audio packets
-http.on('connection', (socket) => {
-    if (socket && typeof socket.setNoDelay === 'function') {
-        socket.setNoDelay(true);
-    }
-});
+const applyNoDelay = (socket) => { if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true); };
+http.on('connection', applyNoDelay);
+if (httpsServer) httpsServer.on('connection', applyNoDelay);
 io.engine.on('connection', (rawSocket) => {
     if (rawSocket && rawSocket.request && rawSocket.request.socket && typeof rawSocket.request.socket.setNoDelay === 'function') {
         rawSocket.request.socket.setNoDelay(true);
@@ -774,10 +798,23 @@ http.listen(PORT, '0.0.0.0', () => {
     console.log(`======================================================`);
     for (const iface of getNetworkInterfaces()) {
         console.log(` ${iface.icon} [${iface.type}] http://${iface.ip}:${PORT}`);
+        if (httpsServer) {
+            console.log(`            ↳ 🔒 https://${iface.ip}:${HTTPS_PORT}  ← use this URL on your phone for AudioWorklet`);
+        }
     }
     console.log(`📊 Status: http://localhost:${PORT}/api/status`);
+    if (!httpsServer) {
+        console.warn(`⚠️  [TLS] No cert.pem/key.pem found — running HTTP only. AudioWorklet requires HTTPS on non-localhost devices.`);
+        console.warn(`   Generate a self-signed cert with: node -e "require('child_process').execSync('openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj /CN=hifi-local', {stdio:'inherit'})"`);
+    }
     if (productionTlsWarning) {
         console.warn(`⚠️  [SECURITY WARNING]: ${productionTlsWarning}`);
     }
     console.log(`======================================================\n`);
 });
+
+if (httpsServer) {
+    httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+        console.log(`🔒 HTTPS server active on port ${HTTPS_PORT} — AudioWorklet enabled for LAN devices`);
+    });
+}

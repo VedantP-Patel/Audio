@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="HiFi Receiver">
     <link rel="manifest" href="/manifest.json">
-    <title>HiFi Studio Receiver v5.0.0 — Live Telemetry &amp; Wasm DSP</title>
+    <title>HiFi Studio Receiver v7.0.0 — Live Telemetry &amp; Wasm DSP</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -2427,6 +2427,7 @@
                             <div class="live-chip">LUFS: <span id="chipLufs">-- LUFS</span></div>
                             <div class="live-chip">PHASE: <span id="chipPhase">+1.0</span></div>
                             <div class="live-chip">LISTENERS: <span id="networkCountBadge">1</span></div>
+                            <div class="live-chip" id="e2eeBadge" style="display:none;color:var(--fuchsia);font-weight:700;">🔒 E2EE SECURED</div>
                         </div>
                     </div>
 
@@ -2440,6 +2441,9 @@
                                 <button onclick="toggleWaterfallMode(this)" id="btnWaterfallToggle"
                                     style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">📊
                                     Mode: Spectrum</button>
+                                <button onclick="toggleTimelineMode(this)" id="btnTimelineToggle"
+                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">📈
+                                    Network Timeline</button>
                             </div>
                             <span id="canvasStatusLabel"
                                 style="font-size:0.7rem;font-weight:700;color:var(--cyan);">((•)) WAITING FOR
@@ -2719,7 +2723,7 @@
         }
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
-        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '5.0.0' } });
+        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 10000, auth: { version: '5.0.0' } });
         socket.binaryType = 'arraybuffer';
         let audioCtx = null;
         let peerConnection = null;
@@ -2919,16 +2923,21 @@
         function startAudioHealthCheck() { }
         function stopAudioHealthCheck() { }
 
+        let reconnectDelay = 10000;
         function resetAudioTimeout() {
             lastAudioReceivedTime = Date.now();
+            reconnectDelay = 10000;
             if (audioTimeoutTimer) clearTimeout(audioTimeoutTimer);
+            scheduleAudioTimeout();
+        }
+
+        function scheduleAudioTimeout() {
             audioTimeoutTimer = setTimeout(() => {
                 if (!isReceiving) return;
-                logEvent('WARN', 'No audio stream packets received in 10s — auto-healing (rebuilding peer & rejoining).');
+                logEvent('WARN', `No audio stream packets received — auto-healing (rebuilding peer). Next retry in ${Math.round(reconnectDelay/1000)}s.`);
                 const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = '⚠️ No audio — reconnecting…';
                 const sr = document.getElementById('statusRing'); if (sr) sr.classList.remove('connected');
-                // Self-heal instead of just warning: silence for 10s means the transport
-                // died without a clean close event (common on Wi-Fi sleep / AP roaming).
+                // Self-heal instead of just warning: silence means the transport died.
                 // Rebuild the peer and rejoin so the stream comes back without user action.
                 try {
                     if (socket && !socket.connected) socket.connect();
@@ -2936,9 +2945,11 @@
                     if (activePin) socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
                     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => { });
                 } catch (e) { logEvent('ERR', 'Auto-heal attempt failed: ' + (e && e.message ? e.message : e)); }
-                // Keep retrying every 10s until packets flow again (resetAudioTimeout re-arms on each packet).
-                resetAudioTimeout();
-            }, 10000);
+                
+                // Exponential backoff for subsequent retries up to 30s
+                reconnectDelay = Math.min(30000, reconnectDelay * 1.5);
+                scheduleAudioTimeout();
+            }, reconnectDelay);
         }
 
         function setupMediaSession() {
@@ -2952,13 +2963,13 @@
         function clearMediaSession() { if (!('mediaSession' in navigator)) return; navigator.mediaSession.playbackState = 'none'; }
 
         let activePin = null;
+        let activeRoomKey = null;
         document.addEventListener('DOMContentLoaded', () => {
             const urlPin = new URLSearchParams(window.location.search).get('pin');
             if (urlPin && /^\d{5,6}$/.test(urlPin)) {
                 activePin = urlPin;
                 const pinIn = document.getElementById('roomPinInput');
                 if (pinIn) pinIn.value = urlPin;
-                // Auto-connect: when a PIN is present (e.g. from the QR code the broadcaster
                 // shows), connect on the visitor's first interaction with the page. Browsers
                 // require a user gesture to unlock the AudioContext, so we can't fire it purely
                 // on load — but this makes "scan QR → tap once → hear audio" the whole flow,
@@ -2974,6 +2985,15 @@
                 setTimeout(() => { if (!isReceiving && activePin) { try { toggleSyncAction(); } catch (e) { } } }, 300);
             }
         });
+
+        const hashStr = window.location.hash;
+        if (hashStr && hashStr.includes('key=')) {
+            activeRoomKey = hashStr.split('key=')[1].split('&')[0];
+            const e2e = document.getElementById('e2eeBadge');
+            if (e2e && activeRoomKey) {
+                e2e.style.display = 'inline-block';
+            }
+        }
 
         let receiverSessionId = sessionStorage.getItem('hifi_receiver_sessionId');
         if (!receiverSessionId) {
@@ -3118,7 +3138,7 @@
                 // B4 / AQ5: Do NOT hardcode sampleRate — let browser negotiate; we'll reinit at first packet if needed
                 if (!audioCtx) {
                     const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
-                    audioCtx = new AudioCtxClass({ latencyHint: 0 }); // Minimum hardware buffer depth
+                    audioCtx = new AudioCtxClass({ latencyHint: 'interactive' }); // 'interactive' is the spec-compliant minimum-latency hint
                 }
                 unlockAudioContext(audioCtx);
                 setupDocumentUnlock();
@@ -3664,6 +3684,14 @@
             if (trimGainNode) {
                 fallbackScriptNode.connect(trimGainNode);
                 setupAudiophileDspChain(trimGainNode);
+            } else {
+                // trimGainNode not yet created — connect directly to destination as last resort
+                try { fallbackScriptNode.connect(audioCtx.destination); } catch (e) { }
+            }
+            // Force-resume the context: ScriptProcessor.onaudioprocess never fires on a suspended context.
+            // This is especially important on mobile browsers where the context may not auto-resume.
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => {});
             }
         }
 
@@ -3681,10 +3709,10 @@
             if (!audioCtx) {
                 const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
                 try {
-                    audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 0 }); // Minimum hardware buffer
+                    audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 'interactive' }); // spec-compliant minimum-latency hint
                 } catch (e) {
                     logEvent('WARN', `Browser rejected exact sample rate ${activeSampleRate}Hz (${e.message}). Using OS default mixer rate.`);
-                    audioCtx = new AudioCtxClass({ latencyHint: 0 });
+                    audioCtx = new AudioCtxClass({ latencyHint: 'interactive' });
                 }
                 if (audioCtx && audioCtx.sampleRate !== activeSampleRate) {
                     logEvent('WARN', `OS Mixer Mismatch: Target ${activeSampleRate}Hz vs OS Mixer ${audioCtx.sampleRate}Hz (resampling active). For exclusive bit-perfect bypass without OS mixer mediation, use Native Companion Daemon.`);
@@ -3764,6 +3792,9 @@
                         window._fecEnabled = data.fecEnabled !== false;
                         window._latestDriftPpm = data.realigns || 0;
                         window._latestBufferMs = data.bufferMs || 0;
+                        window._latestTargetMs = data.targetMs || data.bufferMs || 0;
+                        window._latestPqs = data.pqs !== undefined ? data.pqs : 1.0;
+                        window._latestTier = data.tier || 1;
                         window._latestHitlessDedup = data.hitlessDedup || 0;
                         window._latestPtpTransitMs = data.ptpTransitMs || 0;
                         const hwLatMs = audioCtx ? ((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000 : 0;
@@ -3840,6 +3871,9 @@
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (playerNode && playerNode.port) {
                         playerNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
+                        if (activeRoomKey) {
+                            playerNode.port.postMessage({ command: 'set-e2ee-key', key: activeRoomKey });
+                        }
                     }
                 }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
             }
@@ -3975,9 +4009,19 @@
             if (!_statusUpdatedOnce) {
                 if (!_cachedTopStatus) _cachedTopStatus = document.getElementById('topStatusText');
                 if (!_cachedPillText) _cachedPillText = document.getElementById('readyPillText');
-                if (_cachedTopStatus && (_cachedTopStatus.textContent.includes('Establishing') || _cachedTopStatus.textContent.includes('Waiting') || _cachedTopStatus.textContent.includes('Ready') || _cachedTopStatus.textContent.includes('AudioWorklet Failed') || _cachedTopStatus.textContent.includes('Negotiating') || _cachedTopStatus.textContent.includes('Connected'))) {
+                // Accept any non-idle status — including 'LOSSLESS SYNC ACTIVE (UDP)' set by DataChannel.onopen
+                // before the first packet arrives, which previously blocked this update path.
+                const topTxt = _cachedTopStatus ? _cachedTopStatus.textContent : '';
+                const isNonIdleStatus = topTxt.includes('Establishing') || topTxt.includes('Waiting') ||
+                    topTxt.includes('Ready') || topTxt.includes('AudioWorklet Failed') ||
+                    topTxt.includes('Negotiating') || topTxt.includes('Connected') ||
+                    topTxt.includes('SYNC ACTIVE');
+                if (_cachedTopStatus && isNonIdleStatus) {
                     _cachedTopStatus.textContent = fallbackScriptNode ? `FALLBACK SYNC ACTIVE (${pipeType})` : `LOSSLESS SYNC ACTIVE (${pipeType})`;
-                    if (_cachedPillText && (_cachedPillText.textContent.includes('INITIALIZING') || _cachedPillText.textContent.includes('NEGOTIATING') || _cachedPillText.textContent.includes('WAITING') || _cachedPillText.textContent.includes('SCRIPTPROCESSOR FALLBACK'))) {
+                    const pillTxt = _cachedPillText ? _cachedPillText.textContent : '';
+                    if (_cachedPillText && (pillTxt.includes('INITIALIZING') || pillTxt.includes('NEGOTIATING') ||
+                            pillTxt.includes('WAITING') || pillTxt.includes('SCRIPTPROCESSOR FALLBACK') ||
+                            pillTxt.includes('SYNC ACTIVE'))) {
                         _cachedPillText.textContent = fallbackScriptNode ? `⚠️ SYNC ACTIVE · FALLBACK STREAMING (${pipeType})` : `SYNC ACTIVE · STREAMING (${pipeType})`;
                         logEvent('INFO', `Audio streaming active via ${pipeType}${fallbackScriptNode ? ' (ScriptProcessor Fallback)' : ''}!`);
                     }
@@ -4401,7 +4445,11 @@
                         theme: document.documentElement.getAttribute('data-theme') || 'dark',
                         combo: document.documentElement.getAttribute('data-combo') || 'aurora',
                         phaseCorrelation: window._latestPhase || 1.0,
-                        lufsIntegrated: window._latestLufs || -24.0
+                        lufsIntegrated: window._latestLufs || -24.0,
+                        bufferMs: window._latestBufferMs || 0,
+                        targetMs: window._latestTargetMs || 0,
+                        pqs: window._latestPqs !== undefined ? window._latestPqs : 1.0,
+                        tier: window._latestTier || 1
                     });
                     animFrameId = setTimeout(draw, frameInterval);
                     return;
@@ -4557,21 +4605,45 @@
         }
 
         let _vizModeState = 'bars';
+        let isTimelineMode = false;
+        function toggleTimelineMode(btn) {
+            isTimelineMode = !isTimelineMode;
+            if (isTimelineMode) {
+                isWaterfallMode = false;
+                const wfBtn = document.getElementById('btnWaterfallToggle');
+                if (wfBtn) { wfBtn.style.background = 'var(--surface2)'; wfBtn.style.color = 'var(--text2)'; wfBtn.style.borderColor = 'var(--border)'; }
+                
+                btn.style.background = 'rgba(34,211,238,0.1)';
+                btn.style.color = 'var(--cyan)';
+                btn.style.borderColor = 'var(--cyan)';
+                if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'timeline' });
+            } else {
+                btn.style.background = 'var(--surface2)';
+                btn.style.color = 'var(--text2)';
+                btn.style.borderColor = 'var(--border)';
+                if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'bars' });
+            }
+        }
+        
+        let isWaterfallMode = false;
         function toggleWaterfallMode(btn) {
-            if (_vizModeState === 'bars') _vizModeState = 'waterfall';
-            else if (_vizModeState === 'waterfall') _vizModeState = 'vectorscope';
-            else _vizModeState = 'bars';
-
-            const labels = {
-                bars: '📊 Mode: Spectrum',
-                waterfall: '🌊 Mode: Waterfall',
-                vectorscope: '🎯 Mode: Vectorscope'
-            };
-            if (btn) btn.textContent = labels[_vizModeState] || '📊 Mode: Spectrum';
-            if (btn) btn.style.borderColor = _vizModeState !== 'bars' ? 'var(--cyan)' : 'var(--border)';
-            if (btn) btn.style.color = _vizModeState !== 'bars' ? 'var(--cyan)' : 'var(--text2)';
-            if (window._visWorker) {
-                window._visWorker.postMessage({ command: 'set-mode', vizMode: _vizModeState });
+            isWaterfallMode = !isWaterfallMode;
+            if (isWaterfallMode) {
+                isTimelineMode = false;
+                const tlBtn = document.getElementById('btnTimelineToggle');
+                if (tlBtn) { tlBtn.style.background = 'var(--surface2)'; tlBtn.style.color = 'var(--text2)'; tlBtn.style.borderColor = 'var(--border)'; }
+                
+                btn.textContent = '📊 Mode: Waterfall / Phase';
+                btn.style.background = 'rgba(34,211,238,0.1)';
+                btn.style.color = 'var(--cyan)';
+                btn.style.borderColor = 'var(--cyan)';
+                if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'waterfall' });
+            } else {
+                btn.textContent = '📊 Mode: Spectrum';
+                btn.style.background = 'var(--surface2)';
+                btn.style.color = 'var(--text2)';
+                btn.style.borderColor = 'var(--border)';
+                if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'bars' });
             }
         }
 

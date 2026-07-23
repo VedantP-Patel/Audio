@@ -53,11 +53,13 @@ console.log('\n── Running v6.0.0 Network QoS Coordinator & Dynamic Shaping V
     assert.strictEqual(lastAdaptationEvent.formatTag, 5, 'must select Hybrid Opus/PCM format');
 
     // Simulate recovery to pristine clean channel (< 0.1% loss, 1.2ms jitter) -> Should recover to Tier 1
-    coordinator.packetsDropped = 0;
-    coordinator.packetsReceived = 500;
-    coordinator.lastJitterMs = 1.2;
-    coordinator.lastRttMs = 15.0;
-    coordinator.evaluateMetrics();
+    for (let i = 0; i < 60; i++) {
+        coordinator.packetsDropped = 0;
+        coordinator.packetsReceived = 500;
+        coordinator.lastJitterMs = 1.2;
+        coordinator.lastRttMs = 15.0;
+        coordinator.evaluateMetrics();
+    }
 
     assert.strictEqual(coordinator.currentTier, 1, 'must recover to Tier 1');
     assert.strictEqual(coordinator.fecDensity, '0%', 'must turn off FEC on clean channel');

@@ -1,6 +1,6 @@
 [package]
 name = "hifi-streamer-daemon"
-version = "5.0.0"
+version = "7.0.0"
 edition = "2024"
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "Hardware-native WASAPI Exclusive / ASIO / CoreAudio background daemon for zero-latency DAC bypass"

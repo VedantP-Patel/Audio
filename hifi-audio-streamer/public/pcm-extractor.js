@@ -1,5 +1,5 @@
 import './worklet-polyfills.js';
-import { initSync, DspKernel, EbuR128LoudnessMeter, SpectralDenoiser } from './dsp-kernel.js';
+import { initSync, DspKernel, EbuR128LoudnessMeter, SpectralDenoiser, AudioCrypto } from './dsp-kernel.js';
 class HighFidelityPCMExtractor extends AudioWorkletProcessor {
     constructor(options) {
         super();
@@ -28,9 +28,9 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         this.dcX_R = 0; this.dcY_R = 0;
         this.DC_COEFF = 0.99975;
 
-        // SQ2/SQ3: 2nd-Order Psychoacoustic Noise Shaping error feedback states for quantization
-        this.errorL_1 = 0; this.errorL_2 = 0;
-        this.errorR_1 = 0; this.errorR_2 = 0;
+        // SQ2/SQ3: 4th-Order Psychoacoustic Noise Shaping error feedback states for quantization
+        this.errorL_1 = 0; this.errorL_2 = 0; this.errorL_3 = 0; this.errorL_4 = 0;
+        this.errorR_1 = 0; this.errorR_2 = 0; this.errorR_3 = 0; this.errorR_4 = 0;
         this.lcgState = 0x12345678;
         this.prevRawPayload1 = null;
         this.prevRawPayload2 = null;
@@ -64,6 +64,19 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 } catch (e) {
                     console.error('dsp-kernel init failed in extractor:', e);
                     this.useDspKernel = false;
+                }
+                return;
+            }
+            if (event.data && event.data.command === 'set-e2ee-key' && event.data.key) {
+                if (typeof AudioCrypto !== 'undefined' && this.useDspKernel) {
+                    try {
+                        const hexStr = event.data.key;
+                        const bytes = new Uint8Array(hexStr.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
+                        if (this.crypto) { this.crypto.free(); }
+                        this.crypto = AudioCrypto.from_key(bytes);
+                    } catch (e) {
+                        console.error('Failed to init AudioCrypto in extractor:', e);
+                    }
                 }
                 return;
             }
@@ -106,8 +119,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 this.mode = event.data.mode;
                 this._explicitMode = true;
                 // Reset noise shaping state on mode switch
-                this.errorL_1 = 0; this.errorL_2 = 0;
-                this.errorR_1 = 0; this.errorR_2 = 0;
+                this.errorL_1 = 0; this.errorL_2 = 0; this.errorL_3 = 0; this.errorL_4 = 0;
+                this.errorR_1 = 0; this.errorR_2 = 0; this.errorR_3 = 0; this.errorR_4 = 0;
             }
             if (event.data && event.data.profile) {
                 this.profile = event.data.profile;
@@ -277,10 +290,21 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             this.prevRawPayload2 = null;
         }
 
+        // Apply E2EE Encryption if active
+        let finalPacketBytes = new Uint8Array(packetBuffer);
+        let finalPacketBuffer = packetBuffer;
+        if (this.crypto) {
+            const encrypted = this.crypto.encrypt_frame(finalPacketBytes);
+            if (encrypted) {
+                finalPacketBytes = encrypted;
+                finalPacketBuffer = encrypted.buffer;
+            }
+        }
+
         // Option D: Using Lock-Free SharedArrayBuffer Atomics IPC when active, or transferable ArrayBuffer fallback
         if (this.sharedBuffer && this.sharedPointers && this.sharedPayload) {
             const ringCapacity = this.sharedPayload.length;
-            const pktBytes = new Uint8Array(packetBuffer);
+            const pktBytes = finalPacketBytes;
             const len = pktBytes.length;
             if (len <= ringCapacity) {
                 const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
@@ -298,7 +322,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 Atomics.notify(this.sharedPointers, this.idxWriteHead, 1);
             }
         } else {
-            this.port.postMessage(packetBuffer, [packetBuffer]);
+            this.port.postMessage(finalPacketBuffer, [finalPacketBuffer]);
         }
     }
 
@@ -324,12 +348,14 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
                     const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
 
-                    let sL = this.bufferL[i] + (this.errorL_1 * 1.5 - this.errorL_2 * 0.6) * 0.5;
+                    // 4th-Order Lipshitz-Vanderkooy-Wannamaker (F-Weighted)
+                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
+                    let sL = this.bufferL[i] + shapeL;
                     sL = Math.max(-1, Math.min(1, sL + tpdfL));
                     let valL = sL < 0 ? sL * 0x800000 : sL * 0x7FFFFF;
                     let intL = Math.round(valL);
                     const qFloatL = intL / (intL < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorL_2 = this.errorL_1;
+                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
                     this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - qFloatL));
                     intL = intL & 0xFFFFFF;
                     payloadView[byteOffset] = intL & 0xFF;
@@ -337,12 +363,13 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     payloadView[byteOffset + 2] = (intL >> 16) & 0xFF;
                     byteOffset += 3;
 
-                    let sR = this.bufferR[i] + (this.errorR_1 * 1.5 - this.errorR_2 * 0.6) * 0.5;
+                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
+                    let sR = this.bufferR[i] + shapeR;
                     sR = Math.max(-1, Math.min(1, sR + tpdfR));
                     let valR = sR < 0 ? sR * 0x800000 : sR * 0x7FFFFF;
                     let intR = Math.round(valR);
                     const qFloatR = intR / (intR < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorR_2 = this.errorR_1;
+                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
                     this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - qFloatR));
                     intR = intR & 0xFFFFFF;
                     payloadView[byteOffset] = intR & 0xFF;
@@ -392,15 +419,17 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
                     const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
 
-                    let sL = Math.max(-1, Math.min(1, this.bufferL[i] + (this.errorL_1 * 1.5 - this.errorL_2 * 0.6) * 0.5 + tpdfL));
+                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
+                    let sL = Math.max(-1, Math.min(1, this.bufferL[i] + shapeL + tpdfL));
                     const intL = Math.max(-32768, Math.min(32767, Math.round(sL * 32767.5 - 0.5)));
-                    this.errorL_2 = this.errorL_1;
+                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
                     this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - (intL / 32767.5)));
                     int16View[i * 2] = intL;
 
-                    let sR = Math.max(-1, Math.min(1, this.bufferR[i] + (this.errorR_1 * 1.5 - this.errorR_2 * 0.6) * 0.5 + tpdfR));
+                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
+                    let sR = Math.max(-1, Math.min(1, this.bufferR[i] + shapeR + tpdfR));
                     const intR = Math.max(-32768, Math.min(32767, Math.round(sR * 32767.5 - 0.5)));
-                    this.errorR_2 = this.errorR_1;
+                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
                     this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - (intR / 32767.5)));
                     int16View[i * 2 + 1] = intR;
                 }

@@ -4,7 +4,7 @@
 **Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + Node.js/Express ([server.js](file:///d:/Audio/hifi-audio-streamer/server.js)) + UDP Multicast (`DSCP 0xB8`)
 **Signaling Protocol:** JSON over WebSocket (`ws://` / `http://`)
 **Audio Transport Protocol:** WebRTC DataChannel Binary (`ArrayBuffer`), UDP Multicast (`239.255.0.1:41234`), with Volatile TCP/Socket Relay Fallback
-**Protocol Version:** `5.0.0` (see §7 for versioning policy)
+**Protocol Version:** `7.0.0` (see §7 for versioning policy)
 
 ---
 
@@ -279,4 +279,23 @@ When packets arrive over WebTransport (`/transport/:pin/:sessionId`), WebRTC, or
 - **Slab Size (`SLAB_SIZE`)**: `1,500 bytes` (Max Ethernet MTU)
 - **Total Linear Memory Footprint**: `1.5 MB` (Pre-allocated at bootstrap)
 - **Slot Tracking**: Bitmask index inside `packet_pool.rs` with `acquire_next_slot()` and `release_slot(slotId)`.
+
+---
+
+## 11. v7.0.0 E2EE & Axum 0.8 Engine Schema
+
+### 11.1 Per-Room E2EE Hash Fragment Key Routing
+To preserve zero-knowledge signaling privacy:
+- The 256-bit encryption key generated via `window.crypto.getRandomValues()` is appended to the room URL as `#key=<64-char-hex>`.
+- Per RFC 3986, HTTP user agents omit the URI fragment when making requests to the signaling server (`hifi-server` / `server.js`).
+- Audio payload frames encrypted via ChaCha20-Poly1305 in Wasm contain:
+  - 8-Byte Monotonic Nonce Counter (`counter_le64`)
+  - Ciphertext Payload
+  - 16-Byte Poly1305 Authentication Tag
+
+### 11.2 Axum 0.8 WebSocket Zero-Copy Framing
+In `hifi-server` (Axum 0.8):
+- Engine.IO / Socket.IO text messages use `axum::extract::ws::Utf8Bytes` instead of String allocations.
+- Dynamic route dispatch uses `axum::serve(listener, app)` with `tower-http 0.6` CORS and static header policies.
+
 

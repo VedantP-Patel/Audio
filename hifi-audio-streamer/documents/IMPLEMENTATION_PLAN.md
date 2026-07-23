@@ -1,7 +1,7 @@
 # Technical Roadmap & Implementation Plan ([IMPLEMENTATION_PLAN.md](file:///d:/Audio/documents/IMPLEMENTATION_PLAN.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Current Release:** Version `6.0.0` (Approved & Production Ready)  
+**Current Release:** Version `7.0.0` (Approved & Production Ready)  
 **Target Execution Horizon:** Q3 2026 – Q2 2027  
 
 ---
@@ -190,4 +190,16 @@
 | **SMPTE ST 2022-7 Hitless Triplet Redundancy** | `server.js`, `broadcaster.html`, `receiver.html` | **COMPLETED** | Multi-path datagram duplication over WebRTC DataChannel (Path A), Socket.IO (Path B), and WebTransport QUIC (Path C). The receiver deduplicates bit-perfect datagrams by sequence number, surviving complete path cutovers hitlessly. |
 | **Cache-Aligned Lock-Free SPSC Ring** | `public/pcm-player.js`, `public/pcm-extractor.js` | **COMPLETED** | 64-byte L1 cache-line separation (`indices 0, 16, 32, 48`) preventing false sharing between producer and consumer Atomics indices. |
 | **Verification Suite (14 Total Suites)** | `tests/zero_gc_slab.test.js`, `tests/asrc_drift.test.js`, `tests/path_coordinator.test.js`, et al. | **COMPLETED** | Automated verification of zero-leak slab recycling across 100,000 iterations, continuous PPM crystal drift tracking, and multi-tier QoS transitions. |
+
+---
+
+## 8. v7.0.0 Modernized Engine & E2EE Upgrades — **COMPLETED**
+
+| Feature Area | Component / File | Status | Technical Description & Performance Verification |
+| :--- | :--- | :---: | :--- |
+| **Per-Room End-to-End Encryption (E2EE)** | `broadcaster.html`, `receiver.html`, `pcm-extractor.js`, `pcm-player.js`, `dsp-kernel` (`AudioCrypto`) | **COMPLETED** | 256-bit room key generated in UI via `window.crypto.getRandomValues()`, embedded in URL fragment hash (`#key=...`). Encrypts/decrypts audio datagrams in Wasm via ChaCha20-Poly1305. Signaling relay only sees ciphertext. `🔒 E2EE SECURED` badge added to UI. |
+| **Tauri v2.11 Engine Migration** | `hifi-streamer-desktop/Cargo.toml`, `tauri.conf.json`, `capabilities/default.json`, `src/main.rs` | **COMPLETED** | Upgraded desktop app to Tauri v2.11. Implemented capability permissions model, `TrayIconBuilder` system tray menu, and modular `tauri-plugin-global-shortcut` (`Ctrl+Alt+M`, `Ctrl+Alt+P`, `F13`). |
+| **Axum 0.8 & Tokio Async Stack** | `hifi-server/Cargo.toml`, `hifi-server/src/main.rs` | **COMPLETED** | Upgraded backend server to Axum 0.8 and `tower-http 0.6` with `axum::serve`. Converted WebSocket text frames to zero-copy `axum::extract::ws::Utf8Bytes`. |
+| **Monorepo Version Synchronization** | `package.json`, `Cargo.toml` across all 4 crates, `tauri.conf.json`, `sw.js` (`hifi-v24`) | **COMPLETED** | Standardized monorepo versioning to `7.0.0` and expanded full test suite to 19 automated test files (`npm test`). |
+
 

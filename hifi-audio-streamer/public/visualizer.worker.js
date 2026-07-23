@@ -18,6 +18,8 @@ let phaseCorrelation = 1.0;
 let lufsIntegrated = -24.0;
 let waterfallHistory = [];
 const MAX_WATERFALL_ROWS = 75;
+let timelineHistory = [];
+const MAX_TIMELINE_POINTS = 300;
 let animId = null;
 
 self.onmessage = function(e) {
@@ -53,6 +55,17 @@ self.onmessage = function(e) {
         if (data.vizMode) vizMode = data.vizMode;
         if (typeof data.phaseCorrelation !== 'undefined') phaseCorrelation = data.phaseCorrelation;
         if (typeof data.lufsIntegrated !== 'undefined') lufsIntegrated = data.lufsIntegrated;
+        
+        if (typeof data.bufferMs !== 'undefined') {
+            timelineHistory.push({
+                bufferMs: data.bufferMs,
+                targetMs: data.targetMs || data.bufferMs,
+                pqs: typeof data.pqs !== 'undefined' ? data.pqs : 1.0,
+                tier: data.tier || 1
+            });
+            if (timelineHistory.length > MAX_TIMELINE_POINTS) timelineHistory.shift();
+        }
+
         if (!isHidden && !animId && ctx) {
             startLoop();
         }
@@ -134,6 +147,62 @@ function renderFrame() {
             }
         }
         ctx.globalAlpha = 1.0;
+        return;
+    }
+
+    if (vizMode === 'timeline') {
+        // Draw Network Latency & PQS Timeline
+        if (timelineHistory.length < 2) return;
+        
+        const ptW = w / MAX_TIMELINE_POINTS;
+        const maxBuffer = Math.max(50, ...timelineHistory.map(d => d.bufferMs * 1.5));
+        
+        // Draw Target Line
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        const lastTarget = timelineHistory[timelineHistory.length - 1].targetMs;
+        const targetY = h - (lastTarget / maxBuffer) * h;
+        ctx.moveTo(0, targetY);
+        ctx.lineTo(w, targetY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        
+        // Draw Buffer Line
+        ctx.strokeStyle = colors.primary;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < timelineHistory.length; i++) {
+            const x = w - (timelineHistory.length - i) * ptW;
+            const y = h - (timelineHistory.length > 0 ? (timelineHistory[i].bufferMs / maxBuffer) * h : 0);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        
+        // Draw PQS Area
+        ctx.fillStyle = colors.secondary;
+        ctx.globalAlpha = 0.2;
+        ctx.beginPath();
+        ctx.moveTo(w - timelineHistory.length * ptW, h);
+        for (let i = 0; i < timelineHistory.length; i++) {
+            const x = w - (timelineHistory.length - i) * ptW;
+            const pqs = timelineHistory[i].pqs;
+            const y = h - pqs * h;
+            ctx.lineTo(x, y);
+        }
+        ctx.lineTo(w, h);
+        ctx.fill();
+        ctx.globalAlpha = 1.0;
+        
+        // Draw Labels
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+        ctx.font = '10px Inter';
+        ctx.textAlign = 'right';
+        ctx.fillText(`Target: ${lastTarget.toFixed(1)}ms`, w - 10, targetY - 5);
+        const lastPqs = timelineHistory[timelineHistory.length - 1].pqs;
+        ctx.fillStyle = colors.secondary;
+        ctx.fillText(`PQS: ${(lastPqs*100).toFixed(0)}%`, w - 10, h - lastPqs*h - 5);
         return;
     }
 

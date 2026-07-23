@@ -1,7 +1,7 @@
 # Technical Requirements Document (TRD)
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Document Version:** 6.0.0  
+**Document Version:** 7.0.0  
 **System Architecture:** Zero-Install WebAudio Worklet with Wasm SIMD (`dsp-kernel.wasm`), Offscreen Wasm Background Workers, Continuous PPM ASRC PLL, Async Rust Axum/Tokio Server ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)), WebRTC DataChannel, UDP Multicast (`DSCP 0xB8`), & Native Rust Daemon ([hifi-streamer-daemon](file:///d:/Audio/hifi-audio-streamer/hifi-streamer-daemon/))  
 **Date:** Q3 2026 – Q2 2027  
 
@@ -205,3 +205,21 @@ Because pure web applications operate inside the browser sandbox (`v2.0.0`), phy
 ### 8.4 Network QoS Coordinator & SMPTE ST 2022-7 Hitless Triplet Redundancy
 - **PathCoordinator:** Evaluates packet loss spurts (`%`), inter-arrival jitter (`ms`), and RTT (`ms`) every 1000ms. Emits `qos-adaptation` events adjusting tier (`0% FEC` vs `1:2 XOR Parity` vs `1:1 Hybrid Opus/PCM`).
 - **Hitless Triplet Redundancy:** Transmits duplicate datagrams over Path A (WebRTC), Path B (Socket.IO), and Path C (WebTransport QUIC). Receiver deduplicates by sequence number (`_receiverHitlessDedupCount`), surviving complete single-path loss without audio dropout.
+
+---
+
+## 9. v7.0.0 Technical Specifications & Modernized Engine Architecture
+
+### 9.1 Per-Room End-to-End Encryption (ChaCha20-Poly1305)
+- **Wasm Crypto Engine (`AudioCrypto`):** Encrypts and decrypts raw audio frames inside WebAssembly using ChaCha20-Poly1305 AEAD.
+- **Zero-Server Key Exchange:** Generates a 256-bit room key via `window.crypto.getRandomValues()` and embeds it in the URL fragment (`#key=...`). Since browsers omit URL hash fragments from HTTP requests, the signaling server only ever routes ciphertext payloads.
+- **Anti-Replay Counter:** Uses 64-bit monotonic packet counters as nonces to prevent replay and out-of-order packet injection.
+
+### 9.2 Tauri v2.11 Native Desktop Architecture
+- **Capabilities System:** Replaced legacy v1 allowlists with `capabilities/default.json` defining strict IPC permission scopes.
+- **System Tray & Hotkeys:** Implemented `tauri::tray::TrayIconBuilder` with native context menus and integrated `tauri-plugin-global-shortcut` (`Ctrl+Alt+M`, `Ctrl+Alt+P`, `F13`).
+
+### 9.3 Axum 0.8 & Tokio Async Stack
+- **HTTP/WS Serving:** Migrated `hifi-server` to Axum 0.8 and `tower-http 0.6` using `axum::serve`.
+- **Zero-Copy Text Frames:** Converted WebSocket text frame allocations to `axum::extract::ws::Utf8Bytes` for ultra-low GC overhead in async Rust.
+

@@ -21,6 +21,7 @@ export class PathCoordinator {
         this.packetsReceived = 0;
         this.packetsDropped = 0;
         this.evaluationIntervalMs = options.intervalMs || 1000;
+        this.pqs = 1.0;
         this._intervalId = null;
     }
 
@@ -79,30 +80,39 @@ export class PathCoordinator {
         this.packetsReceived = 0;
         this.packetsDropped = 0;
 
+        // PQS Update
+        if (lossRatePercent === 0 && this.lastJitterMs <= 2.0 && this.lastRttMs <= 50.0) {
+            this.pqs = Math.min(1.0, this.pqs + 0.02);
+        } else {
+            const penalty = (lossRatePercent * 0.2) + (this.lastJitterMs * 0.01) + (this.lastRttMs > 100 ? 0.05 : 0);
+            this.pqs = Math.max(0.0, this.pqs - penalty);
+        }
+
+        // Emergency drop (bypass hysteresis for severe impairment)
+        if (lossRatePercent > 5.0 || this.lastJitterMs > 20.0) {
+            this.pqs = Math.min(this.pqs, 0.2);
+        }
+
         let newTier = this.currentTier;
-        let newFec = this.fecDensity;
-        let newFormatTag = 1; // Default 32-bit Float
         let reason = '';
 
-        if (lossRatePercent > 2.5 || this.lastJitterMs > 10.0 || this.lastRttMs > 150.0) {
-            // Tier 3: Hybrid Perceptual Safe Mode (Severe network impairment)
-            newTier = 3;
-            newFec = '1:1';
-            newFormatTag = 5; // Hybrid Opus/PCM
-            reason = `High packet loss (${lossRatePercent.toFixed(2)}%) or jitter (${this.lastJitterMs.toFixed(2)}ms)`;
-        } else if (lossRatePercent > 0.5 || this.lastJitterMs > 3.0 || this.lastRttMs > 60.0) {
-            // Tier 2: Studio Protected Lossless Mode (Moderate network jitter/loss)
-            newTier = 2;
-            newFec = '1:2';
-            newFormatTag = 4; // 24-Bit Studio PCM with XOR Parity
-            reason = `Moderate loss (${lossRatePercent.toFixed(2)}%) or jitter (${this.lastJitterMs.toFixed(2)}ms)`;
-        } else {
-            // Tier 1: Audiophile Ultra-Lossless Mode (Clean LAN / Fiber condition)
-            newTier = 1;
-            newFec = '0%';
-            newFormatTag = 1; // 32-Bit Float Native
-            reason = `Clean channel condition (loss: ${lossRatePercent.toFixed(2)}%, jitter: ${this.lastJitterMs.toFixed(2)}ms)`;
+        if (this.currentTier === 1) {
+            if (this.pqs < 0.4) { newTier = 3; reason = 'PQS collapsed (<0.4)'; }
+            else if (this.pqs < 0.7) { newTier = 2; reason = 'PQS degraded (<0.7)'; }
+        } else if (this.currentTier === 2) {
+            if (this.pqs < 0.4) { newTier = 3; reason = 'PQS degraded (<0.4)'; }
+            else if (this.pqs > 0.95) { newTier = 1; reason = 'PQS stabilized (>0.95)'; }
+        } else if (this.currentTier === 3) {
+            if (this.pqs > 0.95) { newTier = 1; reason = 'PQS fully recovered (>0.95)'; }
+            else if (this.pqs > 0.7) { newTier = 2; reason = 'PQS improved (>0.7)'; }
         }
+
+        let newFec = this.fecDensity;
+        let newFormatTag = 1;
+        
+        if (newTier === 1) { newFec = '0%'; newFormatTag = 1; }
+        else if (newTier === 2) { newFec = '1:2'; newFormatTag = 4; }
+        else if (newTier === 3) { newFec = '1:1'; newFormatTag = 5; }
 
         if (newTier !== this.currentTier || newFec !== this.fecDensity) {
             const oldTier = this.currentTier;
@@ -134,7 +144,8 @@ export class PathCoordinator {
             fecDensity: this.fecDensity,
             lossRatePercent: Number(this.lastLossRate.toFixed(2)),
             jitterMs: Number(this.lastJitterMs.toFixed(2)),
-            rttMs: Number(this.lastRttMs.toFixed(2))
+            rttMs: Number(this.lastRttMs.toFixed(2)),
+            pqs: Number(this.pqs.toFixed(2))
         };
     }
 }

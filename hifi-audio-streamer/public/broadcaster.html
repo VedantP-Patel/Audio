@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <title>HiFi Broadcaster Studio v5.0.0 — Dolby &amp; Nahimic Bit-Perfect Pipe with Wasm SIMD</title>
+    <title>HiFi Broadcaster Studio v7.0.0 — Dolby &amp; Nahimic Bit-Perfect Pipe with Wasm SIMD</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -1673,6 +1673,7 @@
                 <span id="statusText">Studio Offline</span>
                 <span id="qosBadge" style="display:none;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--teal);font-weight:700;">AUTO-QOS</span>
                 <span id="hitlessBadge" style="display:none;background:rgba(59,130,246,0.15);border:1px solid rgba(59,130,246,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--cyan);font-weight:700;">HITLESS 2022-7</span>
+                <span id="e2eeBadge" style="display:none;background:rgba(217,70,239,0.15);border:1px solid rgba(217,70,239,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--fuchsia);font-weight:700;">🔒 E2EE SECURED</span>
             </div>
 
             <div id="pinBadgeWrap"
@@ -1950,6 +1951,11 @@
                 const secs = elapsed % 60;
                 const dur = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
                 const ct = info.connType || { icon: '🌐', type: 'Network', label: 'NET', color: '#64748b' };
+                let qosTier = info.netStats?.tier || 1;
+                let qosPqs = info.netStats?.pqs !== undefined ? info.netStats.pqs : 1.0;
+                let badgeText = qosTier === 1 ? '🔗 Locked (T1)' : (qosTier === 2 ? '⚠️ Degraded (T2)' : '🔴 Poor (T3)');
+                let badgeColor = qosTier === 1 ? '#10b981' : (qosTier === 2 ? '#f59e0b' : '#ef4444');
+                let badgeBg = qosTier === 1 ? 'rgba(16,185,129,0.15)' : (qosTier === 2 ? 'rgba(245,158,11,0.15)' : 'rgba(239,68,68,0.15)');
 
                 let card = document.getElementById('listener-' + id);
                 if (!card) {
@@ -1974,7 +1980,7 @@
                                 <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">Negotiating…</span>
                             </div>
                             <div style="display:flex;align-items:center;gap:0.4rem;">
-                                <span class="sync-badge" style="display:${listenerRegistry.size >= 2 ? 'inline-block' : 'none'};font-size:0.65rem;color:#10b981;font-weight:700;background:rgba(16,185,129,0.15);padding:0.15rem 0.4rem;border-radius:4px;border:1px solid rgba(16,185,129,0.3);">🔗 Locked</span>
+                                <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)</span>
                                 <button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>
                             </div>
                         </div>
@@ -2000,7 +2006,12 @@
                     const durEl = card.querySelector(`#dur-${id}`);
                     if (durEl) durEl.textContent = dur;
                     const badgeEl = card.querySelector('.sync-badge');
-                    if (badgeEl) badgeEl.style.display = listenerRegistry.size >= 2 ? 'inline-block' : 'none';
+                    if (badgeEl) {
+                        badgeEl.textContent = `${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)`;
+                        badgeEl.style.color = badgeColor;
+                        badgeEl.style.background = badgeBg;
+                        badgeEl.style.borderColor = `${badgeColor}40`;
+                    }
                 }
             }
         }

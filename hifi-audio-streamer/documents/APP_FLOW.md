@@ -14,6 +14,7 @@ This document outlines the complete system lifecycle, signaling handshake, conne
 8. [v4.0.0 Studio & Enterprise Pipeline Flows](#8-v400-studio--enterprise-pipeline-flows)
 9. [v5.0.0 All-In-One Wasm & Rust High-Performance Flows](#9-v500-all-in-one-wasm--rust-high-performance-flows)
 10. [v6.0.0 Architecture Upgrades Flow](#10-v600-architecture-upgrades-flow)
+11. [v7.0.0 E2EE & Tauri v2 Flow](#11-v700-e2ee--tauri-v2-flow)
 
 ---
 
@@ -313,5 +314,34 @@ graph TD
         ASRC -->|Absorbs ±200 PPM Crystal Drift Continuously| OUT[Bit-Perfect Zero-Dropout Audio Output]
     end
 ```
+
+---
+
+## 11. v7.0.0 E2EE & Tauri v2 Flow
+
+### 11.1 Per-Room E2EE Key Generation & Decryption Sequence
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Broadcaster as Broadcaster Host (UI)
+    participant Extractor as pcm-extractor.js (Worklet)
+    participant Relay as hifi-server (Signaling)
+    actor Receiver as Receiver Client (UI)
+    participant Player as pcm-player.js (Worklet)
+
+    Broadcaster->>Broadcaster: Generate 256-bit key via window.crypto.getRandomValues()
+    Broadcaster->>Broadcaster: Build share URL with fragment: https://.../receiver.html#key=KEY
+    Broadcaster->>Extractor: postMessage({ type: 'set-e2ee-key', key })
+    Extractor->>Extractor: Initialize AudioCrypto Wasm instance
+    Receiver->>Receiver: Load URL, extract KEY from window.location.hash
+    Receiver->>Player: postMessage({ type: 'set-e2ee-key', key })
+    Player->>Player: Initialize AudioCrypto Wasm instance
+    Extractor->>Relay: Transmit Encrypted Payload (Ciphertext + 8B Nonce + 16B Tag)
+    Note over Relay: Relay sees only ciphertext (Hash fragment #key= is never sent in HTTP)
+    Relay->>Player: Forward Encrypted Datagram
+    Player->>Player: AudioCrypto.decrypt_frame() -> Verify Monotonic Nonce & Tag
+    Player->>Player: Decode PCM -> Feed SPSC Ring
+```
+
 
 

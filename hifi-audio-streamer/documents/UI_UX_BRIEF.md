@@ -1,7 +1,7 @@
 # UI/UX Design Brief & Ergonomics Specification ([UI_UX_BRIEF.md](file:///d:/Audio/documents/UI_UX_BRIEF.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Design System Name:** Obsidian Cyber-Studio (`v6.0.0` Sub-Millisecond & Continuous ASRC Edition)
+**Design System Name:** Obsidian Cyber-Studio (`v7.0.0` E2EE & Tauri v2 Edition)
 **Design Philosophy:** Premium High-Fidelity Glassmorphism paired with High-Contrast Esports Functional Ergonomics — engineered for both audiophile precision and colorblind-safe, keyboard-accessible operation under real-time pressure.
 
 ---
@@ -160,4 +160,16 @@ When viewed on mobile devices (`isMobile = true`), the UI automatically transiti
 ### 6.2 Zero-GC & Continuous ASRC Status Display
 - **Slab Pool Indicator:** Shows `LINEAR SLAB POOL: ACTIVE (0 V8 GC PAUSES)` inside receiver diagnostics when `window._wasmPacketPool` is wired.
 - **Continuous ASRC Drift Gauge:** Displays live PPM compensation offset (`e.g., PLL DRIFT: +14.2 PPM`) calculated directly by `AsrcPllEngine`.
+
+---
+
+## 7. v7.0.0 E2EE & Desktop System Tray Ergonomics
+
+### 7.1 Per-Room E2EE Security Badge
+- **`🔒 E2EE SECURED` UI Badge:** Displayed in the status bar of both [broadcaster.html](file:///d:/Audio/hifi-audio-streamer/public/broadcaster.html) and [receiver.html](file:///d:/Audio/hifi-audio-streamer/public/receiver.html) when the URL contains a valid 256-bit encryption key (`#key=...`). Emphasizes zero-knowledge payload privacy to the user.
+
+### 7.2 Tauri v2 Desktop System Tray Ergonomics
+- **System Tray Dock:** Provides one-click access to Open Receiver Studio, Open Broadcaster Monitor, Mute Toggle (`Ctrl+Alt+M`), DSP Preset Cycling (`Ctrl+Alt+P`), and Exit Studio.
+- **Native Context Menus:** Uses OS-native tray menu rendering for crisp legibility and instant responsiveness.
+
 

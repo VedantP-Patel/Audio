@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Document Version:** 6.0.0  
-**Status:** Approved & Production Ready (v6.0.0 Sub-Millisecond Zero-GC & Continuous ASRC Edition)  
+**Document Version:** 7.0.0  
+**Status:** Approved & Production Ready (v7.0.0 Modernized Engine & E2EE Edition)  
 **Date:** Q3 2026 – Q2 2027  
 **Target Platforms:** Web (Chrome, Edge, Firefox, Safari), Desktop (macOS / Windows / Linux), Mobile (iOS / Android)
 
@@ -178,4 +178,13 @@ Mobile devices (`iOS Safari` and `Android Chrome`) face strict GPU and CPU power
 - **Network QoS Coordinator & Dynamic Shaping Engine (`path_coordinator.js`):** Evaluates real-time packet loss spurts, inter-arrival jitter (`ms`), and RTT (`ms`) across multi-path transports. Dynamically emits `qos-adaptation` events adjusting between Tier 1 (`0% FEC`), Tier 2 (`1:2 XOR Parity`), and Tier 3 (`1:1 Hybrid Opus/PCM Safe Mode`).
 - **SMPTE ST 2022-7 Hitless Triplet Redundancy:** Multi-path datagram duplication across WebRTC DataChannel (Path A), Socket.IO (Path B), and WebTransport QUIC (Path C) with sequence number deduplication (`_receiverHitlessDedupCount`).
 - **Cache-Aligned Lock-Free SPSC Ring Layout:** 64-byte L1 cache-line padding between producer and consumer indices (`indices 0, 16, 32, 48`) preventing false sharing stalls on multi-core ARM/x86 processors.
+
+---
+
+## 10. Summary of Architectural Upgrades (Changelog v7.0.0)
+- **Per-Room End-to-End Encryption (ChaCha20-Poly1305):** Encrypts audio payloads in WebAssembly using ChaCha20-Poly1305 AEAD (`AudioCrypto`). Key is generated via `window.crypto.getRandomValues()` and passed securely in URL fragment hash (`#key=...`), ensuring signaling server never sees plaintext audio payload.
+- **Tauri v2.11 Engine Migration:** Desktop app migrated to Tauri v2.11 with capability-based security model (`capabilities/default.json`), `tauri::tray::TrayIconBuilder`, and modular `tauri-plugin-global-shortcut` & `tauri-plugin-shell`.
+- **Axum 0.8 & Tokio Network Stack:** Upgraded backend async server to Axum 0.8 with `tower-http 0.6` and `axum::serve`, utilizing zero-copy `Utf8Bytes` framing for WebSocket text messages.
+- **v7.0.0 Monorepo Alignment:** Unified version numbers across `package.json`, `hifi-server`, `dsp-kernel`, `daemon`, and `hifi-streamer-desktop` to `7.0.0`.
+
 

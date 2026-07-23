@@ -126,7 +126,7 @@ impl AudioRingBuffer {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-    log::info!("── Starting Hi-Fi Streamer Hardware-Native Daemon v5.0.0 ──");
+    log::info!("── Starting Hi-Fi Streamer Hardware-Native Daemon v7.0.0 ──");
 
     #[cfg(target_os = "windows")]
     let _timer_guard = win_rt::HighResTimerGuard::new(1);

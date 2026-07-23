@@ -1,5 +1,6 @@
 import './worklet-polyfills.js';
-import { initSync, DspKernel, EbuR128LoudnessMeter, HrtfBinauralEngine, RoomCorrectionFilter } from './dsp-kernel.js';
+import { initSync, DspKernel, EbuR128LoudnessMeter, HrtfBinauralEngine, RoomCorrectionFilter, AudioCrypto } from './dsp-kernel.js';
+import { PathCoordinator } from './path_coordinator.js';
 
 class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     constructor() {
@@ -59,6 +60,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.idxReadTail = 1;
         this.idxSeqNum = 2;
         this.idxByteLen = 3;
+
+        this.pathCoordinator = new PathCoordinator();
+        this.lastPqsEvaluateMs = 0;
 
         // Proportional-Integral (PI) Clock Drift Recovery Loop state
         this.readStep = 1.0;
@@ -126,6 +130,19 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 return;
             }
+            if (data && data.command === 'set-e2ee-key' && data.key) {
+                if (typeof AudioCrypto !== 'undefined' && this.useDspKernel) {
+                    try {
+                        const hexStr = data.key;
+                        const bytes = new Uint8Array(hexStr.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
+                        if (this.crypto) { this.crypto.free(); }
+                        this.crypto = AudioCrypto.from_key(bytes);
+                    } catch (e) {
+                        console.error('Failed to init AudioCrypto in player:', e);
+                    }
+                }
+                return;
+            }
             if (data && data.type === 'INIT_SHARED_BUFFER' && data.sharedBuffer) {
                 this.sharedBuffer = data.sharedBuffer;
                 const headerInt32Count = this.sharedBuffer.byteLength >= (256 + 1024) ? 64 : 4;
@@ -139,7 +156,16 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 return;
             }
             if (data && data.buffer) {
-                const ab = data.buffer;
+                let ab = data.buffer;
+                // E2EE Decryption Stage
+                if (this.crypto) {
+                    const decrypted = this.crypto.decrypt_frame(new Uint8Array(ab));
+                    if (!decrypted) {
+                        this.droppedPacketsCount++;
+                        return; // Authentication failure, drop packet immediately
+                    }
+                    ab = decrypted.buffer;
+                }
                 if (ab.byteLength <= 8) return;
                 const headerView = new Uint8Array(ab, 0, 8);
                 const hasFec1 = (headerView[0] & 0x80) !== 0;
@@ -249,6 +275,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                             this.writeQueuedItem({ type: 'pcm', left: L, right: R, len });
                         }
                     } else if (diff > 0) {
+                        this.pathCoordinator.recordPacketArrival(seq, 0);
                         this.packetQueue.set(seq, { type: 'pcm', left: L, right: R, len });
                         if (diff > this.MAX_REORDER_WINDOW || this.packetQueue.size > this.MAX_REORDER_WINDOW) {
                             this.drainPacketQueue(0);
@@ -417,8 +444,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             while (readTail < writeHead) {
                 const len = Atomics.load(this.sharedPointers, this.idxByteLen);
                 if (len <= 8 || len > ringCapacity) break;
-                const ab = new ArrayBuffer(len);
-                const dest = new Uint8Array(ab);
+                let ab = new ArrayBuffer(len);
+                let dest = new Uint8Array(ab);
                 const offset = readTail % ringCapacity;
                 if (offset + len <= ringCapacity) {
                     dest.set(this.sharedPayload.subarray(offset, offset + len));
@@ -430,6 +457,18 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 readTail += len;
                 Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
 
+                // E2EE Decryption Stage
+                if (this.crypto) {
+                    const decrypted = this.crypto.decrypt_frame(dest);
+                    if (!decrypted) {
+                        this.droppedPacketsCount++;
+                        continue; // Authentication failure, drop packet immediately
+                    }
+                    ab = decrypted.buffer;
+                    dest = decrypted;
+                }
+
+                if (ab.byteLength <= 8) continue;
                 const headerView = new Uint8Array(ab, 0, 8);
                 const hasFec1 = (headerView[0] & 0x80) !== 0;
                 const hasFec2 = (headerView[0] & 0x40) !== 0;
@@ -771,8 +810,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     this.prevSampleL = this.lastSampleL; this.lastSampleL = interpL;
                     this.prevSampleR = this.lastSampleR; this.lastSampleR = interpR;
 
-                    this.readIdxFloat += this.readStep;
-                    if (this.readIdxFloat >= this.BUFFER_SIZE) this.readIdxFloat -= this.BUFFER_SIZE;
+                    if (t === 0 && this.readStep === 1.0) {
+                        this.readIdxFloat = (idx0 + 1) & bufMask;
+                    } else {
+                        this.readIdxFloat += this.readStep;
+                        if (this.readIdxFloat >= this.BUFFER_SIZE) this.readIdxFloat -= this.BUFFER_SIZE;
+                    }
                 }
                 // === [END_LEGACY_JS_FALLBACK] ===
             }
@@ -816,14 +859,22 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         const endTime = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
         const execMs = endTime - startTime;
         const budgetMs = (frameCount / this.sampleRateVal) * 1000;
+        
+        const now = Date.now();
+        if (now - this.lastPqsEvaluateMs > 1000) {
+            this.pathCoordinator.evaluateMetrics();
+            this.lastPqsEvaluateMs = now;
+        }
 
         if (this.framesSinceReport >= Math.min(this.sampleRateVal * 0.5, 24000)) {
             this.framesSinceReport = 0;
             const tpMax = Math.max(this.truePeakL, this.truePeakR, 1e-6);
+            const bufMs = (this.count / this.sampleRateVal) * 1000;
+            const targMs = (this.TARGET_HEADROOM / this.sampleRateVal) * 1000;
             this.port.postMessage({
                 type: 'telemetry',
-                bufferMs: Math.round((this.count / this.sampleRateVal) * 1000),
-                targetMs: Math.round((this.TARGET_HEADROOM / this.sampleRateVal) * 1000),
+                bufferMs: Math.round(bufMs),
+                targetMs: Math.round(targMs),
                 underruns: this.underrunCount,
                 realigns: this.activeDriftPpm,
                 droppedPackets: this.droppedPacketsCount,
@@ -831,7 +882,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 fecRecoveredPackets: this.fecRecoveredPacketsCount,
                 outOfOrderPackets: this.outOfOrderPacketsCount,
                 hitlessDedup: this.hitlessDedupCount,
-                ptpTransitMs: parseFloat(this.ptpTransitMs.toFixed(2)),
+                ptpTransitMs: Math.round(this.ptpTransitMs),
+                pqs: this.pathCoordinator.getSummary().pqs,
+                tier: this.pathCoordinator.getSummary().tier,
                 profile: this.profile,
                 gain: this.outputGain,
                 executionMs: parseFloat(execMs.toFixed(3)),
@@ -995,14 +1048,36 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     this.droppedPacketsCount++;
                     const pktLen = this.lastPacketFrames || 60;
                     const missingSamples = Math.min(pktLen, this.BUFFER_SIZE - this.count);
-                    const slopeL = (this.lastSampleL - this.prevSampleL) * 0.92;
-                    const slopeR = (this.lastSampleR - this.prevSampleR) * 0.92;
+                    
+                    // WOLA PLC Autocorrelation Search (2ms to 16ms lag)
+                    const lagMin = Math.floor(0.002 * this.sampleRateVal);
+                    const lagMax = Math.floor(0.016 * this.sampleRateVal);
+                    const searchLen = Math.floor(0.004 * this.sampleRateVal);
+                    let bestLag = lagMin;
+                    let maxCorr = -Infinity;
+                    
+                    const bufMask = this.BUFFER_SIZE - 1;
+                    for (let lag = lagMin; lag <= lagMax; lag++) {
+                        let corr = 0;
+                        for (let i = 0; i < searchLen; i++) {
+                            const idx0 = (this.writeIdx - 1 - i + this.BUFFER_SIZE) & bufMask;
+                            const idxL = (this.writeIdx - 1 - i - lag + this.BUFFER_SIZE) & bufMask;
+                            corr += this.ringL[idx0] * this.ringL[idxL];
+                        }
+                        if (corr > maxCorr) {
+                            maxCorr = corr;
+                            bestLag = lag;
+                        }
+                    }
+
+                    const startW = this.writeIdx;
                     for (let m = 0; m < missingSamples; m++) {
                         if (this.count >= this.BUFFER_SIZE) break;
-                        const hann = 0.5 * (1.0 + Math.cos(Math.min(Math.PI, m * 0.02454369260617026)));
-                        this.ringL[this.writeIdx] = (this.lastSampleL + slopeL * m) * hann;
-                        this.ringR[this.writeIdx] = (this.lastSampleR + slopeR * m) * hann;
-                        this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
+                        const hann = 0.5 * (1.0 + Math.cos(Math.min(Math.PI, (m / missingSamples) * Math.PI)));
+                        const srcIdx = (startW - bestLag + (m % bestLag) + this.BUFFER_SIZE) & bufMask;
+                        this.ringL[this.writeIdx] = this.ringL[srcIdx] * hann;
+                        this.ringR[this.writeIdx] = this.ringR[srcIdx] * hann;
+                        this.writeIdx = (this.writeIdx + 1) & bufMask;
                         this.count++;
                     }
                     // Activate Clickless Gap Stitching for incoming valid packet

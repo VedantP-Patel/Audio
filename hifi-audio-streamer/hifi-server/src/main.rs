@@ -71,7 +71,7 @@ enum PendingBinary {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-    info!("── Starting HiFi Rust Async Server v5.0.0 ──");
+    info!("── Starting HiFi Rust Async Server v7.0.0 ──");
 
     // Initialize UDP Multicast socket for local subnet fan-out with DSCP Voice QoS
     let udp_socket = match setup_udp_multicast().await {
@@ -393,7 +393,7 @@ async fn send_sio_event(
         guard.get(target_id).cloned()
     };
     if let Some(tx) = tx_opt {
-        let _ = tx.send(vec![Message::Text(msg_str)]).await;
+        let _ = tx.send(vec![Message::Text(msg_str.into())]).await;
     }
 }
 
@@ -461,11 +461,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
         r#"0{{"sid":"{}","upgrades":[],"pingInterval":25000,"pingTimeout":5000}}"#,
         client_id
     );
-    let _ = ws_sender.send(Message::Text(eio_open)).await;
+    let _ = ws_sender.send(Message::Text(eio_open.into())).await;
 
     // Step 2: Send Socket.IO v4 CONNECT packet (`40{"sid":...}`)
     let sio_connect = format!(r#"40{{"sid":"{}"}}"#, client_id);
-    let _ = ws_sender.send(Message::Text(sio_connect)).await;
+    let _ = ws_sender.send(Message::Text(sio_connect.into())).await;
 
     let mut pending_binary: Option<PendingBinary> = None;
 
@@ -491,7 +491,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
         interval.tick().await; // first tick fires immediately — skip it, handshake already just happened
         loop {
             interval.tick().await;
-            if ping_tx.send(vec![Message::Text("2".to_string())]).await.is_err() {
+            if ping_tx.send(vec![Message::Text("2".into())]).await.is_err() {
                 break;
             }
         }
@@ -519,7 +519,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                         };
                         for tx in targets {
                             let _ = tx.try_send(vec![
-                                Message::Text(CHUNK_HEADER.to_string()),
+                                Message::Text(CHUNK_HEADER.into()),
                                 Message::Binary(bin.clone()),
                             ]);
                         }
@@ -537,7 +537,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                         };
                         if let Some(tx) = target_tx {
                             let _ = tx.try_send(vec![
-                                Message::Text(CHUNK_HEADER_TARGETED.to_string()),
+                                Message::Text(CHUNK_HEADER_TARGETED.into()),
                                 Message::Binary(bin),
                             ]);
                         }
@@ -551,7 +551,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
             Message::Text(text) => {
                 // Handle Engine.IO Ping (`2`) -> Pong (`3`)
                 if text == "2" {
-                    let _ = client_tx.send(vec![Message::Text("3".to_string())]).await;
+                    let _ = client_tx.send(vec![Message::Text("3".into())]).await;
                     continue;
                 }
 
