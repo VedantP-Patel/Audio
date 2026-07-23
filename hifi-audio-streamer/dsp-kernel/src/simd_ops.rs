@@ -147,3 +147,38 @@ pub unsafe fn simd_xor_bytes(primary: &[u8], parity: &[u8], out: &mut [u8]) {
         i += 1;
     }
 }
+
+/// SIMD-128 Dot Product for 4096-Tap FIR Convolution (Phase-Linear Room Correction).
+/// Processes 4 floats (16 bytes) per loop iteration for extreme throughput.
+#[cfg(target_arch = "wasm32")]
+#[cfg(target_feature = "simd128")]
+#[inline(always)]
+pub unsafe fn simd_fir_dot_product(
+    hist_slice: &[f32], // Contiguous history slice (length 4096)
+    taps_rev: &[f32],   // Reversed FIR taps (length 4096)
+) -> f32 {
+    let mut sum_vec = f32x4_splat(0.0);
+    let mut i = 0;
+    let len = hist_slice.len().min(taps_rev.len());
+    
+    unsafe {
+        while i + 4 <= len {
+            let h = v128_load(hist_slice.as_ptr().add(i) as *const v128);
+            let t = v128_load(taps_rev.as_ptr().add(i) as *const v128);
+            sum_vec = f32x4_add(sum_vec, f32x4_mul(h, t));
+            i += 4;
+        }
+    }
+    
+    let mut out = f32x4_extract_lane::<0>(sum_vec)
+                + f32x4_extract_lane::<1>(sum_vec)
+                + f32x4_extract_lane::<2>(sum_vec)
+                + f32x4_extract_lane::<3>(sum_vec);
+                
+    while i < len {
+        out += hist_slice[i] * taps_rev[i];
+        i += 1;
+    }
+    
+    out
+}

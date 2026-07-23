@@ -55,6 +55,13 @@ pub struct DspKernel {
     tp_hist_l: [f32; TP_TAPS],
     tp_hist_r: [f32; TP_TAPS],
     tp_hist_idx: usize,
+    /// 4096-Tap Phase-Linear Room Correction (FIR Convolution)
+    fir_taps_l_rev: Vec<f32>,
+    fir_taps_r_rev: Vec<f32>,
+    fir_hist_l: Vec<f32>,
+    fir_hist_r: Vec<f32>,
+    fir_idx: usize,
+    fir_enabled: bool,
 }
 
 /// Taps per polyphase branch of the 4x true-peak oversampler.
@@ -87,9 +94,20 @@ impl DspKernel {
             tp_hist_l: [0.0; TP_TAPS],
             tp_hist_r: [0.0; TP_TAPS],
             tp_hist_idx: 0,
+            fir_taps_l_rev: vec![0.0; 4096],
+            fir_taps_r_rev: vec![0.0; 4096],
+            fir_hist_l: vec![0.0; 8192],
+            fir_hist_r: vec![0.0; 8192],
+            fir_idx: 0,
+            fir_enabled: false,
         };
         kernel.init_sinc_table(64, 128);
         kernel.init_true_peak_table();
+        
+        // Setup default transparent FIR (impulse at center)
+        kernel.fir_taps_l_rev[2048] = 1.0;
+        kernel.fir_taps_r_rev[2048] = 1.0;
+        
         kernel
     }
 
@@ -182,6 +200,62 @@ impl DspKernel {
 
     pub fn set_read_idx(&mut self, idx: f64) {
         self.read_idx = idx;
+    }
+
+    /// Enable or disable the 4096-tap FIR room correction.
+    pub fn set_fir_enabled(&mut self, enabled: bool) {
+        self.fir_enabled = enabled;
+    }
+
+    /// Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
+    pub fn set_fir_taps(&mut self, taps_l: &[f32], taps_r: &[f32]) {
+        if taps_l.len() == 4096 && taps_r.len() == 4096 {
+            for i in 0..4096 {
+                self.fir_taps_l_rev[4095 - i] = taps_l[i];
+                self.fir_taps_r_rev[4095 - i] = taps_r[i];
+            }
+        }
+    }
+
+    /// Process a single stereo sample through the 4096-Tap FIR fast convolution engine.
+    #[inline(always)]
+    fn process_fir(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+        if !self.fir_enabled {
+            return (l, r);
+        }
+
+        // Store sample in double-buffer for contiguous read access
+        self.fir_hist_l[self.fir_idx] = l;
+        self.fir_hist_l[self.fir_idx + 4096] = l;
+        self.fir_hist_r[self.fir_idx] = r;
+        self.fir_hist_r[self.fir_idx + 4096] = r;
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            // Compute direct dot product over the 4096 slice:
+            // Since we write to `fir_idx` and `fir_idx + 4096`, the contiguous history from
+            // `fir_idx + 1` to `fir_idx + 4096 + 1` represents the 4096 oldest to newest samples!
+            let slice_l = &self.fir_hist_l[(self.fir_idx + 1)..(self.fir_idx + 4097)];
+            let slice_r = &self.fir_hist_r[(self.fir_idx + 1)..(self.fir_idx + 4097)];
+            l = simd_ops::simd_fir_dot_product(slice_l, &self.fir_taps_l_rev);
+            r = simd_ops::simd_fir_dot_product(slice_r, &self.fir_taps_r_rev);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let slice_l = &self.fir_hist_l[(self.fir_idx + 1)..(self.fir_idx + 4097)];
+            let slice_r = &self.fir_hist_r[(self.fir_idx + 1)..(self.fir_idx + 4097)];
+            let mut sum_l = 0.0;
+            let mut sum_r = 0.0;
+            for i in 0..4096 {
+                sum_l += slice_l[i] * self.fir_taps_l_rev[i];
+                sum_r += slice_r[i] * self.fir_taps_r_rev[i];
+            }
+            l = sum_l;
+            r = sum_r;
+        }
+
+        self.fir_idx = (self.fir_idx + 1) & 4095; // Wrap modulo 4096
+        (l, r)
     }
 
     /// 6-Point 5th-Order Lagrange polynomial spline interpolation using SIMD optimization when available.
@@ -419,8 +493,11 @@ impl DspKernel {
             } else {
                 self.interpolate_lagrange_6pt(frac, idx_int)
             };
-            out_l[i] = l;
-            out_r[i] = r;
+            
+            let (l_fir, r_fir) = self.process_fir(l, r);
+            
+            out_l[i] = l_fir;
+            out_r[i] = r_fir;
             self.read_idx += rate_ratio;
             if self.read_idx >= (self.capacity as f64) {
                 self.read_idx -= self.capacity as f64;

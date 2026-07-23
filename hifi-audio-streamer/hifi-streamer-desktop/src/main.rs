@@ -15,11 +15,27 @@ struct HotkeyPayload {
     action: String,
 }
 
+#[tauri::command]
+fn toggle_hud_mode(window: tauri::Window, enable: bool) {
+    if enable {
+        let _ = window.set_decorations(false);
+        let _ = window.set_always_on_top(true);
+        // Smaller window size for HUD
+        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: 800, height: 320 }));
+    } else {
+        let _ = window.set_decorations(true);
+        let _ = window.set_always_on_top(false);
+        // Standard window size
+        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: 1400, height: 900 }));
+    }
+}
+
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
     log::info!("── Starting Hi-Fi Lossless Studio Desktop App v7.0.0 ──");
 
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![toggle_hud_mode])
         .plugin(tauri_plugin_shell::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()

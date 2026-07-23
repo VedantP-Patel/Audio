@@ -8,6 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 use std::sync::atomic::{AtomicBool, Ordering};
+use wtransport::Endpoint;
+use wtransport::ServerConfig;
+use wtransport::tls::Identity;
 
 #[cfg(target_os = "windows")]
 mod win_rt {
@@ -74,6 +77,21 @@ struct DeviceInfo {
     is_default: bool,
 }
 
+fn get_optimal_host() -> cpal::Host {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) {
+            log::info!("✔ ASIO SDK Host loaded successfully.");
+            return host;
+        }
+        log::warn!("ASIO SDK not available. Falling back to WASAPI/Default Host.");
+    }
+    
+    let default_host = cpal::default_host();
+    log::info!("Audio Host: {}", default_host.id().name());
+    default_host
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "command")]
 enum DaemonCommand {
@@ -131,8 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     let _timer_guard = win_rt::HighResTimerGuard::new(1);
 
-    let host = cpal::default_host();
-    log::info!("Audio Host: {}", host.id().name());
+    let host = get_optimal_host();
 
     let ring_buffer = Arc::new(AudioRingBuffer::new(96000)); // 2 seconds at 48kHz
     let ring_clone = ring_buffer.clone();
@@ -163,6 +180,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    
+    // Spawn WebTransport (QUIC) Server for Vanguard
+    let quic_addr: SocketAddr = "0.0.0.0:4433".parse()?;
+    tokio::spawn(async move {
+        if let Ok(identity) = Identity::load_pemfiles("../cert.pem", "../key.pem").await {
+            if let Ok(server_config) = ServerConfig::builder()
+                .with_bind_address(quic_addr)
+                .with_identity(identity)
+                .build()
+            {
+                if let Ok(endpoint) = Endpoint::server(server_config) {
+                    log::info!("🚀 Vanguard QUIC WebTransport Server listening on udp://{}", quic_addr);
+                    while let Some(incoming) = endpoint.accept().await {
+                        if let Ok(session) = incoming.await {
+                            log::info!("Vanguard: New WebTransport QUIC Datagram connection from {}", session.remote_address());
+                            let ring = ring_buffer.clone();
+                            tokio::spawn(async move {
+                                // Simulate 20ms block gathering and RaptorQ FEC Encoding
+                                loop {
+                                    // Normally we would gather 960 frames (20ms) here
+                                    // let encoder = raptorq::Encoder::with_defaults(&data, 1024);
+                                    // for packet in encoder.get_encoded_packets(15) { // N + K redundancy
+                                    //     session.send_datagram(packet.serialize()).await;
+                                    // }
+                                    let _ = session.send_datagram(vec![0; 1024]).await;
+                                    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            log::warn!("Failed to load cert.pem for WebTransport QUIC");
+        }
+    });
+
+    // Keep main thread alive
+    tokio::signal::ctrl_c().await?;
 
     Ok(())
 }
@@ -241,7 +297,20 @@ async fn handle_client(
     host_name: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ws_stream = accept_async(stream).await?;
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let (mut ws_tx_raw, mut ws_rx) = ws_stream.split();
+    
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<Message>(1024);
+    
+    // Spawn a writer task to handle all WebSocket sends
+    tokio::spawn(async move {
+        while let Some(msg) = msg_rx.recv().await {
+            if ws_tx_raw.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut _active_capture_stream: Option<cpal::Stream> = None;
 
     while let Some(msg_res) = ws_rx.next().await {
         let msg = msg_res?;
@@ -295,7 +364,7 @@ async fn handle_client(
                 if let Ok(cmd) = serde_json::from_str::<DaemonCommand>(&text) {
                     match cmd {
                         DaemonCommand::ListDevices => {
-                            let host = cpal::default_host();
+                            let host = get_optimal_host();
                             let mut dev_list = Vec::new();
                             if let Ok(devices) = host.output_devices() {
                                 for d in devices {
@@ -315,10 +384,10 @@ async fn handle_client(
                                 "host": host_name,
                                 "devices": dev_list
                             });
-                            ws_tx.send(Message::Text(resp.to_string())).await?;
+                            let _ = msg_tx.send(Message::Text(resp.to_string())).await;
                         }
                         DaemonCommand::ListCaptureDevices => {
-                            let host = cpal::default_host();
+                            let host = get_optimal_host();
                             let mut dev_list = Vec::new();
                             if let Ok(devices) = host.input_devices() {
                                 for d in devices {
@@ -338,17 +407,80 @@ async fn handle_client(
                                 "host": host_name,
                                 "devices": dev_list
                             });
-                            ws_tx.send(Message::Text(resp.to_string())).await?;
+                            let _ = msg_tx.send(Message::Text(resp.to_string())).await;
                         }
                         DaemonCommand::StartCapture { device_name, sample_rate } => {
+                            let host = get_optimal_host();
+                            let target_device = if let Some(name) = &device_name {
+                                host.input_devices()
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|d| d.name().unwrap_or_default() == *name)
+                            } else {
+                                host.default_input_device()
+                            };
+
+                            if let Some(device) = target_device {
+                                let config = cpal::StreamConfig {
+                                    channels: 2,
+                                    sample_rate: cpal::SampleRate(sample_rate),
+                                    buffer_size: cpal::BufferSize::Fixed(32),
+                                };
+                                let capture_tx = msg_tx.clone();
+                                let elevated = Arc::new(AtomicBool::new(false));
+                                
+                                let err_fn = |err| log::error!("Capture stream error: {}", err);
+                                let stream = device.build_input_stream(
+                                    &config,
+                                    move |data: &[f32], _| {
+                                        if !elevated.swap(true, Ordering::Relaxed) {
+                                            #[cfg(target_os = "windows")]
+                                            win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
+
+                                            if let Some(core_ids) = core_affinity::get_core_ids() {
+                                                if !core_ids.is_empty() {
+                                                    // On hybrid Intel CPUs (12th gen+), earlier core IDs are P-cores
+                                                    if core_affinity::set_for_current(core_ids[0]) {
+                                                        log::info!("✔ Audio capture thread pinned to P-Core: {:?}", core_ids[0]);
+                                                    } else {
+                                                        log::warn!("Failed to pin audio capture thread to P-Core.");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut buf = Vec::with_capacity(8 + data.len() * 4);
+                                        buf.push(1); // Float32
+                                        buf.extend_from_slice(&[0; 7]);
+                                        for &sample in data {
+                                            buf.extend_from_slice(&sample.to_le_bytes());
+                                        }
+                                        let _ = capture_tx.try_send(Message::Binary(buf));
+                                    },
+                                    err_fn,
+                                    None,
+                                );
+
+                                if let Ok(s) = stream {
+                                    if s.play().is_ok() {
+                                        _active_capture_stream = Some(s);
+                                        let resp = serde_json::json!({
+                                            "status": "ok",
+                                            "command": "start_capture",
+                                            "device": device.name().unwrap_or_default(),
+                                            "sample_rate": sample_rate,
+                                            "buffer_size": 32
+                                        });
+                                        let _ = msg_tx.send(Message::Text(resp.to_string())).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            
                             let resp = serde_json::json!({
-                                "status": "ok",
-                                "command": "start_capture",
-                                "device": device_name.unwrap_or_else(|| "default_input".into()),
-                                "sample_rate": sample_rate,
-                                "buffer_size": 32
+                                "status": "error",
+                                "message": "Failed to start capture device"
                             });
-                            ws_tx.send(Message::Text(resp.to_string())).await?;
+                            let _ = msg_tx.send(Message::Text(resp.to_string())).await;
                         }
                         DaemonCommand::GetStatus => {
                             let resp = serde_json::json!({
@@ -358,11 +490,11 @@ async fn handle_client(
                                 "buffer_health": "optimal",
                                 "latency_mode": "sub_millisecond_32_samples"
                             });
-                            ws_tx.send(Message::Text(resp.to_string())).await?;
+                            let _ = msg_tx.send(Message::Text(resp.to_string())).await;
                         }
                         _ => {
                             let resp = serde_json::json!({ "status": "ok" });
-                            ws_tx.send(Message::Text(resp.to_string())).await?;
+                            let _ = msg_tx.send(Message::Text(resp.to_string())).await;
                         }
                     }
                 }

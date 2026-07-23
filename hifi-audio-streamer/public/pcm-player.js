@@ -143,6 +143,20 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 return;
             }
+            if (data && data.command === 'set-dop') {
+                this.dopEnabled = !!data.enabled;
+                return;
+            }
+            if (data && data.command === 'set-fir') {
+                this.firEnabled = !!data.enabled;
+                if (this.useDspKernel && this.dspKernel) {
+                    this.dspKernel.set_fir_enabled(this.firEnabled);
+                    if (data.tapsL && data.tapsR) {
+                        this.dspKernel.set_fir_taps(data.tapsL, data.tapsR);
+                    }
+                }
+                return;
+            }
             if (data && data.type === 'INIT_SHARED_BUFFER' && data.sharedBuffer) {
                 this.sharedBuffer = data.sharedBuffer;
                 const headerInt32Count = this.sharedBuffer.byteLength >= (256 + 1024) ? 64 : 4;
@@ -613,7 +627,20 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             }
             this.activeDriftPpm = Math.round((this.readStep - 1.0) * 1000000);
 
-            if (this.useDspKernel && this.dspKernel && this.dspMemory) {
+            if (this.dopEnabled) {
+                // DSD over PCM (DoP) strict bit-perfect pass-through.
+                // Absolutely NO interpolation, NO volume scaling, NO True Peak limiters.
+                this.readStep = 1.0;
+                let rIdx = Math.round(this.readIdxFloat) % this.BUFFER_SIZE;
+                for (let i = 0; i < frameCount; i++) {
+                    output[0][i] = this.ringL[rIdx];
+                    if (output.length > 1) output[1][i] = this.ringR[rIdx];
+                    rIdx = (rIdx + 1) & (this.BUFFER_SIZE - 1);
+                }
+                this.readIdxFloat = rIdx;
+                this.count -= frameCount;
+                return true; // Bypass all DSP stages entirely
+            } else if (this.useDspKernel && this.dspKernel && this.dspMemory) {
                 if (this.ringL.buffer !== this.dspMemory.buffer) {
                     this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
                     this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);

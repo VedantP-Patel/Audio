@@ -248,6 +248,25 @@ export class DspKernel {
         return ret;
     }
     /**
+     * Enable or disable the 4096-tap FIR room correction.
+     * @param {boolean} enabled
+     */
+    set_fir_enabled(enabled) {
+        wasm.dspkernel_set_fir_enabled(this.__wbg_ptr, enabled);
+    }
+    /**
+     * Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
+     * @param {Float32Array} taps_l
+     * @param {Float32Array} taps_r
+     */
+    set_fir_taps(taps_l, taps_r) {
+        const ptr0 = passArrayF32ToWasm0(taps_l, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArrayF32ToWasm0(taps_r, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        wasm.dspkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    }
+    /**
      * @param {number} idx
      */
     set_read_idx(idx) {

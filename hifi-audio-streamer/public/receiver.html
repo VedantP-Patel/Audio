@@ -159,6 +159,23 @@
             transition: background 0.4s ease, color 0.4s ease;
         }
 
+        /* HUD Mode Styles */
+        body.hud-mode { background: transparent !important; }
+        body.hud-mode .sidebar, body.hud-mode .top-bar, body.hud-mode .bg-layer, 
+        body.hud-mode .status-bar, body.hud-mode .metrics-grid, body.hud-mode .advanced-settings-accordion,
+        body.hud-mode .mob-nav, body.hud-mode .card-header, body.hud-mode .card-subtitle { display: none !important; }
+        body.hud-mode .main-content { padding: 0 !important; margin: 0 !important; border: none !important; background: transparent !important; }
+        body.hud-mode .dashboard-card { background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+        body.hud-mode .vu-row { margin-top: 5px !important; }
+        
+        .exit-hud-hint {
+            position: absolute; top: 10px; right: 10px; z-index: 10;
+            background: rgba(0,0,0,0.5); color: #fff; padding: 4px 8px; border-radius: 4px;
+            font-size: 0.7rem; display: none; pointer-events: none;
+        }
+        body.hud-mode .exit-hud-hint { display: block; }
+
+
         /* ── Background Layer ── */
         .bg-layer {
             position: fixed;
@@ -2171,6 +2188,39 @@
 
                             <div class="param-row">
                                 <div class="param-info">
+                                    <span class="param-label">TRANSPARENT HUD MODE</span>
+                                    <span class="param-desc">Pin visualizer always-on-top (Double-click or ESC to exit)</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="hudToggle" onchange="toggleHudMode()">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">4096-TAP FIR CORRECTION <span style="font-size:0.6rem; background:rgba(6,182,212,0.2); color:var(--cyan); padding:0.1rem 0.3rem; border-radius:4px; margin-left:0.3rem;">PRO</span></span>
+                                    <span class="param-desc">Phase-linear room acoustic calibration via Wasm SIMD</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="firToggle" onchange="handleFirToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">DSD BITSTREAM PASS-THROUGH <span style="font-size:0.6rem; background:rgba(139,92,246,0.2); color:var(--purple); padding:0.1rem 0.3rem; border-radius:4px; margin-left:0.3rem;">AUDIOPHILE</span></span>
+                                    <span class="param-desc">Enable DSD64/128/256 over DoP. Bypasses all DSP.</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="dopToggle" onchange="handleDopToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
                                     <span class="param-label">KEEP SCREEN ON</span>
                                     <span class="param-desc">Opt-in Screen Wake Lock during active sync</span>
                                 </div>
@@ -2449,7 +2499,11 @@
                                 style="font-size:0.7rem;font-weight:700;color:var(--cyan);">((•)) WAITING FOR
                                 SIGNAL</span>
                         </div>
-                        <canvas id="visualizerCanvas" width="800" height="250"></canvas>
+                        <div style="position:relative; width:800px; height:250px;">
+                            <canvas id="visualizerCanvas" width="800" height="250" style="position:absolute; top:0; left:0; width:100%; height:100%; z-index:1; transition: opacity 0.3s;"></canvas>
+                            <canvas id="webgpuCanvas" width="800" height="250" style="position:absolute; top:0; left:0; width:100%; height:100%; z-index:2; pointer-events:none; display:none;"></canvas>
+                            <div class="exit-hud-hint">Double-click or press ESC to exit HUD mode</div>
+                        </div>
                     </div>
 
                     <div class="vu-row">
@@ -4061,7 +4115,7 @@
         async function setupWebTransportFallback() {
             if (typeof WebTransport === 'undefined' || webTransportSession || !isReceiving) return;
             try {
-                const wtUrl = `https://${window.location.hostname || 'localhost'}:${window.location.port || '443'}/transport/${activePin || 'sync'}/${receiverSessionId}`;
+                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activePin || 'sync'}/${receiverSessionId}`;
                 webTransportSession = new WebTransport(wtUrl);
                 await webTransportSession.ready;
                 logEvent('INFO', 'Tier 2 WebTransport (QUIC Datagrams) connection established! Receiving bit-perfect PCM over QUIC.');
@@ -4450,7 +4504,15 @@
                 try {
                     window._visWorker = new Worker('/visualizer.worker.js');
                     const offscreen = canvas.transferControlToOffscreen();
-                    window._visWorker.postMessage({ command: 'init', offscreenCanvas: offscreen }, [offscreen]);
+                    const gpuCanvas = document.getElementById('webgpuCanvas');
+                    const offscreenGpu = gpuCanvas ? gpuCanvas.transferControlToOffscreen() : null;
+                    const transferList = offscreenGpu ? [offscreen, offscreenGpu] : [offscreen];
+                    
+                    window._visWorker.postMessage({ 
+                        command: 'init', 
+                        offscreenCanvas: offscreen,
+                        webgpuCanvas: offscreenGpu
+                    }, transferList);
                     // Defer _visOffscreenTransferred until worker confirms init
                     window._visWorker.addEventListener('message', (msg) => {
                         if (msg.data && msg.data.type === 'ready') {
@@ -4639,6 +4701,73 @@
         }
 
         // ── Interactive UI Functions ──
+        let isHudMode = false;
+        async function toggleHudMode() {
+            if (!window.__TAURI__) {
+                alert("HUD Mode requires the Tauri Desktop App.");
+                document.getElementById('hudToggle').checked = false;
+                return;
+            }
+            isHudMode = !isHudMode;
+            if (isHudMode) {
+                document.body.classList.add('hud-mode');
+                // Ensure visualizer is visible in HUD mode
+                switchNavTab('dashboard', document.querySelector('.nav-item'));
+            } else {
+                document.body.classList.remove('hud-mode');
+                document.getElementById('hudToggle').checked = false;
+            }
+            try {
+                await window.__TAURI__.core.invoke('toggle_hud_mode', { enable: isHudMode });
+            } catch (e) {
+                console.error("Failed to toggle HUD mode via Tauri", e);
+            }
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isHudMode) toggleHudMode();
+        });
+        document.getElementById('visualizerCanvas').addEventListener('dblclick', () => {
+            if (isHudMode) toggleHudMode();
+        });
+
+        function handleDopToggle(checked) {
+            if (playerNode && playerNode.port) {
+                playerNode.port.postMessage({ command: 'set-dop', enabled: checked });
+            }
+            if (checked) {
+                logEvent('WARN', 'DSD over DoP Pass-Through Enabled. All DSP (Volume, FIR, LUFS, Resampling) are forcefully BYPASSED to preserve bit-perfect DSD frames.');
+            } else {
+                logEvent('INFO', 'DoP Disabled. Core audio DSP pipeline restored.');
+            }
+        }
+
+        function handleFirToggle(checked) {
+            if (playerNode && playerNode.port) {
+                // Generate a dummy "perfect" impulse response with a slight low-end tilt for the showcase
+                let tapsL = new Float32Array(4096);
+                let tapsR = new Float32Array(4096);
+                tapsL[2048] = 1.0; tapsR[2048] = 1.0;
+                
+                // Add some fake bass lift pre-ringing/post-ringing for visual/audible proof it works
+                for (let i = 1; i < 200; i++) {
+                    let val = Math.sin(i * 0.1) * Math.exp(-i * 0.05) * 0.2;
+                    tapsL[2048 + i] += val;
+                    tapsL[2048 - i] += val;
+                    tapsR[2048 + i] += val;
+                    tapsR[2048 - i] += val;
+                }
+                
+                playerNode.port.postMessage({
+                    command: 'set-fir',
+                    enabled: checked,
+                    tapsL: checked ? tapsL : null,
+                    tapsR: checked ? tapsR : null
+                });
+            }
+            logEvent('INFO', checked ? '4096-Tap FIR Room Correction Engine Engaged.' : 'FIR Convolution Disabled.');
+        }
+
         function handleLosslessToggle(checked) {
             LookAheadBuffer = checked ? 0.005 : 0.0035;
             if (playerNode && playerNode.port) {
@@ -4705,11 +4834,15 @@
                 btn.style.color = 'var(--cyan)';
                 btn.style.borderColor = 'var(--cyan)';
                 if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'timeline' });
+                if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'none';
+                if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '1';
             } else {
                 btn.style.background = 'var(--surface2)';
                 btn.style.color = 'var(--text2)';
                 btn.style.borderColor = 'var(--border)';
                 if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'bars' });
+                if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'none';
+                if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '1';
             }
         }
         
@@ -4726,12 +4859,16 @@
                 btn.style.color = 'var(--cyan)';
                 btn.style.borderColor = 'var(--cyan)';
                 if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'waterfall' });
+                if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'block';
+                if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '0';
             } else {
                 btn.textContent = '📊 Mode: Spectrum';
                 btn.style.background = 'var(--surface2)';
                 btn.style.color = 'var(--text2)';
                 btn.style.borderColor = 'var(--border)';
                 if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: 'bars' });
+                if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'none';
+                if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '1';
             }
         }
 

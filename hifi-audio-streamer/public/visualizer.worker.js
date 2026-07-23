@@ -1,6 +1,13 @@
 // Dedicated Web Worker for OffscreenCanvas Visualizer & FFT Rendering (Phase 1 / Q3 2026)
 // Isolates heavy 2D/WebGL canvas operations from the audio processing and UI main threads.
 
+try { importScripts('./webgpu-waterfall.js'); } catch(e) { console.warn("Failed to load webgpu-waterfall.js", e); }
+try { importScripts('./webgl-waterfall.js'); } catch(e) { console.warn("Failed to load webgl-waterfall.js", e); }
+let webGpu = null;
+let webGl = null;
+let useWebGPU = false;
+let useWebGL = false;
+
 let ctx = null;
 let canvasWidth = 800;
 let canvasHeight = 250;
@@ -29,9 +36,31 @@ self.onmessage = function(e) {
     if (data.command === 'init') {
         const offscreen = data.offscreenCanvas;
         if (offscreen) {
-            ctx = offscreen.getContext('2d');
+            ctx = offscreen.getContext('2d', { alpha: false });
             canvasWidth = offscreen.width || 800;
             canvasHeight = offscreen.height || 250;
+            
+            const gpuCanvas = data.webgpuCanvas;
+            if (gpuCanvas) {
+                if (typeof WebGPUWaterfall !== 'undefined' && navigator.gpu) {
+                    webGpu = new WebGPUWaterfall();
+                    webGpu.init(gpuCanvas).then(() => {
+                        useWebGPU = true;
+                        console.log("[Worker] WebGPU 3D Waterfall active.");
+                    }).catch(e => {
+                        console.log("[Worker] WebGPU init failed: ", e);
+                    });
+                } else if (typeof WebGLWaterfall !== 'undefined') {
+                    webGl = new WebGLWaterfall();
+                    webGl.init(gpuCanvas).then(() => {
+                        useWebGL = true;
+                        console.log("[Worker] WebGL 2.0 3D Waterfall Fallback active.");
+                    }).catch(e => {
+                        console.log("[Worker] WebGL fallback failed: ", e);
+                    });
+                }
+            }
+            
             startLoop();
             self.postMessage({ type: 'ready' });
         }
@@ -125,6 +154,16 @@ function renderFrame() {
     const colors = getComboColors(combo);
 
     if (vizMode === 'waterfall') {
+        if (useWebGPU && webGpu) {
+            webGpu.pushData(freqData);
+            webGpu.render(colors);
+            return;
+        } else if (useWebGL && webGl) {
+            webGl.pushData(freqData);
+            webGl.render(colors);
+            return;
+        }
+
         // Record current frequency row into circular rolling decay history
         waterfallHistory.unshift(new Uint8Array(freqData));
         if (waterfallHistory.length > MAX_WATERFALL_ROWS) {

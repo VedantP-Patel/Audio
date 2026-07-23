@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, Mutex};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
+use governor::{Quota, RateLimiter, state::keyed::DefaultKeyedStateStore};
 
 const MULTICAST_ADDR: &str = "239.255.0.1:41234";
 #[allow(dead_code)]
@@ -37,6 +38,7 @@ struct AppState {
     receivers: Arc<Mutex<HashMap<String, ReceiverInfo>>>, // client_id -> ReceiverInfo
     rooms: Arc<Mutex<HashMap<String, RoomInfo>>>,       // pin -> RoomInfo
     udp_socket: Option<Arc<UdpSocket>>,
+    ip_rate_limiter: Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         receivers: Arc::new(Mutex::new(HashMap::new())),
         rooms: Arc::new(Mutex::new(HashMap::new())),
         udp_socket,
+        ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
     };
 
     // Configure SharedArrayBuffer cross-origin and no-cache headers
@@ -470,6 +473,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     let mut pending_binary: Option<PendingBinary> = None;
 
     // Task to forward batches of messages atomically to WebSocket
+    let chunk_limiter = RateLimiter::direct(Quota::per_second(std::num::NonZeroU32::new(30000).unwrap()));
+    let ice_limiter = RateLimiter::direct(Quota::per_second(std::num::NonZeroU32::new(50).unwrap()));
     let forward_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -504,6 +509,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                 // instead of silently reusing whatever the last announcement was.
                 match pending_binary.take() {
                     Some(PendingBinary::Broadcast) => {
+                        if chunk_limiter.check().is_err() {
+                            continue;
+                        }
                         if let Some(udp) = &state.udp_socket {
                             let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
                         }
@@ -578,6 +586,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
 
                     match event.as_str() {
                         "join-broadcaster" => {
+                            if state.ip_rate_limiter.check_key(&client_ip).is_err() {
+                                send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Rate limit exceeded" })).await;
+                                continue;
+                            }
                             let now = coarse_now_ms();
                             let requested_pin: Option<String> = payload
                                 .get("pin")
@@ -693,6 +705,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                             broadcast_listener_update(&state, &client_id).await;
                         }
                         "join-receiver" => {
+                            if state.ip_rate_limiter.check_key(&client_ip).is_err() {
+                                send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Rate limit exceeded" })).await;
+                                continue;
+                            }
                             let mut pin = payload
                                 .get("pin")
                                 .or_else(|| payload.get("room"))
@@ -869,6 +885,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
                             }
                         }
                         "ice-candidate" => {
+                            if ice_limiter.check().is_err() {
+                                continue;
+                            }
                             let candidate = payload.get("candidate");
                             if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
                                 if let Some(cand) = candidate {

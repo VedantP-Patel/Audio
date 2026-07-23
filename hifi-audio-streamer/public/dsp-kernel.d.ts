@@ -80,6 +80,14 @@ export class DspKernel {
      * Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
      */
     process_batch_playback(out_l: Float32Array, out_r: Float32Array, frames: number, rate_ratio: number, use_sinc: boolean): number;
+    /**
+     * Enable or disable the 4096-tap FIR room correction.
+     */
+    set_fir_enabled(enabled: boolean): void;
+    /**
+     * Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
+     */
+    set_fir_taps(taps_l: Float32Array, taps_r: Float32Array): void;
     set_read_idx(idx: number): void;
     set_write_idx(idx: number): void;
     /**
@@ -269,6 +277,8 @@ export interface InitOutput {
     readonly dspkernel_new: (a: number) => number;
     readonly dspkernel_process_batch_capture: (a: number, b: number, c: number) => number;
     readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
+    readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
+    readonly dspkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;
     readonly dspkernel_set_write_idx: (a: number, b: number) => void;
     readonly dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
