@@ -2204,6 +2204,12 @@
             console.warn(`[Role Error] ${message}`);
         });
 
+        socket.on('request-offer', async ({ sender }) => {
+            if (!sender) return;
+            console.log(`[Signaling] Receiver ${sender} requested WebRTC SDP offer, setting up peer...`);
+            setupPeerForViewer(sender);
+        });
+
         socket.on('request-ice-restart', async ({ sender }) => {
             if (!sender || !peerConnections.has(sender)) return;
             const pc = peerConnections.get(sender);
@@ -2366,10 +2372,10 @@
                     processorOptions: { mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode, batchSize: (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 24 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 48 : 60 }
                 });
                 extractorNode.port.postMessage({ mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode });
-                if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
-                    const sharedBuffer = new SharedArrayBuffer(256 + 512 * 1024);
-                    extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer });
-                }
+                // if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
+                //     const sharedBuffer = new SharedArrayBuffer(256 + 512 * 1024);
+                //     extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer });
+                // }
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
@@ -2405,19 +2411,19 @@
                             fallbackViewerIds.push(viewerId);
                         }
                         // SMPTE ST 2022-7 Hitless Triplet Redundancy: send duplicate datagram over Path B & Path C concurrently
+                        const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
                         if (sentViaPrimary && isHitlessRedundancyActive) {
-                            if (socket.connected && socket.io && socket.io.engine && !socket.io.engine.transport.writable) {
-                                // Skip Path B if signaling socket is currently backpressured
-                            } else {
+                            if (isSocketReady) {
                                 socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'B' });
                             }
-                            if (!wtWriter) {
+                            if (!wtWriter && isSocketReady) {
                                 socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'C' });
                             }
                         }
                     }
                     if (fallbackViewerIds.length > 0) {
-                        if (!(socket.connected && socket.io && socket.io.engine && !socket.io.engine.transport.writable)) {
+                        const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
+                        if (isSocketReady) {
                             for (const viewerId of fallbackViewerIds) {
                                 socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet });
                             }
@@ -2425,6 +2431,14 @@
                     }
                     totalBytesSent += packet.byteLength;
                 };
+                
+                // ADDED: Actually listen to the audio worklet messages!
+                extractorNode.port.onmessage = (event) => {
+                    if (event.data) {
+                        sendAudioPacketToListeners(event.data);
+                    }
+                };
+
                 source.connect(extractorNode);
                 // W3C/Chrome WebAudio requirement: AudioWorklet nodes MUST be connected to the graph destination (or a sink connected to destination) or else Chrome suspends process()!
                 const silentSink = audioCtx.createGain();
@@ -2984,7 +2998,46 @@
             const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = t === 'light' ? 'Light Mode' : 'Dark Mode';
             const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = t === 'light' ? 'Light' : 'Dark';
         }
-        document.addEventListener('DOMContentLoaded', () => updateThemeUI(document.documentElement.getAttribute('data-theme') || 'dark'));
+        let daemonWs = null;
+        function toggleNativeDaemonConnection() {
+            const btn = document.getElementById('daemonConnectBtn');
+            const badge = document.getElementById('daemonStatusBadge');
+            if (daemonWs && (daemonWs.readyState === WebSocket.OPEN || daemonWs.readyState === WebSocket.CONNECTING)) {
+                daemonWs.close();
+                daemonWs = null;
+                if (badge) { badge.textContent = 'Native Daemon: Off'; badge.style.color = 'var(--text2)'; }
+                if (btn) btn.textContent = '🔌 WASAPI Daemon';
+                logEvent('INFO', 'Disconnected from Native WASAPI Audio Daemon.');
+                return;
+            }
+            try {
+                if (badge) { badge.textContent = 'Native Daemon: Connecting...'; badge.style.color = 'var(--amber)'; }
+                daemonWs = new WebSocket('ws://127.0.0.1:3001');
+                daemonWs.binaryType = 'arraybuffer';
+                daemonWs.onopen = () => {
+                    if (badge) { badge.textContent = '⚡ WASAPI Native Daemon Connected'; badge.style.color = 'var(--green)'; }
+                    if (btn) btn.textContent = '🔌 Disconnect Daemon';
+                    logEvent('INFO', 'Connected to Native WASAPI Companion Daemon (ws://127.0.0.1:3001). Zero-latency system audio active.');
+                    daemonWs.send(JSON.stringify({ command: 'start_capture' }));
+                };
+                daemonWs.onmessage = (event) => {
+                    if (event.data && extractorNode && extractorNode.port) {
+                        extractorNode.port.postMessage({ command: 'inject-pcm', buffer: event.data });
+                    }
+                };
+                daemonWs.onerror = () => {
+                    if (badge) { badge.textContent = 'Daemon Error / Not Running'; badge.style.color = '#ef4444'; }
+                    if (btn) btn.textContent = '🔌 Retry WASAPI Daemon';
+                    logEvent('WARN', 'Native Daemon connection error. Ensure hifi-streamer-daemon is running.');
+                };
+                daemonWs.onclose = () => {
+                    if (badge) { badge.textContent = 'Native Daemon: Offline'; badge.style.color = 'var(--text2)'; }
+                    if (btn) btn.textContent = '🔌 WASAPI Daemon';
+                };
+            } catch (e) {
+                if (badge) { badge.textContent = 'Daemon Failed'; badge.style.color = '#ef4444'; }
+            }
+        }
 
         // ── Mobile sidebar ──
         function openSidebar() { document.getElementById('sidebar').classList.add('open'); document.getElementById('sidebarOverlay').classList.add('show'); }

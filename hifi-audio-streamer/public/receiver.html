@@ -3695,6 +3695,91 @@
             }
         }
 
+        // ── Mobile Receiver Background Keep-Alive, WakeLock & MediaSession Engine ──
+        let _wakeLockSentinel = null;
+
+        async function requestWakeLock() {
+            try {
+                if ('wakeLock' in navigator) {
+                    _wakeLockSentinel = await navigator.wakeLock.request('screen');
+                    logEvent('INFO', '🔒 Screen Wake Lock acquired (Mobile background audio active).');
+                    _wakeLockSentinel.addEventListener('release', () => {
+                        logEvent('INFO', 'Screen Wake Lock released.');
+                    });
+                }
+            } catch (e) {
+                console.warn('[WakeLock] Request failed:', e);
+            }
+        }
+
+        function releaseWakeLock() {
+            if (_wakeLockSentinel) {
+                try { _wakeLockSentinel.release(); } catch (_) {}
+                _wakeLockSentinel = null;
+            }
+        }
+
+        function setupMediaSession() {
+            if ('mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: 'HiFi Stream — PC Broadcaster',
+                        artist: 'Audio Streamer Engine',
+                        album: 'Low-Latency PCM Stream',
+                        artwork: [
+                            { src: '/manifest.json', sizes: '512x512', type: 'image/png' }
+                        ]
+                    });
+                    navigator.mediaSession.setActionHandler('play', () => {
+                        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+                        logEvent('INFO', 'MediaSession: PLAY action triggered.');
+                    });
+                    navigator.mediaSession.setActionHandler('pause', () => {
+                        logEvent('INFO', 'MediaSession: PAUSE action triggered.');
+                    });
+                    navigator.mediaSession.setActionHandler('stop', () => {
+                        disconnectSync();
+                        logEvent('INFO', 'MediaSession: STOP action triggered.');
+                    });
+                } catch (e) {
+                    console.warn('[MediaSession] Setup error:', e);
+                }
+            }
+        }
+
+        function clearMediaSession() {
+            if ('mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.metadata = null;
+                } catch (e) {}
+            }
+        }
+
+        let _silentKeepAliveEl = null;
+        function startKeepAlive(ctx) {
+            if (!_silentKeepAliveEl) {
+                _silentKeepAliveEl = document.createElement('audio');
+                _silentKeepAliveEl.loop = true;
+                _silentKeepAliveEl.preload = 'auto';
+                _silentKeepAliveEl.src = '/silence.wav';
+            }
+            _silentKeepAliveEl.play().then(() => {
+                logEvent('INFO', '🔊 Silent audio keep-alive active (Mobile background playback enabled).');
+            }).catch(e => {
+                console.warn('[KeepAlive] Audio element play deferred until gesture:', e);
+            });
+            requestWakeLock();
+            setupMediaSession();
+        }
+
+        function stopKeepAlive() {
+            if (_silentKeepAliveEl) {
+                try { _silentKeepAliveEl.pause(); } catch (e) {}
+            }
+            releaseWakeLock();
+            clearMediaSession();
+        }
+
         async function initAudioEngine(sampleRate) {
             window._attemptedSampleRate = sampleRate;
             if (audioCtx && audioCtx.sampleRate !== sampleRate) {
@@ -3997,7 +4082,9 @@
 
         let _cachedTopStatus = null, _cachedPillText = null, _statusUpdatedOnce = false;
         async function processAudioPacket(buffer, pipeType) {
-            if (!isReceiving || !buffer || buffer.byteLength <= 8) return;
+            if (!isReceiving || !buffer) return;
+            const rawByteLen = buffer.byteLength || buffer.length || (buffer.buffer ? buffer.buffer.byteLength : 0);
+            if (rawByteLen <= 8) return;
             let ab = buffer;
             if (!(ab instanceof ArrayBuffer)) {
                 if (ab.buffer instanceof ArrayBuffer) ab = ab.buffer.slice(ab.byteOffset, ab.byteOffset + ab.byteLength);
@@ -4204,7 +4291,8 @@
 
         socket.on('broadcaster-offer', async ({ sender, offer, senderIp }) => {
             if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
-            if (!peerConnection || !isReceiving) return;
+            if (!isReceiving) return;
+            if (!peerConnection) setupPeerConnection();
             remotePeerId = sender;
             peerConnection.remotePeerId = sender;
             if (window._localPendingIce && window._localPendingIce.length > 0) {
