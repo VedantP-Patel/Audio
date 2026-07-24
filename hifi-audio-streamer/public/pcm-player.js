@@ -102,12 +102,14 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
         // Room Acoustic Calibration Filter state (6-band cascaded biquad)
         this.roomCalibrationEnabled = false;
-        this.roomCalibrationCoeffs = [
-            [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0],
-            [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0]
-        ];
-        this.roomZL = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
-        this.roomZR = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
+        this.roomCalibrationCoeffs = new Float32Array(30);
+        this.roomZL = new Float32Array(12);
+        this.roomZR = new Float32Array(12);
+        
+        // Default passthrough init
+        for (let b = 0; b < 6; b++) {
+            this.roomCalibrationCoeffs[b * 5] = 1.0;
+        }
 
         this.initSincTable(64, 128);
 
@@ -145,6 +147,10 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             }
             if (data && data.command === 'set-dop') {
                 this.dopEnabled = !!data.enabled;
+                return;
+            }
+            if (data && data.command === 'set-room-sync-offset') {
+                this.roomSyncOffsetMs = Math.max(-50, Math.min(50, Number(data.offsetMs) || 0));
                 return;
             }
             if (data && data.command === 'set-fir') {
@@ -335,7 +341,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.roomCalibrationEnabled = !!data.enabled;
                 if (data.coeffs && Array.isArray(data.coeffs)) {
                     for (let b = 0; b < Math.min(6, data.coeffs.length); b++) {
-                        this.roomCalibrationCoeffs[b] = data.coeffs[b];
+                        for (let i = 0; i < 5; i++) {
+                            this.roomCalibrationCoeffs[b * 5 + i] = data.coeffs[b][i];
+                        }
                     }
                 }
             } else if (data && data.command === 'set-hrtf') {
@@ -589,8 +597,14 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.smoothedCount = 0.992 * this.smoothedCount + 0.008 * this.count;
 
         if (this.count >= frameCount) {
+            // Apply Room Sync Delay Offset by actively slewing the TARGET_HEADROOM.
+            // Positive offset means we accumulate MORE samples (delay audio).
+            // Negative offset means we drain the buffer tighter (advance audio).
+            const syncOffsetSamples = ((this.roomSyncOffsetMs || 0) / 1000.0) * this.sampleRateVal;
+            const effectiveTarget = this.TARGET_HEADROOM + syncOffsetSamples;
+
             // Proportional-Integral (PI) clock drift tracking with Quartz Phase Lock & Anti-Windup
-            let driftError = this.smoothedCount - this.TARGET_HEADROOM;
+            let driftError = this.smoothedCount - effectiveTarget;
             if (this.ptpTransitMs > 0) {
                 // Precision PTP Phase Synchronization across multi-receiver setups
                 const ptpTargetSamples = (this.ptpTransitMs / 1000.0) * this.sampleRateVal;
@@ -734,12 +748,19 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                         const idxP3 = (idx0 + 3) & bufMask;
 
                         const L_m2 = this.ringL[idxM2], L_m1 = this.ringL[idxM1], L_0 = this.ringL[idx0], L_p1 = this.ringL[idxP1], L_p2 = this.ringL[idxP2], L_p3 = this.ringL[idxP3];
-                        const w_m2 = -t * (t - 1) * (t - 2) * (t - 3) * (t + 1) * 0.008333333333333333;
-                        const w_m1 = t * (t - 1) * (t - 2) * (t - 3) * (t + 2) * 0.041666666666666664;
-                        const w_0 = -(t - 1) * (t - 2) * (t - 3) * (t + 1) * (t + 2) * 0.08333333333333333;
-                        const w_p1 = t * (t - 2) * (t - 3) * (t + 1) * (t + 2) * 0.08333333333333333;
-                        const w_p2 = -t * (t - 1) * (t - 3) * (t + 1) * (t + 2) * 0.041666666666666664;
-                        const w_p3 = t * (t - 1) * (t - 2) * (t + 1) * (t + 2) * 0.008333333333333333;
+                        
+                        const t2 = t * t;
+                        const t_tm1 = t2 - t;
+                        const tm2_tm3 = t2 - 5 * t + 6;
+                        const tp1_tp2 = t2 + 3 * t + 2;
+                        
+                        const w_m2 = -t_tm1 * tm2_tm3 * (t + 1) * 0.008333333333333333;
+                        const w_m1 = t_tm1 * tm2_tm3 * (t + 2) * 0.041666666666666664;
+                        const w_0  = -(t - 1) * tm2_tm3 * tp1_tp2 * 0.08333333333333333;
+                        const w_p1 = t * tm2_tm3 * tp1_tp2 * 0.08333333333333333;
+                        const w_p2 = -t_tm1 * (t - 3) * tp1_tp2 * 0.041666666666666664;
+                        const w_p3 = t_tm1 * (t - 2) * tp1_tp2 * 0.008333333333333333;
+                        
                         interpL = L_m2 * w_m2 + L_m1 * w_m1 + L_0 * w_0 + L_p1 * w_p1 + L_p2 * w_p2 + L_p3 * w_p3;
 
                         const R_m2 = this.ringR[idxM2], R_m1 = this.ringR[idxM1], R_0 = this.ringR[idx0], R_p1 = this.ringR[idxP1], R_p2 = this.ringR[idxP2], R_p3 = this.ringR[idxP3];
@@ -776,12 +797,13 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     // Apply 6-band Room Acoustic Calibration if enabled
                     if (this.roomCalibrationEnabled) {
                         for (let b = 0; b < 6; b++) {
-                            const c = this.roomCalibrationCoeffs[b];
-                            const fl = c[0] * finalL + c[1] * this.roomZL[b][0] + c[2] * this.roomZL[b][1] - c[3] * this.roomZL[b][0] - c[4] * this.roomZL[b][1];
-                            this.roomZL[b][1] = this.roomZL[b][0]; this.roomZL[b][0] = finalL; finalL = fl;
+                            const off = b * 5;
+                            const zl = b * 2;
+                            const fl = this.roomCalibrationCoeffs[off] * finalL + this.roomCalibrationCoeffs[off+1] * this.roomZL[zl] + this.roomCalibrationCoeffs[off+2] * this.roomZL[zl+1] - this.roomCalibrationCoeffs[off+3] * this.roomZL[zl] - this.roomCalibrationCoeffs[off+4] * this.roomZL[zl+1];
+                            this.roomZL[zl+1] = this.roomZL[zl]; this.roomZL[zl] = finalL; finalL = fl;
 
-                            const fr = c[0] * finalR + c[1] * this.roomZR[b][0] + c[2] * this.roomZR[b][1] - c[3] * this.roomZR[b][0] - c[4] * this.roomZR[b][1];
-                            this.roomZR[b][1] = this.roomZR[b][0]; this.roomZR[b][0] = finalR; finalR = fr;
+                            const fr = this.roomCalibrationCoeffs[off] * finalR + this.roomCalibrationCoeffs[off+1] * this.roomZR[zl] + this.roomCalibrationCoeffs[off+2] * this.roomZR[zl+1] - this.roomCalibrationCoeffs[off+3] * this.roomZR[zl] - this.roomCalibrationCoeffs[off+4] * this.roomZR[zl+1];
+                            this.roomZR[zl+1] = this.roomZR[zl]; this.roomZR[zl] = finalR; finalR = fr;
                         }
                     }
 

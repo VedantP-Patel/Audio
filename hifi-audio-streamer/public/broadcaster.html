@@ -7,6 +7,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>HiFi Broadcaster Studio v7.0.0 — Dolby &amp; Nahimic Bit-Perfect Pipe with Wasm SIMD</title>
+    <link rel="stylesheet" href="/css/theme.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -1714,6 +1715,13 @@
         let _dspKernelUrlCache = null;
         function dspKernelUrl() {
             if (_dspKernelUrlCache) return _dspKernelUrlCache;
+            try {
+                const cached = sessionStorage.getItem('hifi_dsp_kernel_url');
+                if (cached) {
+                    _dspKernelUrlCache = cached;
+                    return _dspKernelUrlCache;
+                }
+            } catch (e) {}
             let simd = false, relaxed = false;
             try {
                 simd = WebAssembly.validate(new Uint8Array([
@@ -1733,6 +1741,7 @@
             _dspKernelUrlCache = relaxed ? '/dsp-kernel.relaxed.wasm'
                 : simd ? '/dsp-kernel.simd.wasm'
                     : '/dsp-kernel.wasm';
+            try { sessionStorage.setItem('hifi_dsp_kernel_url', _dspKernelUrlCache); } catch (e) {}
             return _dspKernelUrlCache;
         }
         /**
@@ -2072,6 +2081,23 @@
             await setupPeerForViewer(newViewerId);
         });
 
+        socket.on('viewer-reconnect-request', async ({ viewerId, viewerIp, connType }) => {
+            console.log(`[ICE] Viewer ${viewerId} (${viewerIp}) requested an ICE restart (likely from a mobile tab wake or unlock). Renegotiating...`);
+            if (peerConnections.has(viewerId)) {
+                const pc = peerConnections.get(viewerId);
+                try {
+                    const offer = await pc.createOffer({ iceRestart: true });
+                    await pc.setLocalDescription(offer);
+                    socket.emit('broadcaster-offer', { target: viewerId, offer });
+                } catch (e) {
+                    console.error('[ICE] viewer-reconnect-request renegotiation failed:', e);
+                    setupPeerForViewer(viewerId);
+                }
+            } else {
+                await setupPeerForViewer(viewerId);
+            }
+        });
+
         function injectCandidateWithLAN(pc, cand, senderIp) {
             if (!pc || !cand) return;
             pc.addIceCandidate(cand).catch(e => console.error('ICE Error:', e));
@@ -2154,7 +2180,7 @@
         async function setupWebTransportForViewer(viewerId, sessionId) {
             if (typeof WebTransport === 'undefined') return;
             try {
-                const wtUrl = `https://${window.location.hostname || 'localhost'}:${window.location.port || '443'}/transport/${activeRoomPin || 'sync'}/${sessionId || viewerId}?role=broadcaster`;
+                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activeRoomPin || 'sync'}/${sessionId || viewerId}?role=broadcaster`;
                 const wtSession = new WebTransport(wtUrl);
                 await wtSession.ready;
                 const writer = wtSession.datagrams.writable.getWriter();
@@ -2402,6 +2428,10 @@
                                         : 65536;
                             if (dc.bufferedAmount <= maxBuf) {
                                 try { dc.send(packet); sentViaPrimary = true; } catch (eDc) { }
+                            } else {
+                                // Flaw 4 Fix: If DataChannel is open but congested, DROP the packet.
+                                // Do NOT fall back to TCP, which guarantees Head-of-Line blocking and destroys real-time latency.
+                                sentViaPrimary = true;
                             }
                         }
                         if (wtWriter) {
@@ -2464,6 +2494,7 @@
                 }
 
                 // Unconditionally register; server will sync current active receivers via 'viewer-joined'
+                if (socket.disconnected) socket.connect();
                 socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined });
                 for (const viewerId of listenerRegistry.keys()) {
                     setupPeerForViewer(viewerId);
@@ -2507,6 +2538,7 @@
             document.getElementById('vuBarRight').style.width = '0%';
             document.getElementById('vuTextLeft').textContent = '-∞ dB';
             document.getElementById('vuTextRight').textContent = '-∞ dB';
+            if (socket) socket.disconnect();
         }
 
         function startTelemetry() {

@@ -146,6 +146,37 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     this.prevRawPayload = null;
                 }
             }
+            if (event.data && event.data.command === 'inject-pcm' && event.data.buffer) {
+                const ab = event.data.buffer;
+                if (ab.byteLength >= 8 && ab.byteLength % 4 === 0) {
+                    const sampleCount = ab.byteLength / 4 / 2;
+                    const floats = new Float32Array(ab);
+                    for (let i = 0; i < sampleCount; i++) {
+                        let sL = floats[i];
+                        let sR = floats[sampleCount + i];
+                        
+                        if (this.useDspKernel && this.dspKernel && this.dspMemory) {
+                            if (this.bufferL.buffer !== this.dspMemory.buffer || this.bufferL.length !== this.BATCH_SIZE) {
+                                this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
+                                this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
+                            }
+                        }
+                        
+                        this.bufferL[this.bufferIndex] = sL;
+                        this.bufferR[this.bufferIndex] = sR;
+                        this.bufferIndex++;
+                        
+                        if (this.bufferIndex >= this.BATCH_SIZE) {
+                            if (this.useDspKernel) {
+                                this.dspKernel.set_write_idx(0);
+                                this.dspKernel.process_batch_capture(this.BATCH_SIZE, true);
+                            }
+                            this.flushBuffer();
+                            this.bufferIndex = 0;
+                        }
+                    }
+                }
+            }
         };
     }
 

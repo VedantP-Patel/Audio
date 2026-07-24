@@ -89,15 +89,17 @@ class WebGLWaterfall {
         const mvpLocation = this.gl.getUniformLocation(this.program, 'uMVPMatrix');
         this.gl.uniformMatrix4fv(mvpLocation, false, mvp);
 
-        // Build vertex arrays
-        const positions = [];
-        const vertexColors = [];
+        if (!this.positions || this.positions.length < this.history.length * this.history[0].length * 6) {
+            const maxVertices = this.maxRows * this.history[0].length * 2;
+            this.positions = new Float32Array(maxVertices * 3);
+            this.vertexColors = new Float32Array(maxVertices * 3);
+        }
 
+        let offset = 0;
         for (let row = 0; row < this.history.length - 1; row++) {
             const dataRow = this.history[row];
             const nextRow = this.history[row + 1];
             
-            // Build a triangle strip for this row
             for (let i = 0; i < dataRow.length; i++) {
                 const x = (i / dataRow.length) * 2.0 - 1.0;
                 
@@ -107,7 +109,6 @@ class WebGLWaterfall {
                 const z1 = ((row + 1) / this.maxRows) * 2.0 - 1.0;
                 const y1 = (nextRow[i] / 255.0) * 0.5;
 
-                // Simple gradient color mapping
                 const r0 = dataRow[i] / 255.0;
                 const g0 = 0.5;
                 const b0 = 1.0 - r0;
@@ -116,28 +117,42 @@ class WebGLWaterfall {
                 const g1 = 0.5;
                 const b1 = 1.0 - r1;
 
-                positions.push(x, y0, z0);
-                vertexColors.push(r0, g0, b0);
+                this.positions[offset] = x;
+                this.positions[offset+1] = y0;
+                this.positions[offset+2] = z0;
                 
-                positions.push(x, y1, z1);
-                vertexColors.push(r1, g1, b1);
+                this.vertexColors[offset] = r0;
+                this.vertexColors[offset+1] = g0;
+                this.vertexColors[offset+2] = b0;
+                
+                offset += 3;
+                
+                this.positions[offset] = x;
+                this.positions[offset+1] = y1;
+                this.positions[offset+2] = z1;
+                
+                this.vertexColors[offset] = r1;
+                this.vertexColors[offset+1] = g1;
+                this.vertexColors[offset+2] = b1;
+                
+                offset += 3;
             }
         }
 
         const aPosition = this.gl.getAttribLocation(this.program, "aPosition");
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.positionBuffer);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, new Float32Array(positions), this.gl.DYNAMIC_DRAW);
+        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.positions.subarray(0, offset), this.gl.DYNAMIC_DRAW);
         this.gl.enableVertexAttribArray(aPosition);
         this.gl.vertexAttribPointer(aPosition, 3, this.gl.FLOAT, false, 0, 0);
 
         const aColor = this.gl.getAttribLocation(this.program, "aColor");
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.colorBuffer);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, new Float32Array(vertexColors), this.gl.DYNAMIC_DRAW);
+        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.vertexColors.subarray(0, offset), this.gl.DYNAMIC_DRAW);
         this.gl.enableVertexAttribArray(aColor);
         this.gl.vertexAttribPointer(aColor, 3, this.gl.FLOAT, false, 0, 0);
 
         // Draw as triangle strip. Note: requires primitive restart or individual strips.
         // For simplicity, we can draw it as lines in this fallback.
-        this.gl.drawArrays(this.gl.LINES, 0, positions.length / 3);
+        this.gl.drawArrays(this.gl.LINES, 0, offset / 3);
     }
 }

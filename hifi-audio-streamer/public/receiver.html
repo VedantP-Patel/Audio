@@ -11,6 +11,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="HiFi Receiver">
     <link rel="manifest" href="/manifest.json">
+    <link rel="stylesheet" href="/css/theme.css">
     <title>HiFi Studio Receiver v7.0.0 — Live Telemetry &amp; Wasm DSP</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1210,6 +1211,10 @@
             margin-bottom: 0.5rem;
         }
 
+        .vu-hdr span {
+            font-variant-numeric: tabular-nums;
+        }
+
         .vu-track {
             width: 100%;
             height: 8px;
@@ -1224,7 +1229,7 @@
             height: 100%;
             width: 0%;
             border-radius: 4px;
-            transition: width 0.07s ease-out;
+            transition: width 0.15s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.15s ease, box-shadow 0.15s ease;
             box-shadow: 0 0 8px currentColor;
         }
 
@@ -1282,6 +1287,7 @@
             color: var(--text);
             line-height: 1.1;
             margin-bottom: 0.5rem;
+            font-variant-numeric: tabular-nums;
         }
 
         .tel-status {
@@ -2051,6 +2057,12 @@
                         title="200ms Wireless Shield">🎧 Bluetooth</button>
                 </div>
 
+                <div class="room-sync-box" style="display:flex; align-items:center; gap:0.4rem; padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-size:0.72rem; font-weight:600;" title="Multi-Device Room Sync Delay Offset (-50ms to +50ms)">
+                    <span>🏠 Room Sync:</span>
+                    <input type="range" id="roomSyncSlider" min="-50" max="50" value="0" step="1" style="width:70px; cursor:pointer;" oninput="updateRoomSyncOffset(this.value)">
+                    <span id="roomSyncVal" style="min-width:32px; color:var(--cyan); font-weight:700;">0 ms</span>
+                </div>
+
                 <div class="sync-status-pill" id="npBadge">
                     <div class="status-dot" id="npDot"></div>
                     <span id="topStatusText">Waiting for Sync</span>
@@ -2740,6 +2752,13 @@
         let _dspKernelUrlCache = null;
         function dspKernelUrl() {
             if (_dspKernelUrlCache) return _dspKernelUrlCache;
+            try {
+                const cached = sessionStorage.getItem('hifi_dsp_kernel_url');
+                if (cached) {
+                    _dspKernelUrlCache = cached;
+                    return _dspKernelUrlCache;
+                }
+            } catch (e) {}
             let simd = false, relaxed = false;
             try {
                 // Fixed-width SIMD probe: module body is a single f32x4.splat/abs.
@@ -2761,6 +2780,7 @@
             _dspKernelUrlCache = relaxed ? '/dsp-kernel.relaxed.wasm'
                 : simd ? '/dsp-kernel.simd.wasm'
                     : '/dsp-kernel.wasm';
+            try { sessionStorage.setItem('hifi_dsp_kernel_url', _dspKernelUrlCache); } catch (e) {}
             return _dspKernelUrlCache;
         }
         /**
@@ -2776,9 +2796,35 @@
                 .replace(/'/g, '&#039;');
         }
 
+        function updateRoomSyncOffset(val) {
+            const num = Number(val) || 0;
+            const disp = document.getElementById('roomSyncVal');
+            if (disp) disp.innerText = (num >= 0 ? '+' : '') + num + ' ms';
+            if (playerNode && playerNode.port) {
+                playerNode.port.postMessage({ command: 'set-room-sync-offset', offsetMs: num });
+            }
+        }
+
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io({ transports: ['websocket'], reconnectionDelayMax: 10000, auth: { version: '5.0.0' } });
         socket.binaryType = 'arraybuffer';
+        
+        let _nextIsChunk = false;
+        socket.io.on('open', () => {
+            if (socket.io.engine) {
+                socket.io.engine.on('message', (msg) => {
+                    if (msg === '__BCAST_CHUNK__') {
+                        _nextIsChunk = true;
+                    } else if (_nextIsChunk && (msg instanceof ArrayBuffer || msg instanceof Uint8Array)) {
+                        _nextIsChunk = false;
+                        if (isReceiving) processAudioPacket(msg, 'Direct TCP Pipe');
+                    } else {
+                        _nextIsChunk = false;
+                    }
+                });
+            }
+        });
+
         let audioCtx = null;
         let peerConnection = null;
         let splitterNode = null;
@@ -3073,7 +3119,6 @@
         let lastUdpPacketTime = 0;
 
         socket.on('receiver-registered', ({ id, connType, pin, broadcasterId }) => {
-            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
             handshakeRetryCount = 0;
             const cType = (connType && connType.type) ? connType.type : (typeof connType === 'string' ? connType : 'LAN');
             logEvent('INFO', `Registered with hub via ${cType} (PIN: ${pin || activePin}).`);
@@ -3187,6 +3232,13 @@
 
                 const _bgAudioEl = document.getElementById('bgKeepAliveAudio');
                 if (_bgAudioEl) _bgAudioEl.play().catch(() => { });
+
+                // If it's suspended and we are about to start a new stream, it might be bricked by iOS (e.g. after phone lock/call).
+                // Recreating it synchronously here is the safest way to guarantee audio on iOS.
+                if (audioCtx && audioCtx.state !== 'running') {
+                    try { audioCtx.close(); } catch (e) { }
+                    audioCtx = null;
+                }
 
                 // CRITICAL FOR MOBILE: Synchronously create and unlock AudioContext right inside the direct user touch/click gesture
                 // B4 / AQ5: Do NOT hardcode sampleRate — let browser negotiate; we'll reinit at first packet if needed
@@ -3701,11 +3753,12 @@
         let fallbackRingL = new Float32Array(65536);
         let fallbackRingR = new Float32Array(65536);
         let fallbackWriteIdx = 0, fallbackReadIdx = 0, fallbackCount = 0;
+        let fallbackReadIdxFloat = 0;
         let fallbackUnderruns = 0;
         let _fallbackLoggedOnce = false;
         function setupScriptProcessorFallback(errMessage) {
             if (fallbackScriptNode) { try { fallbackScriptNode.disconnect(); } catch (e) { } fallbackScriptNode = null; }
-            fallbackWriteIdx = 0; fallbackReadIdx = 0; fallbackCount = 0; fallbackUnderruns = 0;
+            fallbackWriteIdx = 0; fallbackReadIdx = 0; fallbackCount = 0; fallbackUnderruns = 0; fallbackReadIdxFloat = 0;
             const elPillText = document.getElementById('readyPillText');
             if (elPillText) elPillText.textContent = '⚠️ SYNC ACTIVE · SCRIPTPROCESSOR FALLBACK (NO WORKLET)';
             const elTopStatus = document.getElementById('topStatusText');
@@ -3721,13 +3774,28 @@
                 const outL = e.outputBuffer.getChannelData(0);
                 const outR = e.outputBuffer.getChannelData(1);
                 const len = outL.length;
+                
+                let readStep = 1.0;
+                const sr = audioCtx.sampleRate || 48000;
+                const targetBuffer = Math.floor(sr * 0.15); // 150ms buffer
+                if (fallbackCount > targetBuffer + sr * 0.05) readStep = 1.0005; // speed up
+                else if (fallbackCount < targetBuffer - sr * 0.05) readStep = 0.9995; // slow down
+
                 if (fallbackCount >= len) {
                     for (let i = 0; i < len; i++) {
-                        outL[i] = fallbackRingL[fallbackReadIdx] * 1.0;
-                        outR[i] = fallbackRingR[fallbackReadIdx] * 1.0;
-                        fallbackReadIdx = (fallbackReadIdx + 1) & 65535;
-                        fallbackCount--;
+                        const idxInt = fallbackReadIdxFloat | 0;
+                        const idx0 = idxInt & 65535;
+                        const idx1 = (idx0 + 1) & 65535;
+                        const t = fallbackReadIdxFloat - idxInt;
+                        
+                        outL[i] = fallbackRingL[idx0] + t * (fallbackRingL[idx1] - fallbackRingL[idx0]);
+                        outR[i] = fallbackRingR[idx0] + t * (fallbackRingR[idx1] - fallbackRingR[idx0]);
+                        
+                        fallbackReadIdxFloat += readStep;
+                        if (fallbackReadIdxFloat >= 65536) fallbackReadIdxFloat -= 65536;
+                        fallbackCount -= readStep;
                     }
+                    fallbackReadIdx = fallbackReadIdxFloat | 0;
                 } else {
                     fallbackUnderruns++;
                     for (let i = 0; i < len; i++) {
@@ -3861,6 +3929,17 @@
                 if (selSink && selSink.value && typeof audioCtx.setSinkId === 'function') {
                     audioCtx.setSinkId(selSink.value).catch(() => { });
                 }
+                
+                audioCtx.addEventListener('statechange', () => {
+                    logEvent('INFO', `AudioContext state changed to: ${audioCtx.state}`);
+                    if (audioCtx.state === 'running' && isReceiving) {
+                        nextPlayTime = audioCtx.currentTime + LookAheadBuffer;
+                    } else if (audioCtx.state === 'interrupted' || audioCtx.state === 'suspended') {
+                        if (isReceiving && document.visibilityState === 'visible') {
+                            audioCtx.resume().catch(() => {});
+                        }
+                    }
+                });
             }
             if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => { });
             nextPlayTime = audioCtx.currentTime;
@@ -4146,6 +4225,7 @@
             }
             totalBytesReceived += ab.byteLength;
             resetAudioTimeout();
+            if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
 
             if (!_statusUpdatedOnce) {
                 if (!_cachedTopStatus) _cachedTopStatus = document.getElementById('topStatusText');

@@ -3,15 +3,11 @@ name = "hifi-streamer-daemon"
 version = "7.0.0"
 edition = "2024"
 authors = ["Hi-Fi Audio Engineering Team"]
-description = "Hardware-native WASAPI Exclusive / ASIO / CoreAudio background daemon for zero-latency DAC bypass"
+description = "Hardware-native WASAPI Exclusive / CoreAudio background daemon for zero-latency DAC bypass"
 
 [dependencies]
-core_affinity = "0.8.3"
-[target.'cfg(windows)'.dependencies]
-cpal = { version = "0.15", features = ["asio"] }
-
-[target.'cfg(not(windows))'.dependencies]
 cpal = "0.15"
+core_affinity = "0.8.3"
 tokio = { version = "1.38", features = ["full"] }
 tokio-tungstenite = "0.23"
 futures-util = "0.3"
