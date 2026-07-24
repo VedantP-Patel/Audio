@@ -4331,21 +4331,37 @@
                     const ringCap = payloadRing.length;
                     const pktBytes = new Uint8Array(ab);
                     const len = pktBytes.length;
-                    if (len <= ringCap) {
-                        const writeHead = Atomics.load(pointers, 0);
+                    const writeHead = Atomics.load(pointers, 0);
+                    const readTail = Atomics.load(pointers, pointers.length >= 64 ? 16 : 1);
+                    const freeSpace = ringCap - ((writeHead - readTail) >>> 0);
+                    if (len + 4 <= freeSpace) {
+                        const prefixBytes = new Uint8Array(4);
+                        new DataView(prefixBytes.buffer).setUint32(0, len, true);
+                        
                         const offset = writeHead % ringCap;
-                        if (offset + len <= ringCap) {
-                            payloadRing.set(pktBytes, offset);
+                        if (offset + 4 <= ringCap) {
+                            payloadRing.set(prefixBytes, offset);
                         } else {
                             const firstPart = ringCap - offset;
-                            payloadRing.set(pktBytes.subarray(0, firstPart), offset);
+                            payloadRing.set(prefixBytes.subarray(0, firstPart), offset);
+                            payloadRing.set(prefixBytes.subarray(firstPart), 0);
+                        }
+                        
+                        const payloadOffset = (writeHead + 4) % ringCap;
+                        if (payloadOffset + len <= ringCap) {
+                            payloadRing.set(pktBytes, payloadOffset);
+                        } else {
+                            const firstPart = ringCap - payloadOffset;
+                            payloadRing.set(pktBytes.subarray(0, firstPart), payloadOffset);
                             payloadRing.set(pktBytes.subarray(firstPart), 0);
                         }
+                        
                         const idxSeqNum = pointers.length >= 64 ? 32 : 2;
                         const idxByteLen = pointers.length >= 64 ? 48 : 3;
                         Atomics.store(pointers, idxSeqNum, sequenceNumber);
                         Atomics.store(pointers, idxByteLen, len);
-                        Atomics.store(pointers, 0, writeHead + len);
+                        Atomics.store(pointers, 0, writeHead + len + 4);
+                        Atomics.notify(pointers, 0, 1);
                         return;
                     }
                 }

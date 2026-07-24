@@ -6,35 +6,85 @@
  * UI main thread and the real-time AudioWorklet process() thread.
  */
 
-let wasmInstance = null;
-let wasmMemory = null;
-let workerOrchestrator = null;
+// FIX(C1): This worker previously called WebAssembly.instantiateStreaming() with NO imports
+// object. The dsp-kernel_bg.wasm module requires "__wbindgen_throw",
+// "__wbindgen_init_externref_table", and "__wbindgen_copy_to_typed_array_*" imports —
+// without them, WebAssembly.LinkError fires, the catch swallows it silently, wasmInstance
+// stays null, and the entire Wasm decode path is permanently dead.
+// Fix: use dsp-kernel.js's own __wbg_init (default export) / initSync which already
+// constructs the correct import object. The worker imports the module and uses its
+// DspWorkerOrchestrator class directly.
+// NOTE: If the worker context does not support ES module imports (older Chrome/Firefox),
+// it will log a warning and fall back to the JS ring-write path below.
+
+let wasmOrchestratorInstance = null; // DspWorkerOrchestrator JS object (from dsp-kernel.js)
+let wasmMemory = null;               // WebAssembly.Memory (from wasm.memory after initSync)
 let sharedPointers = null;
 let sharedPayload = null;
 let ringCapacity = 0;
 
+// FIX(H1): 'init' message can arrive before initWasmWorker() resolves because the fetch
+// + instantiation is async. Queue the pending init message and replay it once Wasm is ready.
+let pendingInitData = null;
+let wasmReady = false;
+
 async function initWasmWorker() {
     try {
-        const wasmResponse = await fetch('/dsp-kernel.simd.wasm');
-        if (wasmResponse.ok) {
-            const result = await WebAssembly.instantiateStreaming(wasmResponse);
-            wasmInstance = result.instance.exports;
-            wasmMemory = wasmInstance.memory;
-            console.log('[DspWorker] Initialized SIMD-128 offscreen Wasm DSP kernel.');
-        } else {
-            throw new Error('SIMD fetch failed');
-        }
-    } catch (e) {
+        // FIX(C1): Use the JS glue module's default export (__wbg_init) so the correct
+        // import object is automatically assembled and passed to WebAssembly.instantiate.
+        const { default: init, DspWorkerOrchestrator, initSync } = await import('./dsp-kernel.js');
+
+        // Try SIMD variant first, fall back to scalar
+        let wasm;
         try {
-            const fallbackResponse = await fetch('/dsp-kernel.wasm');
-            const result = await WebAssembly.instantiateStreaming(fallbackResponse);
-            wasmInstance = result.instance.exports;
-            wasmMemory = wasmInstance.memory;
-            console.log('[DspWorker] Initialized universal scalar Wasm DSP kernel.');
-        } catch (err) {
-            console.error('[DspWorker] Failed to load Wasm kernels:', err);
+            wasm = await init({ module_or_path: '/dsp-kernel.simd.wasm' });
+            console.log('[DspWorker] Initialized SIMD-128 offscreen Wasm DSP kernel.');
+        } catch (_e) {
+            try {
+                wasm = await init({ module_or_path: '/dsp-kernel.wasm' });
+                console.log('[DspWorker] Initialized universal scalar Wasm DSP kernel.');
+            } catch (err) {
+                console.error('[DspWorker] Failed to load Wasm kernels:', err);
+                wasmReady = true; // mark ready so pending init can proceed (JS fallback)
+                if (pendingInitData) { processInit(pendingInitData); pendingInitData = null; }
+                return;
+            }
+        }
+
+        wasmMemory = wasm.memory;
+        wasmOrchestratorInstance = null; // will be created in processInit once ringCapacity known
+        wasmReady = true;
+
+        // FIX(H1): Replay any 'init' message that arrived while we were loading.
+        if (pendingInitData) {
+            const data = pendingInitData;
+            pendingInitData = null;
+            processInit(data, DspWorkerOrchestrator);
+        }
+
+        // Store for use in later 'init' messages
+        self._DspWorkerOrchestrator = DspWorkerOrchestrator;
+    } catch (importErr) {
+        // ES module import not supported in this worker context (e.g., classic worker mode)
+        console.warn('[DspWorker] ES module import unavailable, using JS ring-write fallback:', importErr);
+        wasmReady = true;
+        if (pendingInitData) { processInit(pendingInitData); pendingInitData = null; }
+    }
+}
+
+function processInit(data, DspWorkerOrchestratorClass) {
+    const OrcClass = DspWorkerOrchestratorClass || self._DspWorkerOrchestrator;
+    sharedPointers = data.sharedPointers;
+    sharedPayload = data.sharedPayload;
+    ringCapacity = data.ringCap || (sharedPayload ? sharedPayload.length : 0);
+    if (wasmMemory && OrcClass && ringCapacity > 0) {
+        try {
+            wasmOrchestratorInstance = new OrcClass(ringCapacity);
+        } catch (e) {
+            console.warn('[DspWorker] DspWorkerOrchestrator init failed:', e);
         }
     }
+    self.postMessage({ status: 'ready', ringCapacity });
 }
 
 initWasmWorker();
@@ -42,93 +92,70 @@ initWasmWorker();
 self.onmessage = async function (e) {
     const data = e.data || {};
     if (data.type === 'init') {
-        sharedPointers = data.sharedPointers;
-        sharedPayload = data.sharedPayload;
-        ringCapacity = data.ringCap || (sharedPayload ? sharedPayload.length / 2 : 0);
-        if (wasmInstance && wasmInstance.DspWorkerOrchestrator_new) {
-            workerOrchestrator = wasmInstance.DspWorkerOrchestrator_new(ringCapacity);
+        // FIX(H1): If Wasm isn't ready yet, queue the message for replay after init.
+        if (!wasmReady) {
+            pendingInitData = data;
+            return;
         }
-        self.postMessage({ status: 'ready', ringCapacity });
+        processInit(data);
     } else if (data.type === 'decode-packet') {
         if (!sharedPointers || !sharedPayload || !ringCapacity) return;
         const packetAb = data.packet;
         if (!packetAb || !packetAb.byteLength) return;
 
         // If Wasm orchestrator is active, decode directly into linear memory and push to ring
-        if (wasmInstance && workerOrchestrator && wasmMemory) {
+        if (wasmMemory && wasmOrchestratorInstance) {
             const len = packetAb.byteLength;
-            let pktPtr = 0;
-            if (wasmInstance.dsp_kernel_malloc) {
-                pktPtr = wasmInstance.dsp_kernel_malloc(len);
-            }
-            if (pktPtr && wasmMemory.buffer) {
-                const wasmBytes = new Uint8Array(wasmMemory.buffer, pktPtr, len);
-                wasmBytes.set(new Uint8Array(packetAb));
-                wasmInstance.DspWorkerOrchestrator_worker_decode_and_push(
-                    workerOrchestrator,
-                    pktPtr,
-                    len,
+            try {
+                wasmOrchestratorInstance.worker_decode_and_push(
+                    new Uint8Array(packetAb),
                     sharedPointers.byteOffset,
                     sharedPayload.byteOffset,
                     ringCapacity
                 );
-                if (wasmInstance.dsp_kernel_free) {
-                    wasmInstance.dsp_kernel_free(pktPtr, len);
-                }
-                return;
+            } catch (e) {
+                // Fall through to JS path on Wasm error
+                console.warn('[DspWorker] Wasm decode failed, using JS fallback:', e);
             }
+            return;
         }
 
-        // JS Fallback decoding if Wasm orchestrator allocation is pending
-        const headerView = new Uint8Array(packetAb);
-        const formatTag = headerView[0] & 0x1F;
-        const hasPtp = (headerView[0] & 0x20) !== 0;
-        const headerLen = hasPtp ? 16 : 8;
-        if (packetAb.byteLength <= headerLen) return;
-
-        const payloadBytes = new Uint8Array(packetAb, headerLen);
+        // JS Fallback: Write unparsed raw packet bytes directly into the shared byte ring
+        const len = packetAb.byteLength;
         const pointersView = sharedPointers;
         const payloadView = sharedPayload;
-        let writeHead = Atomics.load(pointersView, 0);
-        const readTail = Atomics.load(pointersView, 4); // Index 4 (16 bytes alignas 64)
-
-        if (formatTag === 1) {
-            const frameCount = Math.floor(payloadBytes.length / 8);
-            for (let i = 0; i < frameCount; i++) {
-                const nextWrite = (writeHead + 1) % ringCapacity;
-                if (nextWrite === readTail) break;
-                const lBits = (payloadBytes[i * 8] | (payloadBytes[i * 8 + 1] << 8) | (payloadBytes[i * 8 + 2] << 16) | (payloadBytes[i * 8 + 3] << 24)) >>> 0;
-                const rBits = (payloadBytes[i * 8 + 4] | (payloadBytes[i * 8 + 5] << 8) | (payloadBytes[i * 8 + 6] << 16) | (payloadBytes[i * 8 + 7] << 24)) >>> 0;
-                const lBuf = new Float32Array(new Uint32Array([lBits]).buffer)[0];
-                const rBuf = new Float32Array(new Uint32Array([rBits]).buffer)[0];
-                payloadView[writeHead * 2] = lBuf;
-                payloadView[writeHead * 2 + 1] = rBuf;
-                writeHead = nextWrite;
+        const idxWriteHead = 0;
+        const idxReadTail = pointersView.length === 64 ? 16 : 1;
+        
+        let writeHead = Atomics.load(pointersView, idxWriteHead);
+        const readTail = Atomics.load(pointersView, idxReadTail);
+        const freeSpace = ringCapacity - ((writeHead - readTail) >>> 0);
+        
+        if (len + 4 <= freeSpace) {
+            const prefixBytes = new Uint8Array(4);
+            new DataView(prefixBytes.buffer).setUint32(0, len, true);
+            
+            const offset = writeHead % ringCapacity;
+            if (offset + 4 <= ringCapacity) {
+                payloadView.set(prefixBytes, offset);
+            } else {
+                const firstPart = ringCapacity - offset;
+                payloadView.set(prefixBytes.subarray(0, firstPart), offset);
+                payloadView.set(prefixBytes.subarray(firstPart), 0);
             }
-        } else if (formatTag === 4) {
-            const frameCount = Math.floor(payloadBytes.length / 6);
-            for (let i = 0; i < frameCount; i++) {
-                const nextWrite = (writeHead + 1) % ringCapacity;
-                if (nextWrite === readTail) break;
-                let lRaw = (payloadBytes[i * 6] | (payloadBytes[i * 6 + 1] << 8) | (payloadBytes[i * 6 + 2] << 16));
-                if (lRaw & 0x800000) lRaw |= ~0xFFFFFF;
-                let rRaw = (payloadBytes[i * 6 + 3] | (payloadBytes[i * 6 + 4] << 8) | (payloadBytes[i * 6 + 5] << 16));
-                if (rRaw & 0x800000) rRaw |= ~0xFFFFFF;
-                payloadView[writeHead * 2] = lRaw / 8388608.0;
-                payloadView[writeHead * 2 + 1] = rRaw / 8388608.0;
-                writeHead = nextWrite;
+            
+            const payloadOffset = (writeHead + 4) % ringCapacity;
+            const pktBytes = new Uint8Array(packetAb);
+            if (payloadOffset + len <= ringCapacity) {
+                payloadView.set(pktBytes, payloadOffset);
+            } else {
+                const firstPart = ringCapacity - payloadOffset;
+                payloadView.set(pktBytes.subarray(0, firstPart), payloadOffset);
+                payloadView.set(pktBytes.subarray(firstPart), 0);
             }
-        } else {
-            const frameCount = Math.floor(payloadBytes.length / 4);
-            const intView = new Int16Array(packetAb, headerLen, frameCount * 2);
-            for (let i = 0; i < frameCount; i++) {
-                const nextWrite = (writeHead + 1) % ringCapacity;
-                if (nextWrite === readTail) break;
-                payloadView[writeHead * 2] = intView[i * 2] / 32768.0;
-                payloadView[writeHead * 2 + 1] = intView[i * 2 + 1] / 32768.0;
-                writeHead = nextWrite;
-            }
+            
+            Atomics.store(pointersView, idxWriteHead, writeHead + len + 4);
+            Atomics.notify(pointersView, idxWriteHead, 1);
         }
-        Atomics.store(pointersView, 0, writeHead);
     }
 };

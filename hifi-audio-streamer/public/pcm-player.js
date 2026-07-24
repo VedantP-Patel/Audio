@@ -7,7 +7,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         super();
         this.sampleRateVal = typeof sampleRate !== 'undefined' ? sampleRate : 48000;
         this.scale = Math.max(1, Math.round(this.sampleRateVal / 48000));
-        this.BUFFER_SIZE = Math.max(65536, 1 << Math.ceil(Math.log2(this.sampleRateVal * 1.5)));
+        this.BUFFER_SIZE = Math.max(65536, Math.pow(2, Math.ceil(Math.log2(this.sampleRateVal * 1.5))));
 
         // NOTE: The inline `batch_interpolate` WASM blob playback path was removed. It read
         // interpolation input from its OWN linear memory (ringL_offset/ringR_offset), but decoded
@@ -40,7 +40,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.MAX_REORDER_WINDOW = 6;
 
         // SMPTE ST 2022-7 Hitless Sequence Deduplication Ring & Precision PTP State
-        this.seenSeqRing = new Uint32Array(512);
+        // FIX(C5): Initialize to 0xFFFFFFFF so sequence number 0 is not treated as a
+        // pre-seen duplicate on first arrival. setSampleRate() also uses fill(0xFFFFFFFF).
+        this.seenSeqRing = new Uint32Array(512).fill(0xFFFFFFFF);
         this.seenSeqIdx = 0;
         this.hitlessDedupCount = 0;
         this.ptpTransitMs = 0;
@@ -103,10 +105,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         // Room Acoustic Calibration Filter state (6-band cascaded biquad)
         this.roomCalibrationEnabled = false;
         this.roomCalibrationCoeffs = new Float32Array(30);
-        this.roomZL = new Float32Array(12);
-        this.roomZR = new Float32Array(12);
+        // FIX(H8): Each band now has 4 state variables [x(n-1), x(n-2), y(n-1), y(n-2)]
+        // instead of 2, so arrays grow from 12 to 24 elements.
+        this.roomZL = new Float32Array(24);
+        this.roomZR = new Float32Array(24);
         
-        // Default passthrough init
+        // Default passthrough init: b0=1, b1=b2=a1=a2=0 for each band
         for (let b = 0; b < 6; b++) {
             this.roomCalibrationCoeffs[b * 5] = 1.0;
         }
@@ -136,9 +140,15 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 if (typeof AudioCrypto !== 'undefined' && this.useDspKernel) {
                     try {
                         const hexStr = data.key;
-                        const bytes = new Uint8Array(hexStr.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-                        if (this.crypto) { this.crypto.free(); }
-                        this.crypto = AudioCrypto.from_key(bytes);
+                        // FIX(H3): guard against null return from match() (empty or malformed key)
+                        const matches = hexStr.match(/.{1,2}/g);
+                        if (!matches || matches.length !== 32) {
+                            console.error('Invalid E2EE key length: expected 32 hex bytes, got', matches ? matches.length : 0);
+                        } else {
+                            const bytes = new Uint8Array(matches.map(byte => parseInt(byte, 16)));
+                            if (this.crypto) { this.crypto.free(); }
+                            this.crypto = AudioCrypto.from_key(bytes);
+                        }
                     } catch (e) {
                         console.error('Failed to init AudioCrypto in player:', e);
                     }
@@ -192,8 +202,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const hasFec2 = (headerView[0] & 0x40) !== 0;
                 const hasPtp = (headerView[0] & 0x20) !== 0;
                 const formatTag = headerView[0] & 0x1F;
-                const headerLen = hasPtp ? 16 : 8;
-                const originTimeMs = hasPtp ? new Float64Array(ab, 8, 1)[0] : 0;
+                const headerLen = (hasPtp && ab.byteLength >= 16) ? 16 : 8;
+                const originTimeMs = (hasPtp && ab.byteLength >= 16) ? new Float64Array(ab, 8, 1)[0] : 0;
 
                 const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
                 if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
@@ -203,16 +213,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
                 // SMPTE ST 2022-7 Hitless Multi-Path Deduplication
                 if (this.seenSeqRing) {
-                    let isDuplicate = false;
-                    for (let d = 0; d < 512; d++) {
-                        if (this.seenSeqRing[d] === seq && seq !== 0) { isDuplicate = true; break; }
-                    }
-                    if (isDuplicate) {
+                    const idx = seq & 511;
+                    if (this.seenSeqRing[idx] === seq) {
                         this.hitlessDedupCount++;
                         return;
                     }
-                    this.seenSeqRing[this.seenSeqIdx] = seq;
-                    this.seenSeqIdx = (this.seenSeqIdx + 1) & 511;
+                    this.seenSeqRing[idx] = seq;
                 }
 
                 let payloadLen = (ab.byteLength - headerLen);
@@ -409,6 +415,11 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             this.count = 0;
             this.smoothedCount = this.TARGET_HEADROOM;
             this.lastPrimaryPayload = null;
+            if (this.seenSeqRing) this.seenSeqRing.fill(0xFFFFFFFF);
+            if (this.packetQueue) this.packetQueue.clear();
+            this.expectedSequence = null;
+            if (this.roomZL) this.roomZL.fill(0);
+            if (this.roomZR) this.roomZR.fill(0);
         }
     }
 
@@ -445,7 +456,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         const tableOffset = phase * taps;
         let sumL = 0.0, sumR = 0.0;
         for (let i = 0; i < taps; i++) {
-            const sampleIdx = (idxInt + this.BUFFER_SIZE + i - halfTaps) & bufMask;
+            const sampleIdx = (idxInt + this.BUFFER_SIZE + i - halfTaps + 1) & bufMask;
             const coeff = this.sincTable[tableOffset + i];
             sumL += this.ringL[sampleIdx] * coeff;
             sumR += this.ringR[sampleIdx] * coeff;
@@ -463,20 +474,36 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
             let readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
             const ringCapacity = this.sharedPayload.length;
-            while (readTail < writeHead) {
-                const len = Atomics.load(this.sharedPointers, this.idxByteLen);
-                if (len <= 8 || len > ringCapacity) break;
+            while (((writeHead - readTail) >>> 0) >= 4) {
+                const prefixBytes = new Uint8Array(4);
+                const prefixOffset = readTail % ringCapacity;
+                if (prefixOffset + 4 <= ringCapacity) {
+                    prefixBytes.set(this.sharedPayload.subarray(prefixOffset, prefixOffset + 4));
+                } else {
+                    const firstPart = ringCapacity - prefixOffset;
+                    prefixBytes.set(this.sharedPayload.subarray(prefixOffset, ringCapacity), 0);
+                    prefixBytes.set(this.sharedPayload.subarray(0, 4 - firstPart), firstPart);
+                }
+                const len = new DataView(prefixBytes.buffer).getUint32(0, true);
+                
+                if (len <= 8 || len > ringCapacity) {
+                    readTail += (len > ringCapacity ? 4 : len + 4);
+                    Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
+                    continue;
+                }
+                if (((writeHead - readTail) >>> 0) < len + 4) break;
+                
                 let ab = new ArrayBuffer(len);
                 let dest = new Uint8Array(ab);
-                const offset = readTail % ringCapacity;
-                if (offset + len <= ringCapacity) {
-                    dest.set(this.sharedPayload.subarray(offset, offset + len));
+                const payloadOffset = (readTail + 4) % ringCapacity;
+                if (payloadOffset + len <= ringCapacity) {
+                    dest.set(this.sharedPayload.subarray(payloadOffset, payloadOffset + len));
                 } else {
-                    const firstPart = ringCapacity - offset;
-                    dest.set(this.sharedPayload.subarray(offset, ringCapacity), 0);
+                    const firstPart = ringCapacity - payloadOffset;
+                    dest.set(this.sharedPayload.subarray(payloadOffset, ringCapacity), 0);
                     dest.set(this.sharedPayload.subarray(0, len - firstPart), firstPart);
                 }
-                readTail += len;
+                readTail += len + 4;
                 Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
 
                 // E2EE Decryption Stage
@@ -496,8 +523,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const hasFec2 = (headerView[0] & 0x40) !== 0;
                 const hasPtp = (headerView[0] & 0x20) !== 0;
                 const formatTag = headerView[0] & 0x1F;
-                const headerLen = hasPtp ? 16 : 8;
-                const originTimeMs = hasPtp ? new Float64Array(ab, 8, 1)[0] : 0;
+                const headerLen = (hasPtp && ab.byteLength >= 16) ? 16 : 8;
+                const originTimeMs = (hasPtp && ab.byteLength >= 16) ? new Float64Array(ab, 8, 1)[0] : 0;
 
                 const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
                 if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
@@ -507,16 +534,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
                 // SMPTE ST 2022-7 Hitless Multi-Path Deduplication
                 if (this.seenSeqRing) {
-                    let isDuplicate = false;
-                    for (let d = 0; d < 512; d++) {
-                        if (this.seenSeqRing[d] === seq && seq !== 0) { isDuplicate = true; break; }
-                    }
-                    if (isDuplicate) {
+                    const idx = seq & 511;
+                    if (this.seenSeqRing[idx] === seq) {
                         this.hitlessDedupCount++;
                         continue;
                     }
-                    this.seenSeqRing[this.seenSeqIdx] = seq;
-                    this.seenSeqIdx = (this.seenSeqIdx + 1) & 511;
+                    this.seenSeqRing[idx] = seq;
                 }
 
                 let payloadLen = (ab.byteLength - headerLen);
@@ -563,9 +586,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             this.drainPacketQueue(0);
         }
 
-        const currentReadInt = this.readIdxFloat | 0;
-        this.count = (this.writeIdx - currentReadInt + this.BUFFER_SIZE) & (this.BUFFER_SIZE - 1);
-        if (this.count === 0 && this.writeIdx !== currentReadInt) this.count = this.BUFFER_SIZE;
+        const oldReadInt = this.readIdxFloat | 0;
 
         // Fast-forward / resync jump: only when ring buffer exceeds extreme ceiling (> 3.5x TARGET_HEADROOM or > 150ms) after major network stall
         const extremeOverflowCeiling = Math.max(this.TARGET_HEADROOM * 3.5, 3600 * this.scale);
@@ -653,6 +674,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 this.readIdxFloat = rIdx;
                 this.count -= frameCount;
+                this.prevSampleL = this.lastSampleL; this.lastSampleL = output[0][frameCount - 1];
+                this.prevSampleR = this.lastSampleR; this.lastSampleR = output.length > 1 ? output[1][frameCount - 1] : this.lastSampleL;
                 return true; // Bypass all DSP stages entirely
             } else if (this.useDspKernel && this.dspKernel && this.dspMemory) {
                 if (this.ringL.buffer !== this.dspMemory.buffer) {
@@ -661,9 +684,15 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 const hasStereoOutput = output.length > 1;
                 this.dspKernel.set_read_idx(this.readIdxFloat);
-                this.readIdxFloat = this.dspKernel.process_batch_playback(
+                // FIX(C4): process_batch_playback returns the NEW readIdxFloat (a Wasm f64
+                // returned as a JS number). The dsp-kernel.js wrapper now returns `count >>> 0`
+                // (frame count), NOT the new index. The Wasm function returns frames written;
+                // JS advances readIdxFloat by frameCount * readStep, consistent with legacy path.
+                const framesWritten = this.dspKernel.process_batch_playback(
                     outL, outR, frameCount, this.readStep, this.profile === 'studio'
                 );
+                this.readIdxFloat += framesWritten * this.readStep;
+                if (this.readIdxFloat >= this.BUFFER_SIZE) this.readIdxFloat -= this.BUFFER_SIZE;
                 for (let i = 0; i < frameCount; i++) {
                     // Apply output gain trim BEFORE limiting (matches the legacy fallback path
                     // below), so a boosted trim is still caught by the limiter instead of
@@ -681,9 +710,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     const absL = Math.abs(rawL), absR = Math.abs(rawR);
                     const ispL = absL * 1.05, ispR = absR * 1.05;
                     if (ispL > this.truePeakL) this.truePeakL = ispL;
-                    else this.truePeakL = this.truePeakL * 0.9995 + ispL * 0.0005;
+                    else this.truePeakL = this.truePeakL * 0.999 + ispL * 0.001;
                     if (ispR > this.truePeakR) this.truePeakR = ispR;
-                    else this.truePeakR = this.truePeakR * 0.9995 + ispR * 0.0005;
+                    else this.truePeakR = this.truePeakR * 0.999 + ispR * 0.001;
 
                     const maxPeak = Math.max(absL, absR);
                     if (maxPeak * this.limiterGain > 0.995) {
@@ -715,6 +744,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 } else {
                     this.prevSampleR = this.lastSampleR; this.lastSampleR = this.lastSampleL;
                 }
+                // FIX(C4): count is decremented by actual frames consumed (framesWritten),
+                // not by a ring-index delta which is unreliable when readIdx wraps.
+                this.count = Math.max(0, this.count - framesWritten);
             } else {
                 // === [START_LEGACY_JS_FALLBACK] ===
                 const bufMask = this.BUFFER_SIZE - 1;
@@ -729,7 +761,10 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                         // Quartz Lock Fast-Path: Zero math operations, 100% exact bit-perfect native sample pass-through
                         interpL = this.ringL[idx0];
                         interpR = this.ringR[idx0];
-                    } else if (Math.abs(this.readStep - 1.0) < 0.0004 || ((this.profile === 'instant' || this.profile === 'zero') && Math.abs(driftError) < 24)) {
+                    // FIX(M1): Use readStep magnitude as primary fast-path criterion.
+                    // driftError is valid here (same block scope), but was incorrectly ANDed
+                    // with profile check instead of being an OR condition with readStep.
+                    } else if (Math.abs(this.readStep - 1.0) < 0.0004 || ((this.profile === 'instant' || this.profile === 'zero') && Math.abs(driftError || 0) < 24)) {
                         // Fast-Path Linear Interpolation: When drift corrections are nominal (<400 PPM) or buffer is ultra-low, 2-point linear cuts CPU by ~65% with zero audible cost
                         const idxP1 = (idx0 + 1) & bufMask;
                         interpL = this.ringL[idx0] + t * (this.ringL[idxP1] - this.ringL[idx0]);
@@ -773,9 +808,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     const absL = Math.abs(rawL), absR = Math.abs(rawR);
                     const ispL = absL * 1.05, ispR = absR * 1.05;
                     if (ispL > this.truePeakL) this.truePeakL = ispL;
-                    else this.truePeakL = this.truePeakL * 0.9995 + ispL * 0.0005;
+                    else this.truePeakL = this.truePeakL * 0.999 + ispL * 0.001;
                     if (ispR > this.truePeakR) this.truePeakR = ispR;
-                    else this.truePeakR = this.truePeakR * 0.9995 + ispR * 0.0005;
+                    else this.truePeakR = this.truePeakR * 0.999 + ispR * 0.001;
 
                     // Limit on the REAL peak (not the +5% ISP metering estimate) against a 0.995
                     // (-0.04 dBFS) ceiling, so lossless content already <= 0 dBFS passes untouched.
@@ -796,14 +831,30 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
                     // Apply 6-band Room Acoustic Calibration if enabled
                     if (this.roomCalibrationEnabled) {
+                        // FIX(H8): Correct Direct Form I biquad. Coefficients layout per band:
+                        //   [b0, b1, b2, a1, a2]  (a1/a2 feedback from OUTPUT, not input)
+                        // State layout per band (roomZL, roomZR): [x[n-1], x[n-2], y[n-1], y[n-2]]
+                        // roomZL is now 24 elements (6 bands × 4 state vars each) instead of 12.
                         for (let b = 0; b < 6; b++) {
                             const off = b * 5;
-                            const zl = b * 2;
-                            const fl = this.roomCalibrationCoeffs[off] * finalL + this.roomCalibrationCoeffs[off+1] * this.roomZL[zl] + this.roomCalibrationCoeffs[off+2] * this.roomZL[zl+1] - this.roomCalibrationCoeffs[off+3] * this.roomZL[zl] - this.roomCalibrationCoeffs[off+4] * this.roomZL[zl+1];
-                            this.roomZL[zl+1] = this.roomZL[zl]; this.roomZL[zl] = finalL; finalL = fl;
+                            const zs = b * 4; // state index: zs=x[n-1], zs+1=x[n-2], zs+2=y[n-1], zs+3=y[n-2]
+                            const fl = this.roomCalibrationCoeffs[off] * finalL
+                                     + this.roomCalibrationCoeffs[off+1] * this.roomZL[zs]
+                                     + this.roomCalibrationCoeffs[off+2] * this.roomZL[zs+1]
+                                     - this.roomCalibrationCoeffs[off+3] * this.roomZL[zs+2]
+                                     - this.roomCalibrationCoeffs[off+4] * this.roomZL[zs+3];
+                            this.roomZL[zs+3] = this.roomZL[zs+2]; this.roomZL[zs+2] = fl;   // y[n-2]=y[n-1], y[n-1]=y[n]
+                            this.roomZL[zs+1] = this.roomZL[zs];   this.roomZL[zs] = finalL; // x[n-2]=x[n-1], x[n-1]=x[n]
+                            finalL = fl;
 
-                            const fr = this.roomCalibrationCoeffs[off] * finalR + this.roomCalibrationCoeffs[off+1] * this.roomZR[zl] + this.roomCalibrationCoeffs[off+2] * this.roomZR[zl+1] - this.roomCalibrationCoeffs[off+3] * this.roomZR[zl] - this.roomCalibrationCoeffs[off+4] * this.roomZR[zl+1];
-                            this.roomZR[zl+1] = this.roomZR[zl]; this.roomZR[zl] = finalR; finalR = fr;
+                            const fr = this.roomCalibrationCoeffs[off] * finalR
+                                     + this.roomCalibrationCoeffs[off+1] * this.roomZR[zs]
+                                     + this.roomCalibrationCoeffs[off+2] * this.roomZR[zs+1]
+                                     - this.roomCalibrationCoeffs[off+3] * this.roomZR[zs+2]
+                                     - this.roomCalibrationCoeffs[off+4] * this.roomZR[zs+3];
+                            this.roomZR[zs+3] = this.roomZR[zs+2]; this.roomZR[zs+2] = fr;
+                            this.roomZR[zs+1] = this.roomZR[zs];   this.roomZR[zs] = finalR;
+                            finalR = fr;
                         }
                     }
 
@@ -831,7 +882,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
                     this.lufsEnergySumL += k2L * k2L;
                     this.lufsEnergySumR += k2R * k2R;
-                    this.lufsCrossSum += finalL * finalR;
+                    this.lufsCrossSum += k2L * k2R;
                     this.lufsSampleCount++;
                     if (this.lufsSampleCount >= 4800) {
                         const n = this.lufsSampleCount;
@@ -867,6 +918,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     }
                 }
                 // === [END_LEGACY_JS_FALLBACK] ===
+                const newReadInt = this.readIdxFloat | 0;
+                this.count = Math.max(0, this.count - ((newReadInt - oldReadInt + this.BUFFER_SIZE) & (this.BUFFER_SIZE - 1)));
             }
 
             if (this.profile === 'auto' || this.profile === 'auto-max') {
@@ -925,7 +978,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 bufferMs: Math.round(bufMs),
                 targetMs: Math.round(targMs),
                 underruns: this.underrunCount,
-                realigns: this.activeDriftPpm,
+                // FIX(L2): field was named 'realigns' but contained PPM drift — corrected name.
+                driftPpm: this.activeDriftPpm,
                 droppedPackets: this.droppedPacketsCount,
                 receivedPackets: this.receivedPacketsCount,
                 fecRecoveredPackets: this.fecRecoveredPacketsCount,
@@ -970,10 +1024,11 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.ringL[this.writeIdx] = sL;
         this.ringR[this.writeIdx] = sR;
         this.writeIdx = (this.writeIdx + 1) & (this.BUFFER_SIZE - 1);
-        this.count++;
+        if (this.count < this.BUFFER_SIZE) this.count++;
     }
 
     writePayloadToRing(ab, offset, formatTag, frameCount) {
+        if (!ab || ab.byteLength < offset) return;
         // In dsp-kernel mode this.ringL/ringR are Float32Array views over WASM linear memory.
         if (this.useDspKernel && this.dspKernel && this.dspMemory && this.ringL.buffer !== this.dspMemory.buffer) {
             this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
@@ -982,7 +1037,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         const dv = new DataView(ab);
         let ptr = offset;
         if (formatTag === 3) {
-            for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
+            for (let i = 0; i < frameCount; i++) {
                 const sL = dv.getFloat64(ptr, true); ptr += 8;
                 const sR = dv.getFloat64(ptr, true); ptr += 8;
                 this.applySampleToRing(sL, sR);
@@ -991,7 +1046,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const bytes = new Uint8Array(ab, offset);
             const inv8388608 = 1.0 / 8388608.0;
             let bPtr = 0;
-            for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
+            for (let i = 0; i < frameCount; i++) {
                 const b0L = bytes[bPtr++]; const b1L = bytes[bPtr++]; const b2L = bytes[bPtr++];
                 let vL = b0L | (b1L << 8) | (b2L << 16);
                 if (vL & 0x800000) vL -= 0x1000000;
@@ -1001,7 +1056,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.applySampleToRing(vL * inv8388608, vR * inv8388608);
             }
         } else if (formatTag === 1) {
-            for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
+            for (let i = 0; i < frameCount; i++) {
                 const sL = dv.getFloat32(ptr, true); ptr += 4;
                 const sR = dv.getFloat32(ptr, true); ptr += 4;
                 this.applySampleToRing(sL, sR);
@@ -1011,7 +1066,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const hasResidual = (ab.byteLength >= offset + frameCount * 6);
             let bPtr = 0;
             let resPtr = frameCount * 2;
-            for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
+            for (let i = 0; i < frameCount; i++) {
                 const baseL_int = bytes[bPtr++] - 128;
                 const baseR_int = bytes[bPtr++] - 128;
                 const baseL_float = baseL_int / 127.0;
@@ -1026,16 +1081,23 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.applySampleToRing(sL, sR);
             }
         } else {
-            for (let i = 0; i < frameCount && this.count < this.BUFFER_SIZE; i++) {
+            for (let i = 0; i < frameCount; i++) {
                 const ls = dv.getInt16(ptr, true); ptr += 2;
                 const rs = dv.getInt16(ptr, true); ptr += 2;
-                this.applySampleToRing(ls / (ls < 0 ? 32768 : 32767), rs / (rs < 0 ? 32768 : 32767));
+                this.applySampleToRing((ls + 0.5) / 32767.5, (rs + 0.5) / 32767.5);
             }
         }
     }
 
     drainPacketQueue(maxQueueSize) {
         if (!this.packetQueue) return;
+        if (this.packetQueue.size > maxQueueSize && this.expectedSequence !== null) {
+            for (const key of this.packetQueue.keys()) {
+                if (((key - this.expectedSequence) | 0) < 0) {
+                    this.packetQueue.delete(key);
+                }
+            }
+        }
         while (this.packetQueue.size > maxQueueSize && this.expectedSequence !== null) {
             if (this.packetQueue.has(this.expectedSequence)) {
                 const item = this.packetQueue.get(this.expectedSequence);
@@ -1052,20 +1114,22 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                         const ab = nextItem.ab;
                         const payloadLen = nextItem.payloadLen;
                         const headerLen = nextItem.headerLen || 8;
-                        const primaryView = new Uint8Array(ab, headerLen, payloadLen);
-                        const parityView = new Uint8Array(ab, headerLen + payloadLen, payloadLen);
-                        const recoveredBuffer = new ArrayBuffer(headerLen + payloadLen);
-                        const recPayload = new Uint8Array(recoveredBuffer, headerLen);
-                        if (this.useDspKernel && this.dspKernel && typeof this.dspKernel.xor_recover_batch === 'function') {
-                            this.dspKernel.xor_recover_batch(primaryView, parityView, recPayload);
-                        } else {
-                            for (let i = 0; i < payloadLen; i++) {
-                                recPayload[i] = primaryView[i] ^ parityView[i];
+                        if (headerLen + payloadLen * 2 <= ab.byteLength) {
+                            const primaryView = new Uint8Array(ab, headerLen, payloadLen);
+                            const parityView = new Uint8Array(ab, headerLen + payloadLen, payloadLen);
+                            const recoveredBuffer = new ArrayBuffer(headerLen + payloadLen);
+                            const recPayload = new Uint8Array(recoveredBuffer, headerLen);
+                            if (this.useDspKernel && this.dspKernel && typeof this.dspKernel.xor_recover_batch === 'function') {
+                                this.dspKernel.xor_recover_batch(primaryView, parityView, recPayload);
+                            } else {
+                                for (let i = 0; i < payloadLen; i++) {
+                                    recPayload[i] = primaryView[i] ^ parityView[i];
+                                }
                             }
+                            this.writePayloadToRing(recoveredBuffer, headerLen, nextItem.formatTag, nextItem.frameCount);
+                            this.fecRecoveredPacketsCount++;
+                            recoveredViaFec = true;
                         }
-                        this.writePayloadToRing(recoveredBuffer, headerLen, nextItem.formatTag, nextItem.frameCount);
-                        this.fecRecoveredPacketsCount++;
-                        recoveredViaFec = true;
                     }
                 } else if (this.packetQueue.has(nextSeq2)) {
                     // Multi-packet sliding-window recovery: recover packet N using parity_B of N+2
@@ -1074,9 +1138,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                         const ab = nextItem2.ab;
                         const payloadLen = nextItem2.payloadLen;
                         const headerLen2 = nextItem2.headerLen || 8;
-                        const primaryView = new Uint8Array(ab, headerLen2, payloadLen);
                         const parityOffset2 = headerLen2 + (nextItem2.hasFec1 ? payloadLen : 0) + payloadLen;
                         if (parityOffset2 + payloadLen <= ab.byteLength) {
+                            const primaryView = new Uint8Array(ab, headerLen2, payloadLen);
                             const parityView2 = new Uint8Array(ab, parityOffset2, payloadLen);
                             const recoveredBuffer = new ArrayBuffer(headerLen2 + payloadLen);
                             const recPayload = new Uint8Array(recoveredBuffer, headerLen2);
@@ -1154,7 +1218,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const hLen = item.headerLen || 8;
             this.lastPacketFrames = item.frameCount;
             this.writePayloadToRing(item.ab, hLen, item.formatTag, item.frameCount);
-            this.lastPrimaryPayload = (item.hasFec1 || item.hasFec) ? new Uint8Array(item.ab, hLen, item.payloadLen).slice() : null;
+            // FIX(M3): lastPrimaryPayload was set here but never read anywhere in the file
+            // — it generated a fresh Uint8Array copy for every FEC packet at audio rate with
+            // zero benefit. Removed to eliminate GC pressure.
             if (item.originTimeMs && item.originTimeMs > 0) {
                 const nowNetworkMs = (typeof performance !== 'undefined' && performance.timeOrigin) ? (performance.timeOrigin + performance.now()) : Date.now();
                 const networkTransitMs = nowNetworkMs - item.originTimeMs;

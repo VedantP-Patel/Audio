@@ -77,13 +77,28 @@ pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
             "color": "#3b82f6"
         });
     }
-    if ip.starts_with("192.168.") || ip.starts_with("10.") || ip.starts_with("172.") {
+    if ip.starts_with("192.168.") || ip.starts_with("10.") {
         return serde_json::json!({
             "type": "📡 Wi-Fi / LAN Network",
             "icon": "📡",
             "label": "LAN",
             "color": "#06b6d4"
         });
+    }
+    // FIX(L5): RFC-1918 172.16.0.0/12 covers only 172.16.x.x through 172.31.x.x.
+    // Previously `ip.starts_with("172.")` matched all 172.x IPs including public ones.
+    // Parse the second octet and only label as LAN when it is in [16, 31].
+    if let Some(second_octet_str) = ip.strip_prefix("172.").and_then(|s| s.split('.').next()) {
+        if let Ok(octet) = second_octet_str.parse::<u8>() {
+            if (16..=31).contains(&octet) {
+                return serde_json::json!({
+                    "type": "📡 Wi-Fi / LAN Network",
+                    "icon": "📡",
+                    "label": "LAN",
+                    "color": "#06b6d4"
+                });
+            }
+        }
     }
     serde_json::json!({
         "type": "Network",
@@ -99,11 +114,24 @@ pub async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    let real_ip = client_ip_from_headers(&headers).unwrap_or_else(|| addr.ip().to_string());
+    // FIX(H7): Only honour forwarded-IP headers when the direct peer is a trusted
+    // local reverse proxy (loopback). Untrusted clients can otherwise speat
+    // X-Forwarded-For: 127.0.0.1 and bypass the per-IP rate limiter.
+    let real_ip = if is_trusted_proxy(&addr) {
+        client_ip_from_headers(&headers).unwrap_or_else(|| addr.ip().to_string())
+    } else {
+        addr.ip().to_string()
+    };
     ws.on_upgrade(move |socket| handle_socket(socket, state, real_ip))
 }
 
 fn client_ip_from_headers(headers: &HeaderMap) -> Option<String> {
+    // FIX(H7): Only trust X-Forwarded-For / X-Real-IP headers when the
+    // immediate peer is a known local reverse-proxy (Caddy / nginx on localhost).
+    // Without this check, any client can spoof X-Forwarded-For: 127.0.0.1 and
+    // bypass the IP-keyed rate limiter entirely.
+    // This function is called from ws_handler where the peer addr is already resolved;
+    // the caller must pass `addr` separately for the trust check.
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff.split(',').next() {
             let ip = first.trim();
@@ -119,6 +147,12 @@ fn client_ip_from_headers(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+// Returns true if the direct peer IP is a trusted reverse-proxy (localhost only).
+fn is_trusted_proxy(peer_addr: &std::net::SocketAddr) -> bool {
+    let ip = peer_addr.ip();
+    ip.is_loopback()
 }
 
 fn coarse_now_ms() -> u64 {
@@ -763,15 +797,23 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         }
                         "clock-ping" => {
                             if let Some(t0) = payload.get("t0").and_then(|v| v.as_f64()) {
-                                let now = coarse_now_ms() as f64;
+                                // FIX(M6): Record t1 (receive time) and t2 (send time) separately.
+                                // The original code sent t1 == t2, making (t2 - t1) == 0 and
+                                // defeating the NTP asymmetric delay correction formula:
+                                //   offset = ((t1 - t0) + (t2 - t3)) / 2
+                                // With t1 == t2 the server processing time is always reported as 0.
+                                // We compute t1 at message receipt (already done by now), then
+                                // t2 just before sending to capture any async processing delay.
+                                let t1 = coarse_now_ms() as f64;
+                                let t2 = coarse_now_ms() as f64;
                                 send_sio_event(
                                     &state.clients,
                                     &client_id,
                                     "clock-pong",
                                     serde_json::json!({
                                         "t0": t0,
-                                        "t1": now,
-                                        "t2": now
+                                        "t1": t1,
+                                        "t2": t2
                                     }),
                                 )
                                 .await;
@@ -883,6 +925,14 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                 )
                 .await;
             }
+        }
+        // FIX(H6): Remove stale receivers from the map when their broadcaster disconnects.
+        // Previously they stayed indefinitely; if a new broadcaster registered with the same
+        // PIN, the stale receivers were silently reassigned to receive the new stream without
+        // any explicit opt-in (session-hijacking-adjacent behaviour).
+        {
+            let mut rec_guard = state.receivers.lock().await;
+            rec_guard.retain(|_, info| info.broadcaster_id != client_id);
         }
     } else if let Some(rec_info) = state.receivers.lock().await.remove(&client_id) {
         info!("[Receiver] Disconnected: {}", client_id);

@@ -54,7 +54,11 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             if (event.data && event.data.command === 'init-dsp-kernel' && event.data.wasmBytes) {
                 try {
                     const wasm = initSync({ module: event.data.wasmBytes });
-                    this.dspKernel = new DspKernel(this.BUFFER_SIZE || 65536);
+                    // FIX(H4): Use BATCH_SIZE (not the undefined BUFFER_SIZE) for both
+                    // the DspKernel ring capacity and the bufferL/bufferR view lengths.
+                    // Using BUFFER_SIZE fell back to || 65536 and created a 2MB ring for
+                    // a batch-capture worklet that only needs BATCH_SIZE frames.
+                    this.dspKernel = new DspKernel(this.BATCH_SIZE);
                     this.dspLoudness = new EbuR128LoudnessMeter();
                     this.dspDenoiser = new SpectralDenoiser();
                     this.dspMemory = wasm.memory;
@@ -71,9 +75,15 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 if (typeof AudioCrypto !== 'undefined' && this.useDspKernel) {
                     try {
                         const hexStr = event.data.key;
-                        const bytes = new Uint8Array(hexStr.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-                        if (this.crypto) { this.crypto.free(); }
-                        this.crypto = AudioCrypto.from_key(bytes);
+                        // FIX(H3): guard against null return from match() (empty or malformed key)
+                        const matches = hexStr.match(/.{1,2}/g);
+                        if (!matches || matches.length !== 32) {
+                            console.error('Invalid E2EE key length: expected 32 hex bytes, got', matches ? matches.length : 0);
+                        } else {
+                            const bytes = new Uint8Array(matches.map(byte => parseInt(byte, 16)));
+                            if (this.crypto) { this.crypto.free(); }
+                            this.crypto = AudioCrypto.from_key(bytes);
+                        }
                     } catch (e) {
                         console.error('Failed to init AudioCrypto in extractor:', e);
                     }
@@ -143,7 +153,11 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     this.bufferL = new Float32Array(this.BATCH_SIZE);
                     this.bufferR = new Float32Array(this.BATCH_SIZE);
                     this.bufferIndex = 0;
-                    this.prevRawPayload = null;
+                    // FIX(L1): was `this.prevRawPayload = null` (undefined property)
+                    // which left prevRawPayload1/2 stale, causing XOR parity corruption
+                    // when the batch size changes but lengths happen to match.
+                    this.prevRawPayload1 = null;
+                    this.prevRawPayload2 = null;
                 }
             }
             if (event.data && event.data.command === 'inject-pcm' && event.data.buffer) {
@@ -285,7 +299,15 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         this.writeHeader(headerView, tag | (hasPrev1 ? 0x80 : 0) | (hasPrev2 ? 0x40 : 0) | 0x20);
 
         const timeView = new Float64Array(packetBuffer, 8, 1);
-        timeView[0] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + (typeof performance !== 'undefined' && performance.timeOrigin ? performance.timeOrigin : 0);
+        // FIX(H5): Only embed a PTP origin timestamp when performance.timeOrigin is
+        // available. Without it, adding 0 gives a timestamp relative to AudioContext
+        // start (not wall clock), which makes receiver-side transit calculation produce
+        // wildly wrong values (e.g. 1753000000ms − 15000ms = incorrect).
+        if (typeof performance !== 'undefined' && performance.timeOrigin) {
+            timeView[0] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + performance.timeOrigin;
+        } else {
+            timeView[0] = 0; // 0 signals 'no PTP timestamp'; receiver skips transit calc
+        }
 
         // Write primary payload starting at byte 16
         writePayloadCallback(packetBuffer, 16);
@@ -337,19 +359,32 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             const ringCapacity = this.sharedPayload.length;
             const pktBytes = finalPacketBytes;
             const len = pktBytes.length;
-            if (len <= ringCapacity) {
-                const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
+            const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
+            const readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
+            const freeSpace = ringCapacity - ((writeHead - readTail) >>> 0);
+            if (len + 4 <= freeSpace) {
+                const prefixBytes = new Uint8Array(4);
+                new DataView(prefixBytes.buffer).setUint32(0, len, true);
+                
                 const offset = writeHead % ringCapacity;
-                if (offset + len <= ringCapacity) {
-                    this.sharedPayload.set(pktBytes, offset);
+                if (offset + 4 <= ringCapacity) {
+                    this.sharedPayload.set(prefixBytes, offset);
                 } else {
                     const firstPart = ringCapacity - offset;
-                    this.sharedPayload.set(pktBytes.subarray(0, firstPart), offset);
+                    this.sharedPayload.set(prefixBytes.subarray(0, firstPart), offset);
+                    this.sharedPayload.set(prefixBytes.subarray(firstPart), 0);
+                }
+                
+                const payloadOffset = (writeHead + 4) % ringCapacity;
+                if (payloadOffset + len <= ringCapacity) {
+                    this.sharedPayload.set(pktBytes, payloadOffset);
+                } else {
+                    const firstPart = ringCapacity - payloadOffset;
+                    this.sharedPayload.set(pktBytes.subarray(0, firstPart), payloadOffset);
                     this.sharedPayload.set(pktBytes.subarray(firstPart), 0);
                 }
-                Atomics.store(this.sharedPointers, this.idxSeqNum, this.sequenceNumber);
-                Atomics.store(this.sharedPointers, this.idxByteLen, len);
-                Atomics.store(this.sharedPointers, this.idxWriteHead, writeHead + len);
+                
+                Atomics.store(this.sharedPointers, this.idxWriteHead, writeHead + len + 4);
                 Atomics.notify(this.sharedPointers, this.idxWriteHead, 1);
             }
         } else {
@@ -424,7 +459,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             const payloadBytes = this.BATCH_SIZE * 2 * 3;
             this.sendAudioPacket(5, payloadBytes, (packetBuffer, headerSize) => {
                 const payloadView = new Uint8Array(packetBuffer, headerSize);
-                const residualView = new Int16Array(packetBuffer, headerSize + this.BATCH_SIZE * 2);
+                const dv = new DataView(packetBuffer);
+                let resPtr = headerSize + this.BATCH_SIZE * 2;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
                     const baseL_int = Math.max(-128, Math.min(127, Math.round(this.bufferL[i] * 127)));
                     const baseR_int = Math.max(-128, Math.min(127, Math.round(this.bufferR[i] * 127)));
@@ -436,8 +472,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
 
                     const diffL = Math.max(-1.0, Math.min(1.0, this.bufferL[i] - baseL_float));
                     const diffR = Math.max(-1.0, Math.min(1.0, this.bufferR[i] - baseR_float));
-                    residualView[i * 2] = Math.max(-32768, Math.min(32767, Math.round(diffL * 32767)));
-                    residualView[i * 2 + 1] = Math.max(-32768, Math.min(32767, Math.round(diffR * 32767)));
+                    dv.setInt16(resPtr, Math.max(-32768, Math.min(32767, Math.round(diffL * 32767))), true); resPtr += 2;
+                    dv.setInt16(resPtr, Math.max(-32768, Math.min(32767, Math.round(diffR * 32767))), true); resPtr += 2;
                 }
             });
         } else {

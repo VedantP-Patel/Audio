@@ -73,6 +73,16 @@ export class PathCoordinator {
         const total = this.packetsReceived + this.packetsDropped;
         if (total === 0) return;
 
+        // FIX(M2): Guard against epochs where only gap-detected drops arrive with zero
+        // confirmed received packets (e.g. before the stream starts). Without this guard
+        // the loss rate is reported as 100% which immediately triggers an emergency tier
+        // change before any real data has been seen.
+        if (this.packetsReceived === 0) {
+            this.packetsReceived = 0;
+            this.packetsDropped = 0;
+            return;
+        }
+
         const lossRatePercent = (this.packetsDropped / total) * 100.0;
         this.lastLossRate = lossRatePercent;
 
@@ -132,6 +142,9 @@ export class PathCoordinator {
             };
 
             this.onQosAdaptation(adaptationPayload);
+            // FIX(L3): window is undefined in AudioWorklet context — this dispatchEvent
+            // is intentional dead-code in the worklet, used only when PathCoordinator
+            // is constructed on the main thread (e.g., for testing or future use).
             if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('qos-adaptation', { detail: adaptationPayload }));
             }

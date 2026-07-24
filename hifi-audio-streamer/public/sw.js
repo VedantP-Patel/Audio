@@ -71,7 +71,16 @@ self.addEventListener('fetch', (e) => {
         );
     } else {
         e.respondWith(
-            caches.match(e.request).then(cached => cached || fetch(e.request).catch(() => cached))
+            // FIX(L4): If both cache miss and network fail, return a proper 503 instead
+            // of undefined (which previously caused a silent network error with no message).
+            caches.match(e.request).then(cached =>
+                cached || fetch(e.request).catch(() =>
+                    cached || new Response('Offline: resource unavailable', {
+                        status: 503, statusText: 'Service Unavailable',
+                        headers: { 'Content-Type': 'text/plain' }
+                    })
+                )
+            )
         );
     }
 });

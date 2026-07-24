@@ -69,6 +69,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/socket.io", get(ws_handler))
         .route("/socket.io/", get(ws_handler))
         .route("/socket.io/socket.io.js", get(|| async {
+            // FIX(M7): socket.io.js is embedded at compile time via include_str!. Any
+            // change to the file requires a server recompile. The file is served without
+            // Content-Encoding compression and under the global no-cache header.
+            // For production deployments, consider serving it from ServeDir instead.
             (
                 [(axum::http::header::CONTENT_TYPE, "application/javascript")],
                 include_str!("../../public/socket.io.js"),

@@ -67,7 +67,7 @@ self.onmessage = function(e) {
     } else if (data.command === 'set-hidden') {
         isHidden = !!data.hidden;
         if (isHidden && animId) {
-            cancelAnimationFrame(animId);
+            _caf(animId);
             animId = null;
         } else if (!isHidden && !animId && ctx) {
             startLoop();
@@ -108,18 +108,28 @@ self.onmessage = function(e) {
     }
 };
 
+// FIX(M5): requestAnimationFrame is only available in OffscreenCanvas dedicated workers
+// (Chrome 69+). In a classic worker context it is undefined, causing a ReferenceError that
+// silently kills the visualizer loop. Provide a fallback using setTimeout at ~60fps.
+const _raf = typeof requestAnimationFrame === 'function'
+    ? (cb) => requestAnimationFrame(cb)
+    : (cb) => setTimeout(cb, 16);
+const _caf = typeof cancelAnimationFrame === 'function'
+    ? (id) => cancelAnimationFrame(id)
+    : (id) => clearTimeout(id);
+
 function startLoop() {
-    if (animId) cancelAnimationFrame(animId);
+    if (animId) _caf(animId);
     animId = null;
     function loop() {
         if (!isHidden && ctx) {
             renderFrame();
-            animId = requestAnimationFrame(loop);
+            animId = _raf(loop);
         } else {
             animId = null;
         }
     }
-    animId = requestAnimationFrame(loop);
+    animId = _raf(loop);
 }
 
 function getComboColors(comboName) {
