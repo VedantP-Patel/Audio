@@ -1533,6 +1533,21 @@
             }
         }
 
+        @keyframes desktopTabFadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(12px) scale(0.99);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .fade-in-section {
+            animation: desktopTabFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+
         @keyframes temptGlow {
 
             0%,
@@ -2806,22 +2821,35 @@
         }
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
-        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 10000, auth: { version: '5.0.0' } });
+        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 10000, auth: { version: '7.0.0' } });
         socket.binaryType = 'arraybuffer';
         
         let _nextIsChunk = false;
         socket.io.on('open', () => {
-            if (socket.io.engine) {
-                socket.io.engine.on('message', (msg) => {
-                    if (msg === '__BCAST_CHUNK__') {
+            const transport = socket.io.engine.transport;
+            // Intercept raw WebSocket messages BEFORE they reach the Engine.IO parser.
+            // Engine.IO crashes and disconnects if it receives an unrecognized packet type (like '__BCAST_CHUNK__').
+            if (transport && transport.ws) {
+                const origOnMessage = transport.ws.onmessage;
+                transport.ws.onmessage = function(ev) {
+                    if (ev.data === '__BCAST_CHUNK__') {
                         _nextIsChunk = true;
-                    } else if (_nextIsChunk && (msg instanceof ArrayBuffer || msg instanceof Uint8Array)) {
-                        _nextIsChunk = false;
-                        if (isReceiving) processAudioPacket(msg, 'Direct TCP Pipe');
-                    } else {
-                        _nextIsChunk = false;
+                        return; // Drop packet, don't pass to Engine.IO!
                     }
-                });
+                    if (_nextIsChunk && (ev.data instanceof ArrayBuffer || ev.data instanceof Blob || ev.data instanceof Uint8Array)) {
+                        _nextIsChunk = false;
+                        if (isReceiving) {
+                            if (ev.data instanceof Blob) {
+                                ev.data.arrayBuffer().then(buf => processAudioPacket(buf, 'Direct TCP Pipe'));
+                            } else {
+                                processAudioPacket(ev.data, 'Direct TCP Pipe');
+                            }
+                        }
+                        return; // Drop packet, don't pass to Engine.IO!
+                    }
+                    _nextIsChunk = false;
+                    if (origOnMessage) origOnMessage.call(this, ev);
+                };
             }
         });
 
@@ -5168,18 +5196,28 @@
             // Filter sections for zero mobile congestion & focused view
             document.querySelectorAll('[data-section]').forEach(card => {
                 const sec = card.getAttribute('data-section');
+                let shouldShow = false;
+                
                 if (tab === 'dashboard') {
-                    if (sec === 'dashboard' || sec === 'settings') {
-                        card.style.display = '';
-                    } else {
-                        card.style.display = isMobile ? 'none' : '';
-                    }
+                    shouldShow = (sec === 'dashboard' || sec === 'settings') ? true : !isMobile;
                 } else if (tab === 'telemetry') {
-                    card.style.display = (sec === 'telemetry' || card.classList.contains('wave-deck')) ? '' : 'none';
+                    shouldShow = (sec === 'telemetry' || card.classList.contains('wave-deck'));
                 } else if (tab === 'hardware' || tab === 'security') {
-                    card.style.display = (sec === 'hardware' || card.classList.contains('security-banner')) ? '' : 'none';
+                    shouldShow = (sec === 'hardware' || card.classList.contains('security-banner'));
                 } else if (tab === 'settings') {
-                    card.style.display = (sec === 'settings' || card.classList.contains('sync-action-card')) ? '' : 'none';
+                    shouldShow = (sec === 'settings' || card.classList.contains('sync-action-card'));
+                }
+
+                if (shouldShow) {
+                    if (card.style.display === 'none') {
+                        card.style.display = '';
+                        card.classList.remove('fade-in-section');
+                        void card.offsetWidth; // Trigger reflow for animation restart
+                        card.classList.add('fade-in-section');
+                    }
+                } else {
+                    card.style.display = 'none';
+                    card.classList.remove('fade-in-section');
                 }
             });
 

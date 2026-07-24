@@ -1,4 +1,4 @@
-# Backend Schema & Signaling Architecture ([BACKEND_SCHEMA.md](file:///d:/Audio/documents/BACKEND_SCHEMA.md))
+# Backend Schema & Signaling Architecture ([BACKEND_SCHEMA.md](file:///d:/Audio/hifi-audio-streamer/documents/BACKEND_SCHEMA.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
 **Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + UDP Multicast (`DSCP 0xB8`)
@@ -129,11 +129,11 @@ Every `io.to(target).emit(...)` call in §2.3 (`broadcaster-offer`, `viewer-answ
 
 When symmetric NAT, corporate firewalls, or strict UDP packet filtering block direct WebRTC DataChannel connection, the system gracefully falls back to Socket.IO volatile binary transmission over TCP/WebSockets:
 
-### 3.1 Global & Targeted Audio Streaming
-- **`audio-stream-chunk` (ArrayBuffer):** Broadcaster sends binary packet to server. Server immediately executes an O(1) room fan-out via native Socket.IO rooms: `io.to('room:' + socket.id).volatile.emit('audio-stream-chunk', buf)`. This avoids linear JavaScript loops over receiver maps and leverages underlying pub/sub channels.
-- **`audio-stream-chunk-targeted` (`{ target: string, chunk: ArrayBuffer }`):** Targeted direct streaming to a specific receiver (used during network diagnostic testing or single-viewer isolation).
+### 3.1 Global & Targeted Audio Streaming (Raw Engine.io)
+- **`audio-stream-chunk` (ArrayBuffer):** Broadcaster sends binary packet to server. The server strips the standard Socket.IO overhead and executes an O(1) room fan-out by transmitting raw Engine.io WebSocket frames (`Message::Text("__BCAST_CHUNK__")` followed directly by `Message::Binary(buffer)`) directly to the receiver's socket.
+- **`audio-stream-chunk-targeted` (`{ target: string, chunk: ArrayBuffer }`):** Targeted direct streaming to a specific receiver via the same raw Engine.io WebSocket transmission.
 
-*Note on `volatile.emit`: Using `.volatile` ensures that if a receiver's TCP buffer experiences congestion or high latency, stale audio packets are dropped immediately rather than piling up and causing multi-second delay lag spikes.*
+*Note on Engine.io Interception: By bypassing the `volatile.emit` JSON serialization and using raw WebSocket frames directly from the Rust backend, the system eliminates Head-of-Line blocking and CPU serialization overhead. Receivers intercept the `__BCAST_CHUNK__` preamble in their transport layer before Socket.IO ever sees the packet.*
 
 ### 3.2 Sender Authorization Guard (`socket.role === 'broadcaster'`)
 Both `audio-stream-chunk` and `audio-stream-chunk-targeted` handlers strictly verify that `socket.role === 'broadcaster'` before relaying any binary payloads. Any chunk arriving from a receiver (`socket.role !== 'broadcaster'`) is dropped immediately without relay, preventing unauthorized spoofing or peer-to-peer DoS flooding across the broadcast namespace.
@@ -153,7 +153,7 @@ The schema doesn't currently specify the wire format of the binary payload. At m
 | **GET** | `/api/network-info` | Returns all available local network adapters (IPv4) with classified types (`LAN`, `Wi-Fi`, `RNDIS`, `BT PAN`) and embedded base64 QR code PNG strings. | `{ port: 3000, interfaces: [{ name, type, label, color, ip, url, qr }] }` |
 | **GET** | `/api/qr?url=...` | Generates on-demand high-contrast PNG QR buffer (`image/png`, `Cache-Control: public, max-age=3600`). | Binary PNG image stream (`220x220`) |
 | **GET** | `/api/receivers` | Restricted to `localhost` (`127.0.0.1` / `::1`). Returns list of currently connected receivers and their network classifications. | `{ count: number, receivers: [{ id, ip, connectedAt, connType }] }` |
-| **GET** | `/api/status` | System health check and uptime telemetry. | `{ status: 'ok', uptime: seconds, broadcasters: number, receivers: number, port: 3000, version: '5.0.0' }` |
+| **GET** | `/api/status` | System health check and uptime telemetry. | `{ status: 'ok', uptime: seconds, broadcasters: number, receivers: number, port: 3000, version: '7.0.0' }` |
 
 ### 4.1 Input Validation Note *(new)*
 `/api/qr?url=...` accepts an arbitrary `url` query param. Confirm the QR generator only encodes the string (it does not fetch it) — and still validate/length-limit the input to avoid embedding oversized or malformed data into the PNG buffer.
@@ -191,7 +191,7 @@ The server inspects local network interface names (`os.networkInterfaces()`) and
 - **Horizontal Scale-Out & Redis Adapter:** Because audio relay uses native Socket.IO rooms (`room:${broadcasterId}`), the signaling server can be horizontally scaled across multiple Node instances or containers by attaching the [`@socket.io/redis-adapter`](https://socket.io/docs/v4/redis-adapter/) and Redis pub/sub backplane. When `io.to('room:' + socket.id).volatile.emit('audio-stream-chunk', buf)` is invoked on one instance, Redis pub/sub automatically fans out the binary packet to all container instances hosting receivers in that room.
 - **Single-instance constraint (Memory Registries):** While Socket.IO room fan-out scales via Redis, `activeBroadcasters` and `activeReceivers` maps remain process-local in-memory state. To scale telemetry `/api/status` queries or cross-instance kick operations beyond one container, synchronize room metadata in a shared Redis hash or Redis Key-Value store (`active_rooms:${pin}`).
 - **Reconnection Handling (`sessionStorage` UUID Reconciliation):** Receivers generate and store a persistent `sessionId` UUID (`crypto.randomUUID()`) inside `sessionStorage`. On network drop and reconnection, `join-receiver` passes `{ pin, sessionId }`. `hifi-server` checks if any active receiver in `activeReceivers` has a matching `sessionId`. If found, `hifi-server` deletes the old stale socket ID entry, re-registers under the new `socket.id` with `sessionId`, updates room membership (`socket.join('room:' + broadcasterId)`), and emits `viewer-reconnected` to the broadcaster without incrementing the total unique listener count (`count`).
-- **Protocol Versioning:** The `version: '5.0.0'` field in `/api/status` is verified during client connection to reject or warn on incompatible signaling payload structures.
+- **Protocol Versioning:** The `version: '7.0.0'` field in `/api/status` is verified during client connection to reject or warn on incompatible signaling payload structures.
 
 ---
 

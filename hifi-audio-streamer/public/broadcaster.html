@@ -1764,7 +1764,7 @@
         let activeRoomPin = null;
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
-        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '5.0.0' } });
+        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
 
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {

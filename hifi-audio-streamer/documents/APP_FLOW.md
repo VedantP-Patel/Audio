@@ -1,4 +1,4 @@
-# Application Workflow & Sequence Diagrams ([APP_FLOW.md](file:///d:/Audio/documents/APP_FLOW.md))
+# Application Workflow & Sequence Diagrams ([APP_FLOW.md](file:///d:/Audio/hifi-audio-streamer/documents/APP_FLOW.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
 This document outlines the complete system lifecycle, signaling handshake, connection state machine, and end-to-end audio packet flow across the Broadcaster, Signaling Server, and Receiver nodes.
@@ -99,8 +99,8 @@ sequenceDiagram
         B->>R: DataChannel.send(binaryAudioPacket) [Sub-millisecond P2P UDP]
         R->>R: Decode Header & Push to AudioWorklet Ring Buffer
     else WebRTC Blocked / ICE Failed (Fallback)
-        B->>S: Socket.IO volatile.emit('audio-stream-chunk', binaryAudioPacket)
-        S->>R: Socket.IO volatile.emit('audio-stream-chunk', binaryAudioPacket) [TCP Relay]
+        B->>S: Socket.IO emit('audio-stream-chunk-targeted', { target, chunk })
+        S->>R: Raw Engine.io `Message::Text("__BCAST_CHUNK__")` + `Message::Binary` [TCP Relay]
     end
 
     rect rgb(245, 245, 245)

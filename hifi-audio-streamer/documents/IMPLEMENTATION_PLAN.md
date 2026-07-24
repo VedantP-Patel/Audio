@@ -1,4 +1,4 @@
-# Technical Roadmap & Implementation Plan ([IMPLEMENTATION_PLAN.md](file:///d:/Audio/documents/IMPLEMENTATION_PLAN.md))
+# Technical Roadmap & Implementation Plan ([IMPLEMENTATION_PLAN.md](file:///d:/Audio/hifi-audio-streamer/documents/IMPLEMENTATION_PLAN.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
 **Current Release:** Version `7.0.0` (Approved & Production Ready)  
@@ -202,4 +202,17 @@
 | **Axum 0.8 & Tokio Async Stack** | `hifi-server/Cargo.toml`, `hifi-server/src/main.rs` | **COMPLETED** | Upgraded backend server to Axum 0.8 and `tower-http 0.6` with `axum::serve`. Converted WebSocket text frames to zero-copy `axum::extract::ws::Utf8Bytes`. |
 | **Monorepo Version Synchronization** | `package.json`, `Cargo.toml` across all 4 crates, `tauri.conf.json`, `sw.js` (`hifi-v24`) | **COMPLETED** | Standardized monorepo versioning to `7.0.0` and expanded full test suite to 19 automated test files (`npm test`). |
 
+
+
+## 9. Phase 9: v7.0.1 Fallback Hardening & UI Polish (Q3 2026) — **COMPLETED**
+
+### 9.1 TCP Fallback Architecture & Protocol Stability
+- **Engine.IO Parser Bypass:** Resolved a critical bug where raw \__BCAST_CHUNK__\ frames triggered fatal \ERROR_PACKET\ crashes inside the native \engine.io-client\ parser. Hijacked the lowest-level \WebSocket.onmessage\ transport layer to extract raw Datagrams before they reach the parser, ensuring stable Socket.IO streaming without infinite handshake timeouts.
+- **Protocol Versioning:** Unified handshake protocols across \roadcaster.html\ and \eceiver.html\ to enforce \7.0.0\ connection authorization parity with the Rust signaling server.
+
+### 9.2 Mobile Audio Resilience
+- **iOS Background Re-entry:** Safely bounded \AudioContext\ states by synchronously recreating locked or bricked contexts strictly within user-initiated gestures, preventing Safari's aggressive suspension policies from killing the stream after a lock-screen wake.
+
+### 9.3 UI/UX Presentation Polish
+- **Smooth Layout Transitions:** Eliminated visual "quick pop" jittering when navigating between dashboard tabs. Implemented a \desktopTabFadeIn\ CSS keyframe animation with DOM reflow triggers to ensure hardware-accelerated, buttery smooth page shifts for all data cards.
 

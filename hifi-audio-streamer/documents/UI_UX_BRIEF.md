@@ -1,4 +1,4 @@
-# UI/UX Design Brief & Ergonomics Specification ([UI_UX_BRIEF.md](file:///d:/Audio/documents/UI_UX_BRIEF.md))
+# UI/UX Design Brief & Ergonomics Specification ([UI_UX_BRIEF.md](file:///d:/Audio/hifi-audio-streamer/documents/UI_UX_BRIEF.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
 **Design System Name:** Obsidian Cyber-Studio (`v7.0.0` E2EE & Tauri v2 Edition)
