@@ -10,6 +10,8 @@
     "launch": "node scripts/launch.js",
     "launch:check": "node scripts/launch.js --check-only",
     "prune-legacy": "node scripts/prune-legacy.js --confirm",
+    "dev:vite": "vite",
+    "build:vite": "tsc && vite build",
     "test": "node tests/pcm_roundtrip.test.js && node tests/dsp_math.test.js && node tests/fec_recovery.test.js && node tests/wasm_dsp.test.js && node tests/vectorscope_lufs.test.js && node tests/hybrid_codec.test.js && node tests/zero_latency_ipc.test.js && node tests/wasm_all_in.test.js && node tests/true_peak_isp.test.js && node tests/spsc_alignment.test.js && node tests/triplet_redundancy.test.js && node tests/zero_gc_slab.test.js && node tests/asrc_drift.test.js && node tests/path_coordinator.test.js && node tests/e2ee_crypto.test.mjs && node tests/integer_fastpath.test.js && node tests/noise_shaping.test.js && node tests/plc_concealment.test.js && node tests/pqs_hysteresis.test.js && node tests/limiter_drc.test.js && node tests/media_session.test.js"
   },
   "keywords": [],
@@ -19,6 +21,15 @@
   "dependencies": {
     "express": "^5.2.1",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.1",
+    "socket.io-client": "^4.8.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.1.5",
+    "vite-plugin-pwa": "^1.3.0",
+    "workbox-window": "^7.4.1"
   }
 }

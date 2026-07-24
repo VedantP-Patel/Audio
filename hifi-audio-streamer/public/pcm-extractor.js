@@ -1,3 +1,4 @@
+// @ts-nocheck
 import './worklet-polyfills.js';
 import { initSync, DspKernel, EbuR128LoudnessMeter, SpectralDenoiser, AudioCrypto } from './dsp-kernel.js';
 class HighFidelityPCMExtractor extends AudioWorkletProcessor {
@@ -158,6 +159,14 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     // when the batch size changes but lengths happen to match.
                     this.prevRawPayload1 = null;
                     this.prevRawPayload2 = null;
+                    if (this.useDspKernel && this.dspKernel) {
+                        try { this.dspKernel.free(); } catch(e) {}
+                        this.dspKernel = new DspKernel(this.BATCH_SIZE);
+                        if (this.dspMemory) {
+                            this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
+                            this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
+                        }
+                    }
                 }
             }
             if (event.data && event.data.command === 'inject-pcm' && event.data.buffer) {
@@ -349,8 +358,12 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         if (this.crypto) {
             const encrypted = this.crypto.encrypt_frame(finalPacketBytes);
             if (encrypted) {
-                finalPacketBytes = encrypted;
-                finalPacketBuffer = encrypted.buffer;
+                if (this.dspMemory && encrypted.buffer === this.dspMemory.buffer) {
+                    finalPacketBytes = new Uint8Array(encrypted);
+                } else {
+                    finalPacketBytes = encrypted;
+                }
+                finalPacketBuffer = finalPacketBytes.buffer;
             }
         }
 

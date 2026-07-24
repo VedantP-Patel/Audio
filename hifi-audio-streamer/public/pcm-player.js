@@ -1,3 +1,4 @@
+// @ts-nocheck
 import './worklet-polyfills.js';
 import { initSync, DspKernel, EbuR128LoudnessMeter, HrtfBinauralEngine, RoomCorrectionFilter, AudioCrypto } from './dsp-kernel.js';
 import { PathCoordinator } from './path_coordinator.js';
@@ -127,8 +128,13 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     this.dspHrtf = new HrtfBinauralEngine();
                     this.dspRoomCorrection = new RoomCorrectionFilter();
                     this.dspMemory = wasm.memory;
-                    this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
-                    this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
+                    // NOTE: do NOT cache dspMemory.buffer — any subsequent __wbindgen_malloc
+                    // (FIR taps, XOR recover, E2EE decrypt) can call memory.grow(), which
+                    // DETACHES the current ArrayBuffer and allocates a fresh one. The
+                    // WebAssembly.Memory object itself is stable across grows; only its
+                    // .buffer changes. refreshRingViews() re-derives the views from the live
+                    // buffer whenever it has been detached or the pointers moved.
+                    this.refreshRingViews(true);
                     this.useDspKernel = true;
                 } catch (e) {
                     console.error('dsp-kernel init failed:', e);
@@ -395,6 +401,44 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.ringR = new Float32Array(this.BUFFER_SIZE);
     }
 
+    /**
+     * Re-derive this.ringL/ringR as Float32Array views over the LIVE WASM linear memory.
+     *
+     * Root-cause fix for `RangeError: offset is out of bounds`: any wasm-bindgen call that
+     * passes a JS array into WASM (set_fir_taps, xor_recover_batch, AudioCrypto.decrypt_frame)
+     * routes through __wbindgen_malloc, which may call memory.grow(). A grow() DETACHES the
+     * previous ArrayBuffer (its byteLength becomes 0) and installs a new one. Any view created
+     * against the old buffer — and any *.buffer reference cached from it — is then dead, so the
+     * next `new Float32Array(oldBuffer, ptr, len)` or ring access throws and the worklet is torn
+     * down to ScriptProcessor.
+     *
+     * We therefore never cache dspMemory.buffer. We read `this.dspMemory.buffer` fresh each time
+     * (the WebAssembly.Memory object is stable across grows) and rebuild the views when either the
+     * buffer instance changed, the buffer was detached (byteLength 0), or the ring pointers moved
+     * (e.g. after a new DspKernel on sample-rate change). `force` rebuilds unconditionally.
+     */
+    refreshRingViews(force) {
+        if (!this.useDspKernel && !force) return false;
+        if (!this.dspKernel || !this.dspMemory) return false;
+        const buffer = this.dspMemory.buffer; // live buffer — do not cache across calls
+        const ptrL = this.dspKernel.get_ring_l_ptr();
+        const ptrR = this.dspKernel.get_ring_r_ptr();
+        const stale = force
+            || !this.ringL || this.ringL.buffer !== buffer || this.ringL.buffer.byteLength === 0
+            || this.ringL.byteOffset !== ptrL || this.ringR.byteOffset !== ptrR
+            || this.ringL.length !== this.BUFFER_SIZE;
+        if (!stale) return false;
+        // Guard against a genuinely out-of-range pointer/length (corrupt kernel state): bail to
+        // the JS fallback instead of throwing an uncatchable RangeError that kills the processor.
+        if (ptrL + this.BUFFER_SIZE * 4 > buffer.byteLength ||
+            ptrR + this.BUFFER_SIZE * 4 > buffer.byteLength) {
+            return false;
+        }
+        this.ringL = new Float32Array(buffer, ptrL, this.BUFFER_SIZE);
+        this.ringR = new Float32Array(buffer, ptrR, this.BUFFER_SIZE);
+        return true;
+    }
+
     setSampleRate(rate) {
         if (!rate || rate <= 0) return;
         this.sampleRateVal = rate;
@@ -406,8 +450,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             if (this.useDspKernel && typeof DspKernel !== 'undefined' && this.dspMemory) {
                 try {
                     this.dspKernel = new DspKernel(this.BUFFER_SIZE);
-                    this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
-                    this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
+                    // New kernel → new ring allocation and possibly a memory.grow(); force a rebuild.
+                    this.refreshRingViews(true);
                 } catch (e) { }
             }
             this.writeIdx = 0;
@@ -618,6 +662,20 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.smoothedCount = 0.992 * this.smoothedCount + 0.008 * this.count;
 
         if (this.count >= frameCount) {
+            // In dsp-kernel mode, refresh ring views ONCE before any ring read this block. This
+            // covers the DoP bit-perfect branch (reads this.ringL directly), the WASM batch path,
+            // and guards against a buffer detached by a malloc/grow() earlier this quantum (E2EE
+            // decrypt, FEC XOR, FIR taps). Without this, a detached view reads undefined → NaN.
+            if (this.useDspKernel && this.dspKernel && this.dspMemory) {
+                this.refreshRingViews(false);
+                // If the views are still dead after a refresh attempt (detached buffer that we
+                // could not safely rebind), skip the WASM kernel for this quantum and let the JS
+                // fallback below run against a JS ring instead of reading a detached view.
+                if (!this.ringL || this.ringL.buffer.byteLength === 0) {
+                    this.useDspKernel = false;
+                    this.initRingBuffers();
+                }
+            }
             // Apply Room Sync Delay Offset by actively slewing the TARGET_HEADROOM.
             // Positive offset means we accumulate MORE samples (delay audio).
             // Negative offset means we drain the buffer tighter (advance audio).
@@ -678,10 +736,10 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.prevSampleR = this.lastSampleR; this.lastSampleR = output.length > 1 ? output[1][frameCount - 1] : this.lastSampleL;
                 return true; // Bypass all DSP stages entirely
             } else if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                if (this.ringL.buffer !== this.dspMemory.buffer) {
-                    this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
-                    this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
-                }
+                // Ring views were refreshed at block entry (covers any malloc/grow earlier this
+                // quantum). process_batch_playback() itself mallocs its output buffers, but the
+                // per-sample post-processing below reads only outL/outR (JS arrays), never the
+                // ring views, so no further refresh is needed here.
                 const hasStereoOutput = output.length > 1;
                 this.dspKernel.set_read_idx(this.readIdxFloat);
                 // FIX(C4): process_batch_playback returns the NEW readIdxFloat (a Wasm f64
@@ -1030,9 +1088,10 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     writePayloadToRing(ab, offset, formatTag, frameCount) {
         if (!ab || ab.byteLength < offset) return;
         // In dsp-kernel mode this.ringL/ringR are Float32Array views over WASM linear memory.
-        if (this.useDspKernel && this.dspKernel && this.dspMemory && this.ringL.buffer !== this.dspMemory.buffer) {
-            this.ringL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BUFFER_SIZE);
-            this.ringR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BUFFER_SIZE);
+        // This runs immediately after xor_recover_batch()/decrypt_frame() in the FEC path, both
+        // of which malloc and may have grown (detached) the buffer — so always refresh here.
+        if (this.useDspKernel && this.dspKernel && this.dspMemory) {
+            this.refreshRingViews(false);
         }
         const dv = new DataView(ab);
         let ptr = offset;

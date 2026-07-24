@@ -1,4 +1,4 @@
-use axum::{
+﻿use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::{ConnectInfo, State},
     http::HeaderMap,
@@ -56,31 +56,31 @@ pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
     if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" {
         return serde_json::json!({
             "type": "Localhost",
-            "icon": "💻",
+            "icon": "ðŸ’»",
             "label": "Local",
             "color": "#10b981"
         });
     }
     if ip.starts_with("192.168.42.") || ip.starts_with("192.168.44.") {
         return serde_json::json!({
-            "type": "🔌 USB Tethering (RNDIS)",
-            "icon": "🔌",
+            "type": "ðŸ”Œ USB Tethering (RNDIS)",
+            "icon": "ðŸ”Œ",
             "label": "USB",
             "color": "#f59e0b"
         });
     }
     if ip.starts_with("192.168.137.") {
         return serde_json::json!({
-            "type": "📶 Wi-Fi Hotspot",
-            "icon": "📶",
+            "type": "ðŸ“¶ Wi-Fi Hotspot",
+            "icon": "ðŸ“¶",
             "label": "Hotspot",
             "color": "#3b82f6"
         });
     }
     if ip.starts_with("192.168.") || ip.starts_with("10.") {
         return serde_json::json!({
-            "type": "📡 Wi-Fi / LAN Network",
-            "icon": "📡",
+            "type": "ðŸ“¡ Wi-Fi / LAN Network",
+            "icon": "ðŸ“¡",
             "label": "LAN",
             "color": "#06b6d4"
         });
@@ -92,8 +92,8 @@ pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
         if let Ok(octet) = second_octet_str.parse::<u8>() {
             if (16..=31).contains(&octet) {
                 return serde_json::json!({
-                    "type": "📡 Wi-Fi / LAN Network",
-                    "icon": "📡",
+                    "type": "ðŸ“¡ Wi-Fi / LAN Network",
+                    "icon": "ðŸ“¡",
                     "label": "LAN",
                     "color": "#06b6d4"
                 });
@@ -102,7 +102,7 @@ pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "type": "Network",
-        "icon": "🌐",
+        "icon": "ðŸŒ",
         "label": "NET",
         "color": "#64748b"
     })
@@ -1043,3 +1043,5 @@ mod tests {
         assert!(state.broadcasters.lock().await.is_empty());
     }
 }
+
+
