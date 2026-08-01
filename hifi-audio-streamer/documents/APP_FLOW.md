@@ -15,6 +15,7 @@ This document outlines the complete system lifecycle, signaling handshake, conne
 9. [v5.0.0 All-In-One Wasm & Rust High-Performance Flows](#9-v500-all-in-one-wasm--rust-high-performance-flows)
 10. [v6.0.0 Architecture Upgrades Flow](#10-v600-architecture-upgrades-flow)
 11. [v7.0.0 E2EE & Tauri v2 Flow](#11-v700-e2ee--tauri-v2-flow)
+12. [v8.0.0 The Rank 1 Native Engine Flow](#12-v800-the-rank-1-native-engine-flow)
 
 ---
 
@@ -343,5 +344,31 @@ sequenceDiagram
     Player->>Player: Decode PCM -> Feed SPSC Ring
 ```
 
+---
 
+## 12. v8.0.0 The Rank 1 Native Engine Flow
 
+### 12.1 Tauri Thin-Client Hardware Interception
+This diagram illustrates how the `receiver.html` thin-client dynamically detects if it is running inside the natively compiled Tauri mobile/desktop app. If it is, it bypasses the browser sandbox entirely and hooks directly into the host OS hardware via the Rust daemon IPC.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as receiver.html (TypeScript)
+    participant IPC as Tauri IPC (window.__TAURI__)
+    participant Daemon as hifi-streamer-daemon (Rust)
+    participant HW as OS Hardware Mixer (ASIO / CoreAudio)
+    
+    UI->>UI: Check environment (`if (window.__TAURI__)`)
+    alt Native App Detected
+        UI->>UI: Halt WebRTC / WebTransport allocations
+        UI->>IPC: invoke('start_native_audio', { pin: activePin })
+        IPC->>Daemon: Route command to local Rust backend
+        Daemon->>Daemon: Initialize 64-bit Double Precision DSP (`rubato`)
+        Daemon->>HW: Open Exclusive `cpal` Output Stream (< 0.5ms buffer)
+        Daemon-->>UI: Return IPC Success ("ASIO bypass engaged")
+        UI->>UI: Update UI to "Native Mode" (Hide diagnostic stats)
+    else Standard Web Browser Detected
+        UI->>UI: Fall back to WebTransport QUIC or WebRTC DataChannel
+    end
+```

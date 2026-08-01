@@ -1,6 +1,6 @@
 [package]
 name = "hifi-server"
-version = "7.0.0"
+version = "8.0.0"
 edition = "2024"
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "High-Performance Zero-Delay Rust Async Server with socket2 tuning, Axum WebSockets, and DSCP QoS"
@@ -21,6 +21,8 @@ rand = "0.8"
 qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
 governor = { version = "0.10.4", features = ["std"] }
+axum-extra = { version = "0.12.6", features = ["typed-header"] }
+headers = "0.4.1"
 
 [profile.release]
 lto = "fat"
@@ -28,3 +30,4 @@ codegen-units = 1
 panic = "abort"
 opt-level = 3
 strip = true
+

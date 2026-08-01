@@ -1,6 +1,6 @@
 [package]
 name = "hifi-streamer-daemon"
-version = "7.0.0"
+version = "8.0.0"
 edition = "2024"
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "Hardware-native WASAPI Exclusive / CoreAudio background daemon for zero-latency DAC bypass"
@@ -18,10 +18,11 @@ env_logger = "0.11"
 crossbeam-queue = "0.3.13"
 wtransport = "0.1.13"
 raptorq = "1.8"
-
+rubato = "0.14"
 [profile.release]
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 opt-level = 3
 strip = true
+

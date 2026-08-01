@@ -1,4 +1,4 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import { registerSW } from 'virtual:pwa-register';
 import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
@@ -588,7 +588,7 @@ import { io } from 'socket.io-client';
                 if (topStatus) topStatus.textContent = 'Waiting for Sync';
                 if (npDot) npDot.classList.remove('connected');
                 if (npBadge) npBadge.classList.remove('connected');
-                if (sysTag) { sysTag.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ SYSTEM IDLE'; sysTag.style.borderColor = ''; sysTag.style.color = ''; }
+                if (sysTag) { sysTag.textContent = '○ SYSTEM IDLE'; sysTag.style.borderColor = ''; sysTag.style.color = ''; }
                 if (rxDot) rxDot.classList.remove('active');
                 if (rxText) rxText.textContent = 'RX-MODULE: DISCONNECTED';
                 if (unitEl) unitEl.textContent = 'IDLE / NO SOURCE';

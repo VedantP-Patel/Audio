@@ -1,7 +1,7 @@
 # UI/UX Design Brief & Ergonomics Specification ([UI_UX_BRIEF.md](file:///d:/Audio/hifi-audio-streamer/documents/UI_UX_BRIEF.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Design System Name:** Obsidian Cyber-Studio (`v7.0.0` E2EE & Tauri v2 Edition)
+**Design System Name:** Obsidian Cyber-Studio (`v8.0.0` The Rank 1 Edition)
 **Design Philosophy:** Premium High-Fidelity Glassmorphism paired with High-Contrast Esports Functional Ergonomics — engineered for both audiophile precision and colorblind-safe, keyboard-accessible operation under real-time pressure.
 
 ---
@@ -172,4 +172,10 @@ When viewed on mobile devices (`isMobile = true`), the UI automatically transiti
 - **System Tray Dock:** Provides one-click access to Open Receiver Studio, Open Broadcaster Monitor, Mute Toggle (`Ctrl+Alt+M`), DSP Preset Cycling (`Ctrl+Alt+P`), and Exit Studio.
 - **Native Context Menus:** Uses OS-native tray menu rendering for crisp legibility and instant responsiveness.
 
+---
 
+## 8. v8.0.0 Native Thin-Client UX Ergonomics (The Rank 1 Update)
+
+### 8.1 Native Hardware Bypass Dashboard
+- **Hardware Takeover UI:** When `receiver.html` detects the native Tauri wrapper, it hides the standard WebRTC diagnostic panel (since WebRTC is bypassed) and replaces it with a **Native Hardware Active** badge, confirming to the user that the Rust daemon is in full control of the OS mixer.
+- **ASIO / CoreAudio Status Indicators:** The latency meter shifts to display the true hardware buffer depth (e.g., `< 0.5ms ASIO`) instead of the web-based jitter buffer depth.

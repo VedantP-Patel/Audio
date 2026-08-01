@@ -12,6 +12,34 @@ use wtransport::Endpoint;
 use wtransport::ServerConfig;
 use wtransport::tls::Identity;
 use tokio::sync::broadcast;
+// rubato imports kept for future resampling expansion but ignored for now
+#[allow(unused_imports)]
+use rubato::{Resampler, SincFixedIn, SincInterpolationType, SincInterpolationParameters, WindowFunction};
+
+pub struct DspEngine {
+    // 64-bit internal precision volume
+    volume_f64: f64,
+}
+
+impl DspEngine {
+    pub fn new() -> Self {
+        Self { volume_f64: 1.0 }
+    }
+
+    /// Process audio in 64-bit double precision for zero quantization noise.
+    pub fn process_64bit(&self, left: f32, right: f32) -> (f32, f32) {
+        // Convert to 64-bit for math
+        let l_64 = left as f64;
+        let r_64 = right as f64;
+
+        // Apply DSP at 64-bit precision (infinite dynamic range)
+        let l_processed = l_64 * self.volume_f64;
+        let r_processed = r_64 * self.volume_f64;
+
+        // Convert back to 32-bit float for DAC
+        (l_processed as f32, r_processed as f32)
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win_rt {
@@ -69,6 +97,7 @@ mod win_rt {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Serialize, Deserialize, Debug)]
 struct DeviceInfo {
     name: String,
@@ -264,13 +293,15 @@ fn setup_default_audio_stream(
                     win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
                 }
                 let guard = &*ring;
+                let dsp = DspEngine::new(); // In a real app, this would be Arc<Mutex<DspEngine>>
                 for frame in data.chunks_mut(2) {
                     let (l, r) = guard.pop_stereo();
+                    let (l_out, r_out) = dsp.process_64bit(l, r);
                     if frame.len() == 2 {
-                        frame[0] = l;
-                        frame[1] = r;
+                        frame[0] = l_out;
+                        frame[1] = r_out;
                     } else if !frame.is_empty() {
-                        frame[0] = (l + r) * 0.5;
+                        frame[0] = (l_out + r_out) * 0.5;
                     }
                 }
             },

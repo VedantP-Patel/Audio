@@ -1,4 +1,4 @@
-﻿use axum::{
+use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::{ConnectInfo, State},
     http::HeaderMap,
@@ -42,6 +42,7 @@ pub struct ReceiverInfo {
 #[derive(Clone, Debug)]
 pub struct RoomInfo {
     pub broadcaster_id: String,
+    pub token: String,
     #[allow(dead_code)]
     pub created_at: u64,
 }
@@ -55,32 +56,32 @@ pub enum PendingBinary {
 pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
     if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" {
         return serde_json::json!({
-            "type": "Localhost",
-            "icon": "ðŸ’»",
+            "type": "\u{1F4BB} Localhost",
+            "icon": "\u{1F4BB}",
             "label": "Local",
             "color": "#10b981"
         });
     }
     if ip.starts_with("192.168.42.") || ip.starts_with("192.168.44.") {
         return serde_json::json!({
-            "type": "ðŸ”Œ USB Tethering (RNDIS)",
-            "icon": "ðŸ”Œ",
+            "type": "\u{1F50C} USB Tethering (RNDIS)",
+            "icon": "\u{1F50C}",
             "label": "USB",
             "color": "#f59e0b"
         });
     }
     if ip.starts_with("192.168.137.") {
         return serde_json::json!({
-            "type": "ðŸ“¶ Wi-Fi Hotspot",
-            "icon": "ðŸ“¶",
+            "type": "\u{1F4F6} Wi-Fi Hotspot",
+            "icon": "\u{1F4F6}",
             "label": "Hotspot",
             "color": "#3b82f6"
         });
     }
     if ip.starts_with("192.168.") || ip.starts_with("10.") {
         return serde_json::json!({
-            "type": "ðŸ“¡ Wi-Fi / LAN Network",
-            "icon": "ðŸ“¡",
+            "type": "\u{1F4E1} Wi-Fi / LAN Network",
+            "icon": "\u{1F4E1}",
             "label": "LAN",
             "color": "#06b6d4"
         });
@@ -92,8 +93,8 @@ pub fn classify_receiver_ip(ip: &str) -> serde_json::Value {
         if let Ok(octet) = second_octet_str.parse::<u8>() {
             if (16..=31).contains(&octet) {
                 return serde_json::json!({
-                    "type": "ðŸ“¡ Wi-Fi / LAN Network",
-                    "icon": "ðŸ“¡",
+                    "type": "\u{1F4E1} Wi-Fi / LAN Network",
+                    "icon": "\u{1F4E1}",
                     "label": "LAN",
                     "color": "#06b6d4"
                 });
@@ -133,8 +134,10 @@ fn client_ip_from_headers(headers: &HeaderMap) -> Option<String> {
     // This function is called from ws_handler where the peer addr is already resolved;
     // the caller must pass `addr` separately for the trust check.
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            let ip = first.trim();
+        // Caddy / load balancers append the real client IP to the end of the X-Forwarded-For list.
+        // Taking the right-most IP ensures we don't parse a spoofed IP injected by the client.
+        if let Some(last) = xff.split(',').last() {
+            let ip = last.trim();
             if !ip.is_empty() {
                 return Some(ip.to_string());
             }
@@ -160,6 +163,25 @@ fn coarse_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+async fn verify_broadcaster_token(state: &AppState, client_id: &str, provided_token: Option<&str>) -> bool {
+    let pin = {
+        let b_guard = state.broadcasters.lock().await;
+        match b_guard.get(client_id) {
+            Some(p) => p.clone(),
+            None => return false,
+        }
+    };
+    let r_guard = state.rooms.lock().await;
+    if let Some(room) = r_guard.get(&pin) {
+        if room.broadcaster_id == client_id {
+            if let Some(token) = provided_token {
+                return room.token == token;
+            }
+        }
+    }
+    false
 }
 
 async fn send_sio_event(
@@ -269,12 +291,19 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
     let ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(25000));
         interval.tick().await;
+        let mut fail_count = 0;
         loop {
             interval.tick().await;
             if let Err(e) = ping_tx.try_send(vec![Message::Text("2".into())]) {
                 if matches!(e, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
                     break;
                 }
+                fail_count += 1;
+                if fail_count > 3 {
+                    break;
+                }
+            } else {
+                fail_count = 0;
             }
         }
     });
@@ -284,6 +313,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
             Message::Binary(bin) => {
                 match pending_binary.take() {
                     Some(PendingBinary::Broadcast) => {
+                        let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                        if !is_broadcaster {
+                            continue;
+                        }
                         if chunk_limiter.check().is_err() {
                             continue;
                         }
@@ -306,6 +339,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         }
                     }
                     Some(PendingBinary::Targeted(target_id)) => {
+                        let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                        if !is_broadcaster {
+                            continue;
+                        }
                         let target_tx = {
                             let recs = state.receivers.lock().await;
                             let guard = state.clients.lock().await;
@@ -362,15 +399,30 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 .map(|s| s.trim().to_string())
                                 .filter(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()));
 
+                            let provided_token: Option<String> = payload
+                                .get("token")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+
                             let mut pin = String::new();
+                            let mut room_token = Uuid::new_v4().to_string();
 
                             if let Some(req_pin) = requested_pin {
-                                let old_broadcaster_id = {
+                                let room_data = {
                                     let r_guard = state.rooms.lock().await;
-                                    r_guard.get(&req_pin).map(|room| room.broadcaster_id.clone())
+                                    r_guard.get(&req_pin).cloned()
                                 };
 
-                                if let Some(old_id) = old_broadcaster_id {
+                                if let Some(room) = room_data {
+                                    let valid = provided_token.as_ref() == Some(&room.token);
+                                    if !valid {
+                                        send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Invalid or missing token for existing PIN. Room is already owned by someone else." })).await;
+                                        continue;
+                                    }
+                                    
+                                    room_token = room.token.clone();
+                                    let old_id = room.broadcaster_id;
+                                    
                                     if old_id != client_id {
                                         state.clients.lock().await.remove(&old_id);
                                         state.broadcasters.lock().await.remove(&old_id);
@@ -406,6 +458,7 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                     pin.clone(),
                                     RoomInfo {
                                         broadcaster_id: client_id.clone(),
+                                        token: room_token.clone(),
                                         created_at: now,
                                     },
                                 );
@@ -418,7 +471,8 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 "broadcaster-registered",
                                 serde_json::json!({
                                     "id": client_id,
-                                    "pin": pin
+                                    "pin": pin,
+                                    "token": room_token
                                 }),
                             )
                             .await;
@@ -467,9 +521,11 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         }
                         "join-receiver" => {
                             if state.ip_rate_limiter.check_key(&client_ip).is_err() {
+                                info!("[DEBUG] Rate limit exceeded for IP: {}", client_ip);
                                 send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Rate limit exceeded" })).await;
                                 continue;
                             }
+                            
                             let mut pin = payload
                                 .get("pin")
                                 .or_else(|| payload.get("room"))
@@ -478,17 +534,16 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 .trim()
                                 .to_string();
 
-                            let session_id = payload
-                                .get("sessionId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&client_id)
-                                .to_string();
+                            info!("[DEBUG] join-receiver requested by {} with pin '{}'", client_id, pin);
 
                             let b_id = {
                                 let r_guard = state.rooms.lock().await;
+                                info!("[DEBUG] Current rooms count: {}", r_guard.len());
                                 if let Some(room) = r_guard.get(&pin) {
+                                    info!("[DEBUG] Found room exactly matching pin");
                                     Some(room.broadcaster_id.clone())
                                 } else if r_guard.len() == 1 {
+                                    info!("[DEBUG] Auto-joining the only room");
                                     if let Some((actual_pin, room)) = r_guard.iter().next() {
                                         pin = actual_pin.clone();
                                         Some(room.broadcaster_id.clone())
@@ -496,11 +551,22 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                         None
                                     }
                                 } else {
+                                    info!("[DEBUG] No matching room, b_id is None");
                                     None
                                 }
                             };
 
+                            if b_id.is_none() {
+                                info!("[DEBUG] Rejecting join-receiver: PIN Invalid");
+                            }
+
                             if let Some(broadcaster_id) = b_id {
+                                let session_id = payload
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&client_id)
+                                    .to_string();
+
                                 let existing_slot = {
                                     let mut rec_guard = state.receivers.lock().await;
                                     let mut found = None;
@@ -618,35 +684,54 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 .get(&client_id)
                                 .map(|r| r.broadcaster_id.clone());
                             if let Some(broadcaster_id) = b_id {
-                                send_sio_event(
-                                    &state.clients,
-                                    &broadcaster_id,
-                                    "viewer-reconnect-request",
-                                    serde_json::json!({
-                                        "viewerId": client_id,
-                                        "viewerIp": client_ip.clone(),
-                                        "connType": conn_type.clone()
-                                    }),
-                                )
-                                .await;
+                                if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
+                                    if target == broadcaster_id {
+                                        send_sio_event(
+                                            &state.clients,
+                                            &broadcaster_id,
+                                            "viewer-reconnect-request",
+                                            serde_json::json!({
+                                                "viewerId": client_id,
+                                                "viewerIp": client_ip.clone(),
+                                                "connType": conn_type.clone()
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "broadcaster-offer" => {
-                            if let (Some(target), Some(offer)) = (
-                                payload.get("target").and_then(|v| v.as_str()),
-                                payload.get("offer"),
-                            ) {
-                                send_sio_event(
-                                    &state.clients,
-                                    target,
-                                    "broadcaster-offer",
-                                    serde_json::json!({
-                                        "sender": client_id,
-                                        "offer": offer,
-                                        "senderIp": client_ip
-                                    }),
-                                )
-                                .await;
+                            let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                            let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                            if is_broadcaster && has_token {
+                                if let (Some(target), Some(offer)) = (
+                                    payload.get("target").and_then(|v| v.as_str()),
+                                    payload.get("offer"),
+                                ) {
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(target) {
+                                            if info.broadcaster_id == client_id {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
+                                        send_sio_event(
+                                            &state.clients,
+                                            target,
+                                            "broadcaster-offer",
+                                            serde_json::json!({
+                                                "sender": client_id,
+                                                "offer": offer,
+                                                "senderIp": client_ip
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "viewer-answer" => {
@@ -654,17 +739,28 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 payload.get("target").and_then(|v| v.as_str()),
                                 payload.get("answer"),
                             ) {
-                                send_sio_event(
-                                    &state.clients,
-                                    target,
-                                    "viewer-answer",
-                                    serde_json::json!({
-                                        "sender": client_id,
-                                        "answer": answer,
-                                        "senderIp": client_ip
-                                    }),
-                                )
-                                .await;
+                                let mut is_valid = false;
+                                {
+                                    let recs = state.receivers.lock().await;
+                                    if let Some(info) = recs.get(&client_id) {
+                                        if info.broadcaster_id == target {
+                                            is_valid = true;
+                                        }
+                                    }
+                                }
+                                if is_valid {
+                                    send_sio_event(
+                                        &state.clients,
+                                        target,
+                                        "viewer-answer",
+                                        serde_json::json!({
+                                            "sender": client_id,
+                                            "answer": answer,
+                                            "senderIp": client_ip
+                                        }),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         "ice-candidate" => {
@@ -672,29 +768,25 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 continue;
                             }
                             let candidate = payload.get("candidate");
-                            if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
-                                if let Some(cand) = candidate {
-                                    send_sio_event(
-                                        &state.clients,
-                                        target,
-                                        "ice-candidate",
-                                        serde_json::json!({
-                                            "sender": client_id,
-                                            "candidate": cand,
-                                            "senderIp": client_ip
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            } else if let Some(cand) = candidate {
+                            if let (Some(target), Some(cand)) = (payload.get("target").and_then(|v| v.as_str()), candidate) {
                                 let is_b = state.broadcasters.lock().await.contains_key(&client_id);
                                 if is_b {
-                                    let recs = state.receivers.lock().await.clone();
-                                    for (rec_id, info) in recs.iter() {
-                                        if info.broadcaster_id == client_id {
+                                    // Broadcaster sending to Viewer
+                                    let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                                    if has_token {
+                                        let mut is_valid = false;
+                                        {
+                                            let recs = state.receivers.lock().await;
+                                            if let Some(info) = recs.get(target) {
+                                                if info.broadcaster_id == client_id {
+                                                    is_valid = true;
+                                                }
+                                            }
+                                        }
+                                        if is_valid {
                                             send_sio_event(
                                                 &state.clients,
-                                                rec_id,
+                                                target,
                                                 "ice-candidate",
                                                 serde_json::json!({
                                                     "sender": client_id,
@@ -706,16 +798,20 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                         }
                                     }
                                 } else {
-                                    let b_id = state
-                                        .receivers
-                                        .lock()
-                                        .await
-                                        .get(&client_id)
-                                        .map(|r| r.broadcaster_id.clone());
-                                    if let Some(broadcaster_id) = b_id {
+                                    // Viewer sending to Broadcaster
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(&client_id) {
+                                            if info.broadcaster_id == target {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
                                         send_sio_event(
                                             &state.clients,
-                                            &broadcaster_id,
+                                            target,
                                             "ice-candidate",
                                             serde_json::json!({
                                                 "sender": client_id,
@@ -729,49 +825,109 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             }
                         }
                         "request-ice-restart" => {
-                            if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
-                                send_sio_event(
-                                    &state.clients,
-                                    target,
-                                    "request-ice-restart",
-                                    serde_json::json!({ "sender": client_id }),
-                                )
-                                .await;
+                            let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                            let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                            if is_broadcaster && has_token {
+                                if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(target) {
+                                            if info.broadcaster_id == client_id {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
+                                        send_sio_event(
+                                            &state.clients,
+                                            target,
+                                            "request-ice-restart",
+                                            serde_json::json!({ "sender": client_id }),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "request-offer" => {
-                            if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
-                                send_sio_event(
-                                    &state.clients,
-                                    target,
-                                    "request-offer",
-                                    serde_json::json!({ "sender": client_id }),
-                                )
-                                .await;
+                            let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                            let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                            if is_broadcaster && has_token {
+                                if let Some(target) = payload.get("target").and_then(|v| v.as_str()) {
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(target) {
+                                            if info.broadcaster_id == client_id {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
+                                        send_sio_event(
+                                            &state.clients,
+                                            target,
+                                            "request-offer",
+                                            serde_json::json!({ "sender": client_id }),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "kick-viewer" => {
-                            if let Some(viewer_id) = payload.get("viewerId").and_then(|v| v.as_str()) {
-                                send_sio_event(
-                                    &state.clients,
-                                    viewer_id,
-                                    "kicked",
-                                    serde_json::json!({
-                                        "reason": "Broadcaster closed this connection from Studio UI."
-                                    }),
-                                )
-                                .await;
+                            let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                            let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                            if is_broadcaster && has_token {
+                                if let Some(viewer_id) = payload.get("viewerId").and_then(|v| v.as_str()) {
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(viewer_id) {
+                                            if info.broadcaster_id == client_id {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
+                                        send_sio_event(
+                                            &state.clients,
+                                            viewer_id,
+                                            "kicked",
+                                            serde_json::json!({
+                                                "reason": "Broadcaster closed this connection from Studio UI."
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "dsp-override" => {
-                            if let Some(rec_id) = payload.get("receiverId").and_then(|v| v.as_str()) {
-                                send_sio_event(
-                                    &state.clients,
-                                    rec_id,
-                                    "dsp-override",
-                                    payload.clone(),
-                                )
-                                .await;
+                            let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
+                            let has_token = verify_broadcaster_token(&state, &client_id, payload.get("token").and_then(|v| v.as_str())).await;
+                            if is_broadcaster && has_token {
+                                if let Some(rec_id) = payload.get("receiverId").and_then(|v| v.as_str()) {
+                                    let mut is_valid = false;
+                                    {
+                                        let recs = state.receivers.lock().await;
+                                        if let Some(info) = recs.get(rec_id) {
+                                            if info.broadcaster_id == client_id {
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+                                    if is_valid {
+                                        send_sio_event(
+                                            &state.clients,
+                                            rec_id,
+                                            "dsp-override",
+                                            payload.clone(),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                         "network-stats" => {
@@ -992,15 +1148,13 @@ mod tests {
         let broadcaster_id = "broadcaster-1".to_string();
         let receiver_id = "receiver-1".to_string();
         let pin = "123456".to_string();
-        let now = coarse_now_ms();
-
-        // 1. Broadcaster registers room
         {
             let mut b_guard = state.broadcasters.lock().await;
             b_guard.insert(broadcaster_id.clone(), pin.clone());
             let mut r_guard = state.rooms.lock().await;
             r_guard.insert(pin.clone(), RoomInfo {
                 broadcaster_id: broadcaster_id.clone(),
+                token: "test-token".to_string(),
                 created_at: now,
             });
         }

@@ -3,6 +3,8 @@ use axum::{
     http,
     response::IntoResponse,
 };
+use axum_extra::extract::TypedHeader;
+use headers::{authorization::Bearer, Authorization};
 use crate::signaling::{AppState, classify_receiver_ip};
 
 pub async fn status_handler() -> impl IntoResponse {
@@ -36,7 +38,7 @@ pub async fn network_info_handler() -> impl IntoResponse {
     let mut interfaces = vec![
         serde_json::json!({
             "name": "Localhost / Loopback",
-            "type": "💻 Local",
+            "type": "\u{1F4BB} Local",
             "label": "Local",
             "color": "#10b981",
             "ip": "127.0.0.1",
@@ -46,12 +48,32 @@ pub async fn network_info_handler() -> impl IntoResponse {
     ];
 
     if lan_ip != "127.0.0.1" && !lan_ip.starts_with("169.254.") {
-        let (if_type, _if_icon, if_label, if_color) = if lan_ip.starts_with("192.168.42.") || lan_ip.starts_with("192.168.44.") {
-            ("🔌 USB Tethering (RNDIS)", "🔌", "USB", "#f59e0b")
-        } else if lan_ip.starts_with("192.168.137.") {
-            ("📶 Wi-Fi Hotspot", "📶", "Hotspot", "#3b82f6")
+        let ip = lan_ip.as_str();
+        let (if_type, _if_icon, if_label, if_color) = if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" {
+            ("\u{1F4BB} Localhost", "\u{1F4BB}", "Local", "#10b981")
+        } else if ip.starts_with("192.168.42.") || ip.starts_with("192.168.44.") {
+            ("\u{1F50C} USB Tethering (RNDIS)", "\u{1F50C}", "USB", "#f59e0b")
+        } else if ip.starts_with("192.168.137.") {
+            ("\u{1F4F6} Wi-Fi Hotspot", "\u{1F4F6}", "Hotspot", "#3b82f6")
+        } else if ip.starts_with("192.168.") || ip.starts_with("10.") {
+            ("\u{1F4E1} Wi-Fi / LAN Network", "\u{1F4E1}", "LAN", "#06b6d4")
+        } else if ip.starts_with("172.") {
+            let parts: Vec<&str> = ip.split('.').collect();
+            if parts.len() >= 2 {
+                if let Ok(octet) = parts[1].parse::<u8>() {
+                    if (16..=31).contains(&octet) {
+                        ("\u{1F4E1} Wi-Fi / LAN Network", "\u{1F4E1}", "LAN", "#06b6d4")
+                    } else {
+                        ("\u{1F310} Public / WAN Network", "\u{1F310}", "WAN", "#ec4899")
+                    }
+                } else {
+                    ("\u{1F310} Public / WAN Network", "\u{1F310}", "WAN", "#ec4899")
+                }
+            } else {
+                ("\u{1F310} Public / WAN Network", "\u{1F310}", "WAN", "#ec4899")
+            }
         } else {
-            ("📡 Wi-Fi / LAN Network", "📡", "LAN", "#06b6d4")
+            ("\u{1F310} Public / WAN Network", "\u{1F310}", "WAN", "#ec4899")
         };
 
         interfaces.insert(0, serde_json::json!({
@@ -80,7 +102,30 @@ pub async fn ice_servers_handler() -> impl IntoResponse {
     }))
 }
 
-pub async fn receivers_handler(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn receivers_handler(
+    State(state): State<AppState>,
+    auth: Option<TypedHeader<Authorization<Bearer>>>,
+) -> impl IntoResponse {
+    let token = match auth {
+        Some(TypedHeader(Authorization(bearer))) => bearer.token().to_string(),
+        None => return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Missing token" }))).into_response(),
+    };
+
+    let mut is_authorized = false;
+    {
+        let r_guard = state.rooms.lock().await;
+        for room in r_guard.values() {
+            if room.token == token {
+                is_authorized = true;
+                break;
+            }
+        }
+    }
+
+    if !is_authorized {
+        return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Invalid token" }))).into_response();
+    }
+
     let recs = state.receivers.lock().await;
     let list: Vec<serde_json::Value> = recs.iter().map(|(id, info)| {
         serde_json::json!({
@@ -94,7 +139,7 @@ pub async fn receivers_handler(State(state): State<AppState>) -> impl IntoRespon
     axum::Json(serde_json::json!({
         "count": list.len(),
         "receivers": list
-    }))
+    })).into_response()
 }
 
 #[derive(serde::Deserialize)]

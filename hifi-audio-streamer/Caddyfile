@@ -1,10 +1,33 @@
-﻿{
+{
 	auto_https off
 }
 
 https://:3000 {
 	tls cert.pem key.pem
 
+	handle /socket.io/* {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:5173 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+http://:3002 {
 	handle /socket.io/* {
 		reverse_proxy 127.0.0.1:3001 {
 			header_up Host {host}

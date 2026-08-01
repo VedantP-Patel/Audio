@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cache_header = HeaderName::from_static("cache-control");
     let cache_val = HeaderValue::from_static("no-cache, no-store, must-revalidate");
 
-    let serve_dir = ServeDir::new("public").fallback(ServeDir::new("."));
+    let serve_dir = ServeDir::new("public");
 
     let app = Router::new()
         .route("/api/status", get(status_handler))
@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
+    #[cfg(not(target_os = "windows"))]
     socket.set_reuse_address(true)?;
     socket.set_nodelay(true)?;
     if let Err(e) = socket.set_recv_buffer_size(1_048_576) {

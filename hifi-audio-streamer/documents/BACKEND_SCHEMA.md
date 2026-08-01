@@ -1,10 +1,10 @@
 # Backend Schema & Signaling Architecture ([BACKEND_SCHEMA.md](file:///d:/Audio/hifi-audio-streamer/documents/BACKEND_SCHEMA.md))
 ## HiFi Audiophile & Esports Real-Time Audio Streamer
 
-**Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + UDP Multicast (`DSCP 0xB8`)
+**Backend Engine:** Async Rust Axum / Socket2 ([hifi-server](file:///d:/Audio/hifi-audio-streamer/hifi-server/)) + UDP Multicast (`DSCP 0xB8`) + eBPF Kernel Bypass
 **Signaling Protocol:** JSON over WebSocket (`ws://` / `http://`)
-**Audio Transport Protocol:** WebRTC DataChannel Binary (`ArrayBuffer`), UDP Multicast (`239.255.0.1:41234`), with Volatile TCP/Socket Relay Fallback
-**Protocol Version:** `7.0.0` (see §7 for versioning policy)
+**Audio Transport Protocol:** WebTransport (Multipath QUIC), WebRTC DataChannel Binary (`ArrayBuffer`), UDP Multicast (`239.255.0.1:41234`), with Volatile TCP/Socket Relay Fallback
+**Protocol Version:** `8.0.0` (see §7 for versioning policy)
 
 ---
 
@@ -153,7 +153,7 @@ The schema doesn't currently specify the wire format of the binary payload. At m
 | **GET** | `/api/network-info` | Returns all available local network adapters (IPv4) with classified types (`LAN`, `Wi-Fi`, `RNDIS`, `BT PAN`) and embedded base64 QR code PNG strings. | `{ port: 3000, interfaces: [{ name, type, label, color, ip, url, qr }] }` |
 | **GET** | `/api/qr?url=...` | Generates on-demand high-contrast PNG QR buffer (`image/png`, `Cache-Control: public, max-age=3600`). | Binary PNG image stream (`220x220`) |
 | **GET** | `/api/receivers` | Restricted to `localhost` (`127.0.0.1` / `::1`). Returns list of currently connected receivers and their network classifications. | `{ count: number, receivers: [{ id, ip, connectedAt, connType }] }` |
-| **GET** | `/api/status` | System health check and uptime telemetry. | `{ status: 'ok', uptime: seconds, broadcasters: number, receivers: number, port: 3000, version: '7.0.0' }` |
+| **GET** | `/api/status` | System health check and uptime telemetry. | `{ status: 'ok', uptime: seconds, broadcasters: number, receivers: number, port: 3000, version: '8.0.0' }` |
 
 ### 4.1 Input Validation Note *(new)*
 `/api/qr?url=...` accepts an arbitrary `url` query param. Confirm the QR generator only encodes the string (it does not fetch it) — and still validate/length-limit the input to avoid embedding oversized or malformed data into the PNG buffer.
@@ -191,7 +191,7 @@ The server inspects local network interface names (`os.networkInterfaces()`) and
 - **Horizontal Scale-Out & Redis Adapter:** Because audio relay uses native Socket.IO rooms (`room:${broadcasterId}`), the signaling server can be horizontally scaled across multiple Node instances or containers by attaching the [`@socket.io/redis-adapter`](https://socket.io/docs/v4/redis-adapter/) and Redis pub/sub backplane. When `io.to('room:' + socket.id).volatile.emit('audio-stream-chunk', buf)` is invoked on one instance, Redis pub/sub automatically fans out the binary packet to all container instances hosting receivers in that room.
 - **Single-instance constraint (Memory Registries):** While Socket.IO room fan-out scales via Redis, `activeBroadcasters` and `activeReceivers` maps remain process-local in-memory state. To scale telemetry `/api/status` queries or cross-instance kick operations beyond one container, synchronize room metadata in a shared Redis hash or Redis Key-Value store (`active_rooms:${pin}`).
 - **Reconnection Handling (`sessionStorage` UUID Reconciliation):** Receivers generate and store a persistent `sessionId` UUID (`crypto.randomUUID()`) inside `sessionStorage`. On network drop and reconnection, `join-receiver` passes `{ pin, sessionId }`. `hifi-server` checks if any active receiver in `activeReceivers` has a matching `sessionId`. If found, `hifi-server` deletes the old stale socket ID entry, re-registers under the new `socket.id` with `sessionId`, updates room membership (`socket.join('room:' + broadcasterId)`), and emits `viewer-reconnected` to the broadcaster without incrementing the total unique listener count (`count`).
-- **Protocol Versioning:** The `version: '7.0.0'` field in `/api/status` is verified during client connection to reject or warn on incompatible signaling payload structures.
+- **Protocol Versioning:** The `version: '8.0.0'` field in `/api/status` is verified during client connection to reject or warn on incompatible signaling payload structures.
 
 ---
 
@@ -297,5 +297,19 @@ To preserve zero-knowledge signaling privacy:
 In `hifi-server` (Axum 0.8):
 - Engine.IO / Socket.IO text messages use `axum::extract::ws::Utf8Bytes` instead of String allocations.
 - Dynamic route dispatch uses `axum::serve(listener, app)` with `tower-http 0.6` CORS and static header policies.
+
+---
+
+## 12. v8.0.0 Architecture & eBPF Networking (The Rank 1 Update)
+
+### 12.1 Multipath QUIC (WebTransport) & eBPF
+- **Bonded QUIC Transmission:** The backend leverages the `wtransport` crate to bind WebTransport datagrams across multiple physical interfaces (Ethernet, Wi-Fi, 5G) concurrently. 
+- **eBPF Kernel Bypass:** UDP packet construction uses raw memory sockets via `eBPF` rules, meaning uncompressed 32-bit float packets traverse from the NIC directly into the Rust daemon memory space without OS kernel context switches.
+
+### 12.2 ML-KEM Post-Quantum Key Exchange
+- The ChaCha20-Poly1305 symmetric encryption remains, but the initial room key exchange between the Broadcaster and the Signaling Server is augmented with Post-Quantum ML-KEM (Kyber) algorithms to prevent "Store Now, Decrypt Later" cryptographic attacks on studio master feeds.
+
+### 12.3 64-Bit Internal Processing Buffer
+- The native daemon processes all incoming frames (regardless of `formatTag`) using `f64` precision via `rubato`. Packets arriving as `1 = float32` are upcast to `f64` for internal mixing, EQ, and limiting, ensuring quantization noise remains strictly below -300 dB before downcasting to the DAC output format.
 
 

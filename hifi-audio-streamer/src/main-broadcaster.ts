@@ -1,4 +1,4 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import extractorUrl from './audio/PCMExtractorWorklet.ts?worker&url';
 import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
@@ -58,18 +58,20 @@ import { io } from 'socket.io-client';
         // Note on PIN security: PINs passed via ?pin= in query strings or to /api/qr are convenient for local home Wi-Fi pairing.
         // For untrusted LANs or public internet deployments, use TLS (HTTPS/WSS) and consider requiring manual PIN entry to avoid URL leakage in browser history or reverse proxy logs.
         let activeRoomPin = null;
+        let broadcasterToken = null;
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
 
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {
-            if (isStreaming) socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined });
+            if (isStreaming) socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
         });
 
         socket.on('broadcaster-registered', (data) => {
             if (data && data.pin) {
                 activeRoomPin = data.pin;
+                if (data.token) broadcasterToken = data.token;
                 const pinWrap = document.getElementById('pinBadgeWrap');
                 const pinTxt = document.getElementById('activePinText');
                 if (pinWrap && pinTxt) {
@@ -83,7 +85,7 @@ import { io } from 'socket.io-client';
         socket.on('room-expired', (data) => {
             if (isStreaming) {
                 alert(`Room PIN ${data ? data.pin || '' : ''} expired after 10 minutes of inactivity. Re-registering room...`);
-                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined });
+                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
             }
         });
 
@@ -279,19 +281,19 @@ import { io } from 'socket.io-client';
                             </div>
                             <div id="dur-${id}" style="font-size:0.7rem;font-weight:600;background:rgba(255,255,255,0.07);padding:0.2rem 0.55rem;border-radius:20px;color:var(--text2);">${escapeHtml(dur)}</div>
                         </div>
-                        <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(0,0,0,0.3);padding:0.45rem 0.65rem;border-radius:7px;">
-                            <div style="display:flex;align-items:center;gap:0.35rem;">
-                                <div class="dc-state-dot" style="width:6px;height:6px;border-radius:50%;background:#f59e0b;box-shadow:0 0 8px #f59e0b;animation:pulse 1.5s infinite;"></div>
-                                <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">NegotiatingÃ¢â‚¬Â¦</span>
-                            </div>
-                            <div style="display:flex;align-items:center;gap:0.4rem;">
-                                <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)</span>
-                                <button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>
-                            </div>
-                        </div>
-                        <div id="netstats-${escapeHtml(id)}" style="font-size:0.68rem;color:var(--cyan);font-family:monospace;background:rgba(255,255,255,0.02);padding:0.35rem 0.65rem;border-radius:6px;border:1px solid rgba(34,211,238,0.15);">
-                            ${info.netStats ? `RTT: ${info.netStats.rtt || 0}ms | Jitter: ${info.netStats.jitter || 0}ms | Loss: ${Math.round((info.netStats.burstLossRate || 0) * 100)}%` : 'Waiting for network telemetry...'}
-                        </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(0,0,0,0.3);padding:0.45rem 0.65rem;border-radius:7px;">
+                              <div style="display:flex;align-items:center;gap:0.35rem;">
+                                  <div class="dc-state-dot" style="width:6px;height:6px;border-radius:50%;background:${info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};box-shadow:0 0 8px ${info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};${info.sessionId === 'native-android' ? '' : 'animation:pulse 1.5s infinite;'}"></div>
+                                  <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">${info.sessionId === 'native-android' ? 'Native WebSocket Bypass' : 'Negotiating...'}</span>
+                              </div>
+                              <div style="display:flex;align-items:center;gap:0.4rem;">
+                                  <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)</span>
+                                  <button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>
+                              </div>
+                          </div>
+                          <div id="netstats-${escapeHtml(id)}" style="font-size:0.68rem;color:var(--cyan);font-family:monospace;background:rgba(255,255,255,0.02);padding:0.35rem 0.65rem;border-radius:6px;border:1px solid rgba(34,211,238,0.15);">
+                              ${info.sessionId === 'native-android' ? 'OS Hardware Network Polling (N/A)' : (info.netStats ? `RTT: ${info.netStats.rtt || 0}ms | Jitter: ${info.netStats.jitter || 0}ms | Loss: ${Math.round((info.netStats.burstLossRate || 0) * 100)}%` : 'Waiting for network telemetry...')}
+                          </div>
                         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.55rem;background:rgba(255,255,255,0.03);padding:0.55rem 0.65rem;border-radius:7px;border:1px solid rgba(255,255,255,0.05);">
                             <div style="display:flex;align-items:center;gap:0.35rem;width:100%;">
                                 <span style="font-size:0.68rem;color:var(--text3);">Trim:</span>
@@ -324,8 +326,8 @@ import { io } from 'socket.io-client';
         function kickListener(viewerId) {
             const info = listenerRegistry.get(viewerId);
             if (confirm(`Disconnect device (${info?.ip || viewerId})?`)) {
-                socket.emit('kick-viewer', { viewerId });
-                cleanupPeerRTC(viewerId); // P7: was cleanupPeer (undefined) Ã¢â‚¬â€ correct name is cleanupPeerRTC
+                socket.emit('kick-viewer', { viewerId, token: broadcasterToken });
+                cleanupPeerRTC(viewerId);
                 listenerRegistry.delete(viewerId);
                 renderListenerMap();
             }
@@ -333,13 +335,13 @@ import { io } from 'socket.io-client';
 
         function sendDspOverride(viewerId, gainDb, profile) {
             const linearGain = Math.pow(10, (gainDb || 0) / 20);
-            socket.emit('dsp-override', { receiverId: viewerId, gain: linearGain, profile: profile || 'auto' });
+            socket.emit('dsp-override', { receiverId: viewerId, gain: linearGain, profile: profile || 'auto', token: broadcasterToken });
         }
 
         function disconnectAllListeners() {
             if (listenerRegistry.size === 0) return;
             if (confirm(`Disconnect all ${listenerRegistry.size} devices?`)) {
-                for (const [id] of listenerRegistry) { socket.emit('kick-viewer', { viewerId: id }); cleanupPeerRTC(id); }
+                for (const [id] of listenerRegistry) { socket.emit('kick-viewer', { viewerId: id, token: broadcasterToken }); cleanupPeerRTC(id); }
                 listenerRegistry.clear();
                 renderListenerMap();
             }
@@ -350,10 +352,10 @@ import { io } from 'socket.io-client';
             renderListenerMap();
             if (!isStreaming) return;
             // A fresh viewer-joined for a viewerId we already have means the receiver tore down
-            // and rejoined on the SAME signaling socket (e.g. manual disconnect Ã¢â€ â€™ reconnect, which
+            // and rejoined on the SAME signaling socket (e.g. manual disconnect â†’ reconnect, which
             // never drops the socket, so socket.id / viewerId is unchanged). The old peer's
             // DataChannel can still read 'open' for several seconds because WebRTC/DTLS teardown
-            // lags Ã¢â‚¬â€ the previous `if (open) return` early-out trusted that stale state and never
+            // lags â€” the previous `if (open) return` early-out trusted that stale state and never
             // rebuilt, leaving the receiver stuck on "waiting for audio stream". Always tear down
             // any existing peer first (same discipline as viewer-reconnected below), then rebuild.
             if (peerConnections.has(viewerId) || dataChannels.has(viewerId)) {
@@ -382,9 +384,10 @@ import { io } from 'socket.io-client';
             if (peerConnections.has(viewerId)) {
                 const pc = peerConnections.get(viewerId);
                 try {
-                    const offer = await pc.createOffer({ iceRestart: true });
+                    let offer = await pc.createOffer({ iceRestart: true });
+                    offer.sdp = forceAudiophileOpus(offer.sdp);
                     await pc.setLocalDescription(offer);
-                    socket.emit('broadcaster-offer', { target: viewerId, offer });
+                    socket.emit('broadcaster-offer', { target: viewerId, offer, token: broadcasterToken });
                 } catch (e) {
                     console.error('[ICE] viewer-reconnect-request renegotiation failed:', e);
                     setupPeerForViewer(viewerId);
@@ -437,7 +440,15 @@ import { io } from 'socket.io-client';
         });
 
         async function setupPeerForViewer(viewerId) {
-            if (peerConnections.has(viewerId)) cleanupPeerRTC(viewerId);
+            const info = listenerRegistry.get(viewerId);
+            if (info && info.sessionId === 'native-android') {
+                if (!fallbackViewerIds.includes(viewerId)) {
+                    fallbackViewerIds.push(viewerId);
+                }
+                return; // Native Android apps do not use WebRTC, rely purely on targeted websocket chunks
+            }
+
+            if (peerConnections.has(viewerId)) { cleanupPeerRTC(viewerId); }
             const pc = new RTCPeerConnection(rtcConfig);
             peerConnections.set(viewerId, pc);
             const dc = pc.createDataChannel('lossless-audio', {
@@ -466,11 +477,12 @@ import { io } from 'socket.io-client';
             };
             dataChannels.set(viewerId, dc);
             setupWebTransportForViewer(viewerId, listenerRegistry.get(viewerId)?.sessionId);
-            pc.onicecandidate = (event) => { if (event.candidate) socket.emit('ice-candidate', { target: viewerId, candidate: event.candidate }); };
+            pc.onicecandidate = (event) => { if (event.candidate) socket.emit('ice-candidate', { target: viewerId, candidate: event.candidate, token: broadcasterToken }); };
             pc.onconnectionstatechange = () => { if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) cleanupPeerRTC(viewerId); };
-            const offer = await pc.createOffer();
+            let offer = await pc.createOffer();
+            offer.sdp = forceAudiophileOpus(offer.sdp);
             await pc.setLocalDescription(offer);
-            socket.emit('broadcaster-offer', { target: viewerId, offer });
+            socket.emit('broadcaster-offer', { target: viewerId, offer, token: broadcasterToken });
         }
 
         async function setupWebTransportForViewer(viewerId, sessionId) {
@@ -509,8 +521,8 @@ import { io } from 'socket.io-client';
                 info.netStats = data;
                 const statsEl = document.getElementById(`netstats-${data.viewerId}`);
                 if (statsEl) {
-                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` | Ã°Å¸â€ºÂ¡Ã¯Â¸Â Dedup: ${data.hitlessDedup}` : '';
-                    statsEl.innerHTML = `RTT: ${data.rtt || 0}ms | Jitter: ${data.jitter || 0}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${hitlessTxt}`;
+                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` | 🔄 Dedup: ${escapeHtml(String(data.hitlessDedup))}` : '';
+                    statsEl.innerHTML = `RTT: ${escapeHtml(String(data.rtt || 0))}ms | Jitter: ${escapeHtml(String(data.jitter || 0))}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${hitlessTxt}`;
                 }
             }
             if (extractorNode && extractorNode.port) {
@@ -537,9 +549,10 @@ import { io } from 'socket.io-client';
             const pc = peerConnections.get(sender);
             try {
                 console.log(`[ICE] Received restart request from viewer ${sender}. Initiating iceRestart offer...`);
-                const offer = await pc.createOffer({ iceRestart: true });
+                let offer = await pc.createOffer({ iceRestart: true });
+                offer.sdp = forceAudiophileOpus(offer.sdp);
                 await pc.setLocalDescription(offer);
-                socket.emit('broadcaster-offer', { target: sender, offer });
+                socket.emit('broadcaster-offer', { target: sender, offer, token: broadcasterToken });
             } catch (e) {
                 console.error('[ICE] Restart negotiation failed:', e);
                 setupPeerForViewer(sender);
@@ -555,6 +568,25 @@ import { io } from 'socket.io-client';
             console.error(`[Role Error] ${message}`);
             const st = document.getElementById('statusText'); if (st) st.textContent = `Role Error: ${message}`;
         });
+
+        /**
+         * Tier 4 Fallback: Audiophile SDP Injection
+         * Forces WebRTC to stream Opus at max 510kbps, stereo, CBR with FEC enabled.
+         */
+        function forceAudiophileOpus(sdp) {
+            if (!sdp) return sdp;
+            // Find the Opus payload type
+            const rtpMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
+            if (!rtpMatch) return sdp;
+            const pt = rtpMatch[1];
+            // Replace or append fmtp parameters for this payload type
+            const fmtpRegex = new RegExp(`a=fmtp:${pt}\\s+(.*)`);
+            if (fmtpRegex.test(sdp)) {
+                return sdp.replace(fmtpRegex, `a=fmtp:${pt} stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;useinbandfec=1`);
+            } else {
+                return sdp + `\r\na=fmtp:${pt} stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;useinbandfec=1\r\n`;
+            }
+        }
 
         function updateListenersMetric() {
             const count = listenerRegistry.size;
@@ -580,9 +612,9 @@ import { io } from 'socket.io-client';
                     'transition:opacity 0.4s ease;opacity:0;';
                 document.body.appendChild(el);
             }
-            el.innerHTML = `Ã¢Å¡Â Ã¯Â¸Â <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
+            el.innerHTML = `â ï¸ <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
                 `${fmt(requestedHz)}, so capture is running at <strong>${fmt(achievedHz)}</strong>. ` +
-                `This is a hardware/browser limit, not a bug Ã¢â‚¬â€ audio is still bit-perfect at the delivered rate.`;
+                `This is a hardware/browser limit, not a bug â audio is still bit-perfect at the delivered rate.`;
             clearTimeout(el._hideTimer);
             requestAnimationFrame(() => { el.style.opacity = '1'; });
             el._hideTimer = setTimeout(() => {
@@ -607,7 +639,7 @@ import { io } from 'socket.io-client';
                 let requestedSampleRate = null;   // what the user asked for (null = OS-native / no preference)
                 // Descending ladder of high-res rates to probe. The browser either throws
                 // NotSupportedError for an unavailable rate or clamps AudioContext.sampleRate to
-                // a different value Ã¢â‚¬â€ so we check the ACHIEVED rate, not just that construction
+                // a different value â so we check the ACHIEVED rate, not just that construction
                 // succeeded, and step down one rung at a time instead of jumping straight to 192k.
                 const RATE_LADDER = [768000, 384000, 192000, 96000, 48000];
                 let rateCandidates = null;
@@ -627,7 +659,7 @@ import { io } from 'socket.io-client';
                             const achieved = testCtx.sampleRate;
                             await testCtx.close();
                             if (achieved) { resolvedSampleRate = achieved; break; }
-                        } catch (e) { /* rate unsupported Ã¢â‚¬â€ try the next lower rung */ }
+                        } catch (e) { /* rate unsupported â try the next lower rung */ }
                     }
                 }
 
@@ -654,25 +686,25 @@ import { io } from 'socket.io-client';
 
                 // Auto-match the SOURCE: on an auto mode, read the captured track's real
                 // sample rate/channels and lock the AudioContext to it so there's no hidden
-                // OS-mixer resample. The user never has to pick a rate Ã¢â‚¬â€ we adopt the source's.
+                // OS-mixer resample. The user never has to pick a rate â we adopt the source's.
                 let sourceTrackRate = null;
                 try {
                     const at = mediaStream.getAudioTracks()[0];
                     const settings = at && at.getSettings ? at.getSettings() : null;
                     if (settings && settings.sampleRate) sourceTrackRate = settings.sampleRate;
-                } catch (e) { /* getSettings unsupported Ã¢â‚¬â€ fall back to negotiated rate */ }
+                } catch (e) { /* getSettings unsupported â fall back to negotiated rate */ }
 
                 const ctxOptions = { latencyHint: 0 };
                 if (resolvedSampleRate) {
                     ctxOptions.sampleRate = resolvedSampleRate;
                 } else if ((sampleRateMode === 'native' || sampleRateMode === 'auto') && sourceTrackRate) {
-                    // No explicit rate picked Ã¢â€ â€™ follow the source track's own rate.
+                    // No explicit rate picked â follow the source track's own rate.
                     ctxOptions.sampleRate = sourceTrackRate;
                 }
                 try {
                     audioCtx = new AudioContext(ctxOptions);
                 } catch (e) {
-                    // Browser rejected the exact rate Ã¢â‚¬â€ retry letting it negotiate its default.
+                    // Browser rejected the exact rate â retry letting it negotiate its default.
                     audioCtx = new AudioContext({ latencyHint: 0 });
                 }
 
@@ -724,7 +756,7 @@ import { io } from 'socket.io-client';
                     if (!isStreaming) return;
                     if (isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
                     if (!packet || !(packet instanceof ArrayBuffer)) return;
-                    // B2: Only send if there are listeners â€” skip pointless empty broadcast
+                    // B2: Only send if there are listeners â skip pointless empty broadcast
                     if (listenerRegistry.size === 0) {
                         totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
                         return;
@@ -757,10 +789,10 @@ import { io } from 'socket.io-client';
                         const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
                         if (sentViaPrimary && isHitlessRedundancyActive) {
                             if (isSocketReady) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'B' });
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'B', token: broadcasterToken });
                             }
                             if (!wtWriter && isSocketReady) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'C' });
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'C', token: broadcasterToken });
                             }
                         }
                     }
@@ -768,7 +800,7 @@ import { io } from 'socket.io-client';
                         const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
                         if (isSocketReady) {
                             for (const viewerId of fallbackViewerIds) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet });
+                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, token: broadcasterToken });
                             }
                         }
                     }
@@ -801,14 +833,15 @@ import { io } from 'socket.io-client';
 
                 // Surface a non-blocking notice when the achieved rate differs from what the user
                 // requested (browser/OS rejected or clamped the high-res rate). Without this the
-                // downgrade was silent â€” the real rate only showed up buried in the format label.
+                // downgrade was silent â the real rate only showed up buried in the format label.
                 if (requestedSampleRate && audioCtx.sampleRate !== requestedSampleRate) {
                     showSampleRateNotice(requestedSampleRate, audioCtx.sampleRate);
                 }
 
                 // Unconditionally register; server will sync current active receivers via 'viewer-joined'
                 if (socket.disconnected) socket.connect();
-                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined });
+                console.log('Connecting signaling socket...');
+                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
                 for (const viewerId of listenerRegistry.keys()) {
                     setupPeerForViewer(viewerId);
                 }

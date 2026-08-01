@@ -1,0 +1,586 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/card_white">
+
+    <!--
+        content_container: fills all space between top and wave deck.
+        Each page (player, metrics, logs, guide) lives here as a full-size child.
+    -->
+    <FrameLayout
+        android:id="@+id/content_container"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toTopOf="@id/wave_deck_container">
+
+        <!-- ═══════════════════════════════════════════════════════════ -->
+        <!-- PAGE 1: Player — ConstraintLayout so album card fills space -->
+        <!-- ═══════════════════════════════════════════════════════════ -->
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:id="@+id/page_player"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="visible">
+
+            <!-- Status bar spacer -->
+            <View
+                android:id="@+id/status_bar_spacer"
+                android:layout_width="0dp"
+                android:layout_height="28dp"
+                app:layout_constraintTop_toTopOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintEnd_toEndOf="parent" />
+
+            <!--
+                Top row: overlapping artist emoji circles on the LEFT,
+                "My HiFi" label on the RIGHT — exact reference layout.
+            -->
+            <LinearLayout
+                android:id="@+id/artist_top_row"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingHorizontal="16dp"
+                android:paddingBottom="10dp"
+                app:layout_constraintTop_toBottomOf="@id/status_bar_spacer"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintEnd_toEndOf="parent">
+
+                <!-- Artist avatar 1 — yellow -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    app:cardBackgroundColor="#F5D77F"
+                    app:cardCornerRadius="20dp"
+                    app:cardElevation="2dp"
+                    app:strokeWidth="2dp"
+                    app:strokeColor="@color/card_white">
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:text="🎵"
+                        android:textSize="18sp"
+                        android:gravity="center" />
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Artist avatar 2 — dark, overlapping -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    app:cardBackgroundColor="#2D2821"
+                    app:cardCornerRadius="20dp"
+                    app:cardElevation="2dp"
+                    app:strokeWidth="2dp"
+                    app:strokeColor="@color/card_white"
+                    android:layout_marginStart="-10dp">
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:text="🎤"
+                        android:textSize="18sp"
+                        android:gravity="center" />
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Artist avatar 3 — cyan, overlapping -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    app:cardBackgroundColor="#06B6D4"
+                    app:cardCornerRadius="20dp"
+                    app:cardElevation="2dp"
+                    app:strokeWidth="2dp"
+                    app:strokeColor="@color/card_white"
+                    android:layout_marginStart="-10dp">
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:text="🎧"
+                        android:textSize="18sp"
+                        android:gravity="center" />
+                </com.google.android.material.card.MaterialCardView>
+
+                <View android:layout_width="0dp" android:layout_height="0dp" android:layout_weight="1" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="My HiFi"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp"
+                    android:fontFamily="sans-serif-medium" />
+
+            </LinearLayout>
+
+            <!--
+                Track info block at bottom — constrained to parent bottom.
+                Title + subtitle + status text + invisible inputs.
+            -->
+            <LinearLayout
+                android:id="@+id/track_info_block"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="20dp"
+                android:paddingBottom="12dp"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintEnd_toEndOf="parent">
+
+                <!-- Shuffle + repeat controls row -->
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:layout_marginBottom="4dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="⇌"
+                        android:textColor="@color/text_muted"
+                        android:textSize="18sp"
+                        android:padding="6dp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="↺"
+                        android:textColor="@color/text_muted"
+                        android:textSize="18sp"
+                        android:padding="6dp"
+                        android:layout_marginStart="4dp" />
+                </LinearLayout>
+
+                <!-- Track title row: name + "My" -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="HiFi Live Broadcast"
+                            android:textColor="@color/text_dark"
+                            android:textSize="24sp"
+                            android:fontFamily="sans-serif-black"
+                            android:lineSpacingMultiplier="0.9" />
+
+                        <TextView
+                            android:id="@+id/stream_subtitle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Bit-Perfect PCM Audio Engine"
+                            android:textColor="@color/text_muted"
+                            android:textSize="13sp"
+                            android:layout_marginTop="1dp" />
+
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="My"
+                        android:textColor="@color/text_muted"
+                        android:textSize="14sp" />
+
+                </LinearLayout>
+
+                <!-- Status text -->
+                <TextView
+                    android:id="@+id/status_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Disconnected • Tap Play"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp"
+                    android:textStyle="bold"
+                    android:layout_marginTop="6dp" />
+
+                <!-- Hidden connection inputs (used by MainActivity.java) -->
+                <EditText
+                    android:id="@+id/ip_input"
+                    android:layout_width="1dp"
+                    android:layout_height="1dp"
+                    android:visibility="invisible"
+                    android:inputType="textUri" />
+
+                <EditText
+                    android:id="@+id/pin_input"
+                    android:layout_width="1dp"
+                    android:layout_height="1dp"
+                    android:visibility="invisible"
+                    android:inputType="number"
+                    android:maxLength="6" />
+
+                <!-- Hidden status badge (toggled by code) -->
+                <TextView
+                    android:id="@+id/waveform_status"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="LOSSLESS STREAM"
+                    android:textColor="@color/text_dark"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+            </LinearLayout>
+
+            <!--
+                Vertical left tabs — FIXED 36dp width, rotated -90° as one row.
+                The horizontal row of labels, rotated, sits along the left edge.
+            -->
+            <!-- Left indicator bar -->
+            <LinearLayout
+                android:id="@+id/left_tabs_col"
+                android:layout_width="28dp"
+                android:layout_height="0dp"
+                android:orientation="vertical"
+                android:gravity="center_horizontal"
+                app:layout_constraintTop_toBottomOf="@id/artist_top_row"
+                app:layout_constraintBottom_toTopOf="@id/track_info_block"
+                app:layout_constraintStart_toStartOf="parent"
+                android:layout_marginStart="4dp">
+
+                <View
+                    android:layout_width="3dp"
+                    android:layout_height="40dp"
+                    android:background="@drawable/bg_pill_badge" />
+
+            </LinearLayout>
+
+            <!-- Sleek Dark Studio Album & Visualizer Deck -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/album_card_main"
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="16dp"
+                android:layout_marginTop="2dp"
+                android:layout_marginBottom="4dp"
+                app:layout_constraintTop_toBottomOf="@id/artist_top_row"
+                app:layout_constraintBottom_toTopOf="@id/track_info_block"
+                app:layout_constraintStart_toEndOf="@id/left_tabs_col"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:cardBackgroundColor="@color/surface_card"
+                app:cardCornerRadius="24dp"
+                app:cardElevation="6dp"
+                app:strokeWidth="1dp"
+                app:strokeColor="@color/divider">
+
+                <FrameLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent">
+
+                    <!-- Centered Studio Vinyl Core Disc -->
+                    <FrameLayout
+                        android:layout_width="160dp"
+                        android:layout_height="160dp"
+                        android:layout_gravity="center">
+
+                        <!-- Vinyl Outer Ring -->
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:background="@drawable/bg_vinyl_circle" />
+
+                        <!-- Cyan Label Ring -->
+                        <View
+                            android:layout_width="54dp"
+                            android:layout_height="54dp"
+                            android:layout_gravity="center"
+                            android:background="@drawable/bg_vinyl_center" />
+
+                        <!-- Center Spindle -->
+                        <View
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_gravity="center"
+                            android:background="@drawable/bg_vinyl_circle" />
+                    </FrameLayout>
+
+                    <!-- Format badge chip — bottom-left -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="bottom"
+                        android:orientation="horizontal"
+                        android:gravity="center_vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:id="@+id/format_badge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="32-Bit Float • 48kHz • WASM DSP"
+                            android:textColor="@color/accent_cyan"
+                            android:textSize="11sp"
+                            android:textStyle="bold"
+                            android:background="@drawable/bg_pill_badge"
+                            android:paddingHorizontal="12dp"
+                            android:paddingVertical="6dp" />
+                    </LinearLayout>
+
+                </FrameLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+        </androidx.constraintlayout.widget.ConstraintLayout>
+
+        <!-- ════════════════════════════════ -->
+        <!-- PAGE 2: Studio Master / Metrics  -->
+        <!-- ════════════════════════════════ -->
+        <ScrollView
+            android:id="@+id/page_metrics"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone"
+            android:fillViewport="true">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingHorizontal="24dp"
+                android:paddingTop="28dp"
+                android:paddingBottom="28dp">
+
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Studio Master" android:textColor="@color/text_dark" android:textSize="26sp" android:fontFamily="sans-serif-black" android:layout_marginBottom="4dp" />
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Audio Engine Controls" android:textColor="@color/text_muted" android:textSize="13sp" android:layout_marginBottom="20dp" />
+
+                <!-- Stereo Balance -->
+                <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="16dp" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="20dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+                        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:layout_marginBottom="8dp">
+                            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="STEREO BALANCE" android:textColor="@color/text_dark" android:textSize="12sp" android:textStyle="bold" />
+                            <TextView android:id="@+id/balance_text" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="CENTER" android:textColor="@color/accent_cyan" android:textSize="12sp" android:textStyle="bold" android:fontFamily="monospace" />
+                        </LinearLayout>
+                        <SeekBar android:id="@+id/balance_slider" android:layout_width="match_parent" android:layout_height="wrap_content" android:max="20" android:progress="10" android:progressTint="@color/accent_cyan" android:thumbTint="@color/accent_cyan" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Gain Trim -->
+                <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="16dp" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="20dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+                        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:layout_marginBottom="8dp">
+                            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="GAIN TRIM" android:textColor="@color/text_dark" android:textSize="12sp" android:textStyle="bold" />
+                            <TextView android:id="@+id/trim_text" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="0.0 dB" android:textColor="@color/accent_yellow_dark" android:textSize="12sp" android:textStyle="bold" android:fontFamily="monospace" />
+                        </LinearLayout>
+                        <SeekBar android:id="@+id/trim_slider" android:layout_width="match_parent" android:layout_height="wrap_content" android:max="18" android:progress="12" android:progressTint="@color/accent_yellow_dark" android:thumbTint="@color/accent_yellow_dark" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Mute Button -->
+                <com.google.android.material.button.MaterialButton android:id="@+id/mute_btn" android:layout_width="match_parent" android:layout_height="52dp" android:text="🔊  MUTE STREAM" android:textColor="@color/text_dark" android:textSize="13sp" android:layout_marginBottom="20dp" app:cornerRadius="16dp" app:backgroundTint="@color/bg_cream" app:strokeColor="@color/divider" app:strokeWidth="1dp" />
+
+                <!-- Stats 2x2 grid -->
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:weightSum="2" android:layout_marginBottom="12dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:background="@drawable/bg_pill_light" android:padding="16dp" android:layout_marginEnd="6dp">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="BIT DEPTH" android:textColor="@color/text_muted" android:textSize="9sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/bit_depth_val" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="32-Bit Float" android:textColor="@color/text_dark" android:textSize="14sp" android:textStyle="bold" android:fontFamily="monospace" android:layout_marginTop="2dp" />
+                    </LinearLayout>
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:background="@drawable/bg_pill_light" android:padding="16dp" android:layout_marginStart="6dp">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="BUFFER LATENCY" android:textColor="@color/text_muted" android:textSize="9sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/latency_val" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="11.6 ms" android:textColor="@color/accent_cyan" android:textSize="14sp" android:textStyle="bold" android:fontFamily="monospace" android:layout_marginTop="2dp" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:weightSum="2">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:background="@drawable/bg_pill_light" android:padding="16dp" android:layout_marginEnd="6dp">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="BITRATE" android:textColor="@color/text_muted" android:textSize="9sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/bitrate_val" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="6246 kbps" android:textColor="@color/text_dark" android:textSize="14sp" android:textStyle="bold" android:fontFamily="monospace" android:layout_marginTop="2dp" />
+                    </LinearLayout>
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:background="@drawable/bg_pill_light" android:padding="16dp" android:layout_marginStart="6dp">
+                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="SYNC LOCK" android:textColor="@color/text_muted" android:textSize="9sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/sync_val" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="100% PQS" android:textColor="@color/status_green" android:textSize="14sp" android:textStyle="bold" android:fontFamily="monospace" android:layout_marginTop="2dp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+            </LinearLayout>
+        </ScrollView>
+
+        <!-- ═══════════════ -->
+        <!-- PAGE 3: Logs   -->
+        <!-- ═══════════════ -->
+        <LinearLayout
+            android:id="@+id/page_logs"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone"
+            android:paddingHorizontal="24dp"
+            android:paddingTop="28dp"
+            android:paddingBottom="16dp">
+
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Event Logs" android:textColor="@color/text_dark" android:textSize="26sp" android:fontFamily="sans-serif-black" android:layout_marginBottom="4dp" />
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Real-time system events" android:textColor="@color/text_muted" android:textSize="13sp" android:layout_marginBottom="16dp" />
+
+            <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="match_parent" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="20dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                <ScrollView android:id="@+id/log_scroll_view" android:layout_width="match_parent" android:layout_height="match_parent" android:padding="16dp">
+                    <TextView android:id="@+id/log_console" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="[System] Log console initialized.\n" android:textColor="@color/text_dark" android:textSize="12sp" android:fontFamily="monospace" android:lineSpacingExtra="4dp" />
+                </ScrollView>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
+
+        <!-- ══════════════════ -->
+        <!-- PAGE 4: Guide      -->
+        <!-- ══════════════════ -->
+        <ScrollView
+            android:id="@+id/page_instructions"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone"
+            android:fillViewport="true">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingHorizontal="24dp" android:paddingTop="28dp" android:paddingBottom="28dp">
+
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Setup Guide" android:textColor="@color/text_dark" android:textSize="26sp" android:fontFamily="sans-serif-black" android:layout_marginBottom="4dp" />
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Connect in 3 simple steps" android:textColor="@color/text_muted" android:textSize="13sp" android:layout_marginBottom="20dp" />
+
+                <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="18dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="18dp" android:gravity="center_vertical">
+                        <TextView android:layout_width="36dp" android:layout_height="36dp" android:text="1" android:textColor="@color/card_white" android:textSize="16sp" android:textStyle="bold" android:gravity="center" android:background="@drawable/bg_step_circle" android:layout_marginEnd="16dp" />
+                        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Start PC Broadcaster" android:textColor="@color/text_dark" android:textSize="14sp" android:textStyle="bold" />
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Run start-hifi-v2.ps1 to boot the Rust audio server." android:textColor="@color/text_muted" android:textSize="12sp" android:layout_marginTop="2dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="18dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="18dp" android:gravity="center_vertical">
+                        <TextView android:layout_width="36dp" android:layout_height="36dp" android:text="2" android:textColor="@color/card_white" android:textSize="16sp" android:textStyle="bold" android:gravity="center" android:background="@drawable/bg_step_circle" android:layout_marginEnd="16dp" />
+                        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Same Network" android:textColor="@color/text_dark" android:textSize="14sp" android:textStyle="bold" />
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Wi-Fi, Mobile Hotspot, or USB Tethering." android:textColor="@color/text_muted" android:textSize="12sp" android:layout_marginTop="2dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.card.MaterialCardView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="12dp" app:cardBackgroundColor="@color/bg_cream" app:cardCornerRadius="18dp" app:cardElevation="0dp" app:strokeColor="@color/divider" app:strokeWidth="1dp">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="18dp" android:gravity="center_vertical">
+                        <TextView android:layout_width="36dp" android:layout_height="36dp" android:text="3" android:textColor="@color/card_white" android:textSize="16sp" android:textStyle="bold" android:gravity="center" android:background="@drawable/bg_step_circle" android:layout_marginEnd="16dp" />
+                        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Press Play &amp; Stream" android:textColor="@color/text_dark" android:textSize="14sp" android:textStyle="bold" />
+                            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Tap ▶ in the bottom player deck to begin receiving audio." android:textColor="@color/text_muted" android:textSize="12sp" android:layout_marginTop="2dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+            </LinearLayout>
+        </ScrollView>
+
+    </FrameLayout>
+
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- WAVE PLAYER DECK — organic yellow wave with waveform + controls    -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <RelativeLayout
+        android:id="@+id/wave_deck_container"
+        android:layout_width="match_parent"
+        android:layout_height="96dp"
+        android:background="@drawable/bg_wave_yellow_vector"
+        app:layout_constraintBottom_toTopOf="@id/bottom_navigation">
+
+        <!-- Vertical timer (rotated -90°) on far left -->
+        <TextView
+            android:id="@+id/stream_timer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="00:00"
+            android:textColor="@color/text_dark"
+            android:textSize="10sp"
+            android:fontFamily="monospace"
+            android:textStyle="bold"
+            android:rotation="-90"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
+            android:layout_marginStart="6dp" />
+
+        <!-- Waveform bars in the middle of the wave deck -->
+        <com.example.hifireceive.DualWaveformView
+            android:id="@+id/dual_waveform_view"
+            android:layout_width="160dp"
+            android:layout_height="44dp"
+            android:layout_toEndOf="@id/stream_timer"
+            android:layout_centerVertical="true"
+            android:layout_marginStart="2dp" />
+
+        <!-- Playback controls: Prev · big circle Play/Pause · Next -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layout_alignParentEnd="true"
+            android:layout_centerVertical="true"
+            android:layout_marginEnd="12dp">
+
+            <TextView
+                android:id="@+id/prev_btn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="⏮"
+                android:textColor="@color/text_dark"
+                android:textSize="17sp"
+                android:padding="8dp" />
+
+            <!-- White floating circular play/pause button -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/connect_btn"
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                app:cardBackgroundColor="@color/card_white"
+                app:cardCornerRadius="28dp"
+                app:cardElevation="8dp"
+                app:strokeWidth="0dp">
+                <TextView
+                    android:id="@+id/connect_btn_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:text="▶"
+                    android:textColor="@color/text_dark"
+                    android:textSize="22sp"
+                    android:textStyle="bold"
+                    android:gravity="center"
+                    android:paddingStart="3dp" />
+            </com.google.android.material.card.MaterialCardView>
+
+            <TextView
+                android:id="@+id/next_btn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="⏭"
+                android:textColor="@color/text_dark"
+                android:textSize="17sp"
+                android:padding="8dp" />
+
+        </LinearLayout>
+
+    </RelativeLayout>
+
+    <!-- ═══════════════════════════════════════════════ -->
+    <!-- DARK ESPRESSO BOTTOM NAVIGATION BAR             -->
+    <!-- ═══════════════════════════════════════════════ -->
+    <com.google.android.material.bottomnavigation.BottomNavigationView
+        android:id="@+id/bottom_navigation"
+        android:layout_width="match_parent"
+        android:layout_height="58dp"
+        android:background="@drawable/bg_nav_espresso"
+        app:elevation="16dp"
+        app:labelVisibilityMode="unlabeled"
+        app:itemIconTint="@color/card_white"
+        app:menu="@menu/bottom_nav_menu"
+        app:layout_constraintBottom_toBottomOf="parent" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>

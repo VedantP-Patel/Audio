@@ -1,6 +1,6 @@
 [package]
 name = "dsp-kernel"
-version = "7.0.0"
+version = "8.0.0"
 edition = "2024"
 description = "High-Fidelity Wasm SIMD Audio DSP Kernel for HiFi Audiophile & Esports Real-Time Streamer"
 
@@ -22,3 +22,4 @@ lto = true
 opt-level = 3
 codegen-units = 1
 panic = "abort"
+
