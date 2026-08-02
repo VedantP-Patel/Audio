@@ -581,7 +581,7 @@ fn parse_audio_packet(packet: &[u8], format: AudioFormat, ring: &AudioRingBuffer
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngine(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNative(
     mut env: JNIEnv,
     _class: JClass,
     ip: JString,
@@ -743,7 +743,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngine(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngine(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngineNative(
     _env: JNIEnv, _class: JClass, handle: jlong,
 ) {
     if handle != 0 {
@@ -780,7 +780,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngine(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolume(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolumeNative(
     _env: JNIEnv, _class: JClass, handle: jlong, volume: jfloat,
 ) {
     // C6 FIX: Volume is now written atomically via PendingDspParams, not via Mutex.
@@ -794,7 +794,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolume(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGains(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative(
     env: JNIEnv, _class: JClass, handle: jlong, gains_array: JFloatArray, enabled: jboolean,
 ) {
     // C6 FIX: EQ changes go through PendingDspParams — applied at next callback block start.
@@ -827,7 +827,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGains(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEnabled(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEnabledNative(
     _env: JNIEnv, _class: JClass, handle: jlong, enabled: jboolean,
 ) {
     if handle != 0 {
@@ -849,7 +849,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEn
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNormalizerEnabled(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNormalizerEnabledNative(
     _env: JNIEnv, _class: JClass, handle: jlong, enabled: jboolean,
 ) {
     if handle != 0 {
@@ -884,7 +884,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setMinBufferFram
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActive(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActiveNative(
     _env: JNIEnv, _class: JClass, handle: jlong,
 ) -> jboolean {
     if handle != 0 {
@@ -898,7 +898,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActive(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getConnectionState(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getConnectionStateNative(
     _env: JNIEnv, _class: JClass, handle: jlong,
 ) -> jint {
     if handle != 0 {
@@ -912,7 +912,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getConnectionSta
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerData(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerDataNative(
     _env: JNIEnv, _class: JClass, handle: jlong,
 ) -> jfloat {
     if handle != 0 {
@@ -926,7 +926,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerDat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumData(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumDataNative(
     env: JNIEnv, _class: JClass, handle: jlong, output: JFloatArray,
 ) {
     if handle != 0 {
@@ -944,7 +944,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumDa
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStats(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNative(
     env: JNIEnv, _class: JClass, handle: jlong, output: JFloatArray,
 ) {
     if handle != 0 {
@@ -970,7 +970,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStats(
 /// Returns the sender IP as a String, or an empty string on timeout/failure.
 /// Called from Kotlin in a background coroutine with a UI progress spinner.
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcasterIp(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcasterIpNative(
     env: JNIEnv, _class: JClass,
 ) -> jni::sys::jstring {
     use std::net::{TcpStream, UdpSocket};

@@ -195,7 +195,7 @@ fun MainUI(
                 while (isActive) {
                     val line = reader.readLine() ?: break
                     val beforeColon = line.substringBefore(":", "")
-                    val isPidLine = beforeColon.contains("($pidStr)") || beforeColon.contains("($pidStr ")
+                    val isPidLine = Regex("""\(\s*$pidStr\s*\)""").containsMatchIn(beforeColon)
                     if (isPidLine) chunk.add(line)
                     val now = System.currentTimeMillis()
                     if (now - lastUpdate > 250) {
@@ -291,9 +291,8 @@ fun MainUI(
             if (showFullscreen) {
                 FullscreenVisualizer(accentColor, visualizerData, fftSpectrum) { showFullscreen = false }
             } else {
-                Column(Modifier.fillMaxSize()) {
-                    val statusBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-                    Spacer(Modifier.height(statusBarHeight + 6.dp))
+                Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                    Spacer(Modifier.height(6.dp))
 
                     // ── Top Header ───────────────────────────────────────────
                     Row(
