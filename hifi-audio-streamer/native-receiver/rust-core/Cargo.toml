@@ -1,0 +1,23 @@
+[package]
+name = "hifi-receive-core"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "hifi_receive_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21.1"
+# M1 FIX: oboe with shared-stdcxx so c++_shared.so is bundled automatically.
+# All other previously-listed deps (tokio, tokio-tungstenite, futures-util,
+# rubato, rustfft, byteorder, lazy_static) were unused — removed.
+oboe = { version = "0.6.1", features = ["shared-stdcxx"] }
+log = "0.4"
+android_logger = "0.13.3"
+crossbeam-queue = "0.3.11"
+
+[profile.release]
+opt-level = 3
+strip = true
+panic = "abort"

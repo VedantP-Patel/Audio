@@ -1,6 +1,6 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 /**
- * dsp-worker.js â€” Offscreen WebAssembly Worker Pool & 3-Tier Ring Buffer Orchestration
+ * dsp-worker.js — Offscreen WebAssembly Worker Pool & 3-Tier Ring Buffer Orchestration
  *
  * Dedicated background Web Worker that runs Wasm SIMD-128 audio decoding, FEC recovery,
  * hybrid unpacking, and 6-band room acoustic calibration biquads completely off the
@@ -9,7 +9,7 @@
 
 // FIX(C1): This worker previously called WebAssembly.instantiateStreaming() with NO imports
 // object. The dsp-kernel_bg.wasm module requires "__wbindgen_throw",
-// "__wbindgen_init_externref_table", and "__wbindgen_copy_to_typed_array_*" imports â€”
+// "__wbindgen_init_externref_table", and "__wbindgen_copy_to_typed_array_*" imports —
 // without them, WebAssembly.LinkError fires, the catch swallows it silently, wasmInstance
 // stays null, and the entire Wasm decode path is permanently dead.
 // Fix: use dsp-kernel.js's own __wbg_init (default export) / initSync which already
@@ -18,13 +18,19 @@
 // NOTE: If the worker context does not support ES module imports (older Chrome/Firefox),
 // it will log a warning and fall back to the JS ring-write path below.
 
+// H5 FIX: RingBuffer was previously a TOP-LEVEL static import:
+//   import { RingBuffer } from './RingBuffer.js';
+// In classic/Blob worker mode (used when the worker URL is a Blob), top-level ES module
+// imports throw SyntaxError BEFORE any try/catch or onmessage handler is registered.
+// This silently killed the entire worker. Moved to a dynamic import() inside
+// initWasmWorker() where it is properly caught and falls back to the JS path.
+
 let wasmOrchestratorInstance = null; // DspWorkerOrchestrator JS object (from dsp-kernel.js)
 let wasmMemory = null;               // WebAssembly.Memory (from wasm.memory after initSync)
 let sharedPointers = null;
 let sharedPayload = null;
-let ringBuffer: any = null; // RingBuffer instance
+let ringBuffer = null; // RingBuffer instance (loaded dynamically)
 let ringCapacity = 0;
-import { RingBuffer } from './RingBuffer.js';
 
 // FIX(H1): 'init' message can arrive before initWasmWorker() resolves because the fetch
 // + instantiation is async. Queue the pending init message and replay it once Wasm is ready.
@@ -33,6 +39,19 @@ let wasmReady = false;
 
 async function initWasmWorker() {
     try {
+        // H5 FIX: Import RingBuffer dynamically inside the try block so that a
+        // SyntaxError (classic worker mode) is caught here rather than crashing the
+        // entire worker at script parse time.
+        let RingBufferClass = null;
+        try {
+            const rbModule = await import('./RingBuffer.js');
+            RingBufferClass = rbModule.RingBuffer;
+        } catch (_rbErr) {
+            // Classic worker mode — RingBuffer import failed; ring path unavailable.
+            console.warn('[DspWorker] RingBuffer import failed, ring-push path disabled:', _rbErr);
+        }
+        self._RingBufferClass = RingBufferClass;
+
         // FIX(C1): Use the JS glue module's default export (__wbg_init) so the correct
         // import object is automatically assembled and passed to WebAssembly.instantiate.
         const { default: init, DspWorkerOrchestrator, initSync } = await import('./dsp-kernel.js');
@@ -75,12 +94,15 @@ async function initWasmWorker() {
     }
 }
 
-function processInit(data: any, DspWorkerOrchestratorClass?: any) {
-    const OrcClass = DspWorkerOrchestratorClass || (self as any)._DspWorkerOrchestrator;
+function processInit(data, DspWorkerOrchestratorClass) {
+    const OrcClass = DspWorkerOrchestratorClass || (self)._DspWorkerOrchestrator;
+    const RingBufferClass = (self)._RingBufferClass;
     if (data.sharedBuffer) {
         const isHeader64 = data.sharedBuffer.byteLength >= (256 + 1024);
-        ringBuffer = new RingBuffer(data.sharedBuffer, isHeader64);
-        ringCapacity = ringBuffer.ringCapacity;
+        if (RingBufferClass) {
+            ringBuffer = new RingBufferClass(data.sharedBuffer, isHeader64);
+            ringCapacity = ringBuffer.ringCapacity;
+        }
     } else {
         sharedPointers = data.sharedPointers;
         sharedPayload = data.sharedPayload;
@@ -108,13 +130,11 @@ self.onmessage = async function (e) {
         }
         processInit(data);
     } else if (data.type === 'decode-packet') {
-        if (!sharedPointers || !sharedPayload || !ringCapacity) return;
         const packetAb = data.packet;
         if (!packetAb || !packetAb.byteLength) return;
 
         // If Wasm orchestrator is active, decode directly into linear memory and push to ring
         if (wasmMemory && wasmOrchestratorInstance && sharedPointers && sharedPayload) {
-            const len = packetAb.byteLength;
             try {
                 wasmOrchestratorInstance.worker_decode_and_push(
                     new Uint8Array(packetAb),
@@ -128,10 +148,18 @@ self.onmessage = async function (e) {
             return;
         }
 
-        // JS Fallback: Write unparsed raw packet bytes directly into the shared byte ring
+        // L2 FIX: The ringBuffer path was unreachable in the decode-packet branch because
+        // the early-return guard above only checked sharedPointers/sharedPayload, which are
+        // null when the newer SharedArrayBuffer-backed RingBuffer is used. Check ringBuffer
+        // FIRST so RingBuffer.push() is actually called on that code path.
         if (ringBuffer) {
             ringBuffer.push(new Uint8Array(packetAb));
+            return;
         }
+
+        // Legacy shared-pointers fallback (no RingBuffer class available)
+        if (!sharedPointers || !sharedPayload || !ringCapacity) return;
+        // (no further action — Wasm path above handles this; raw bytes are dropped here
+        //  if neither ringBuffer nor Wasm orchestrator is ready yet)
     }
 };
-

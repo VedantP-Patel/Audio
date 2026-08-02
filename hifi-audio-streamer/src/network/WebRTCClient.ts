@@ -51,8 +51,10 @@ export class WebRTCClient {
     }
 
     private handleCandidate(candidate: RTCIceCandidateInit) {
-        if (this.pc) {
-            this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(console.error);
-        }
+        // H8 FIX: A null candidate is the valid end-of-candidates signal (RFC 8838 §9).
+        // Calling addIceCandidate(null) throws in some browsers. Also guard against the
+        // peer connection already being in 'closed' state, which also throws.
+        if (!this.pc || !candidate || this.pc.signalingState === 'closed') return;
+        this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(console.error);
     }
 }

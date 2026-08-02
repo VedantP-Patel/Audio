@@ -21,9 +21,9 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::config::MULTICAST_ADDR;
-use crate::http::{ice_servers_handler, network_info_handler, qr_handler, receivers_handler, status_handler};
 use crate::qos::setup_udp_multicast;
 use crate::signaling::{ws_handler, AppState};
+use crate::http::{discover_handler, ice_servers_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,8 +47,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         receivers: Arc::new(Mutex::new(HashMap::new())),
         rooms: Arc::new(Mutex::new(HashMap::new())),
         udp_socket,
+        native_listeners: Arc::new(Mutex::new(HashMap::new())),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
     };
+
+    // Spawn a background task to listen for UDP HIFI_PING from Android clients.
+    // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
+    if let Some(udp) = &state.udp_socket {
+        let udp_clone = udp.clone();
+        let listeners_clone = state.native_listeners.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match udp_clone.recv_from(&mut buf).await {
+                    Ok((size, src)) => {
+                        if size >= 9 && &buf[0..9] == b"HIFI_PING" {
+                            let mut l = listeners_clone.lock().await;
+                            l.insert(src, std::time::Instant::now());
+                            // We don't want to log every single ping (it sends 1/sec), so only log if it's a new registration
+                            // or it hasn't pinged in 10 seconds.
+                            // Actually, just silently update the timestamp to keep it alive.
+                        }
+                    }
+                    Err(_) => {
+                        // ignore UDP recv errors
+                    }
+                }
+            }
+        });
+        info!("✔ UDP Ping Listener spawned on port 41234 for automatic Android discovery.");
+    }
 
     let coop_header = HeaderName::from_static("cross-origin-opener-policy");
     let coop_val = HeaderValue::from_static("same-origin");
@@ -63,8 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/status", get(status_handler))
         .route("/api/network-info", get(network_info_handler))
         .route("/api/ice-servers", get(ice_servers_handler))
-        .route("/api/receivers", get(receivers_handler))
         .route("/api/qr", get(qr_handler))
+        .route("/api/receivers", get(receivers_handler))
+        .route("/api/discover", get(discover_handler))
+        .route("/api/register_receiver", get(register_receiver_handler))
         .route("/ws", get(ws_handler))
         .route("/socket.io", get(ws_handler))
         .route("/socket.io/", get(ws_handler))

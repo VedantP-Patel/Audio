@@ -4,7 +4,7 @@ import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
-         * Both bundles share the same JS glue Ã¢â‚¬â€ only the internal DSP hot loops differ
+         * Both bundles share the same JS glue — only the internal DSP hot loops differ
          * (dsp-kernel.simd.wasm uses f32x4). Falls back to the universal scalar bundle
          * when the engine rejects the f32x4 validation probe.
          */
@@ -62,6 +62,10 @@ import { io } from 'socket.io-client';
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
+        
+        setInterval(() => {
+            if (socket) socket.emit('client-debug', { msg: "ALIVE", streaming: isStreaming });
+        }, 1000);
 
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {
@@ -84,7 +88,7 @@ import { io } from 'socket.io-client';
 
         socket.on('room-expired', (data) => {
             if (isStreaming) {
-                alert(`Room PIN ${data ? data.pin || '' : ''} expired after 10 minutes of inactivity. Re-registering room...`);
+                console.warn(`Room PIN ${data ? data.pin || '' : ''} expired after 10 minutes of inactivity. Re-registering room...`);
                 socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
             }
         });
@@ -93,7 +97,7 @@ import { io } from 'socket.io-client';
             if (!activeRoomPin) return;
             navigator.clipboard.writeText(activeRoomPin).catch(() => { });
             const orig = el.innerHTML;
-            el.innerHTML = '<span>Ã¢Å“â€¦ Copied PIN!</span>';
+            el.innerHTML = '<span>✅ Copied PIN!</span>';
             setTimeout(() => el.innerHTML = orig, 2000);
         }
 
@@ -172,11 +176,11 @@ import { io } from 'socket.io-client';
             createRipple(cardEl);
         }
 
-        document.getElementById('audioFormat').addEventListener('change', (e) => {
+        document.getElementById('audioFormat')?.addEventListener('change', (e) => {
             if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: e.target.value, sampleRate: audioCtx.sampleRate, profile: document.getElementById('sampleRateMode').value });
             saveBroadcasterPrefs();
         });
-        document.getElementById('sampleRateMode').addEventListener('change', (e) => {
+        document.getElementById('sampleRateMode')?.addEventListener('change', (e) => {
             if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: document.getElementById('audioFormat').value, sampleRate: audioCtx.sampleRate, profile: e.target.value });
             saveBroadcasterPrefs();
         });
@@ -197,7 +201,7 @@ import { io } from 'socket.io-client';
                     const label = device.label || `Audio Input Device ${index + 1}`;
                     const option = document.createElement('option');
                     option.value = device.deviceId;
-                    option.textContent = `Ã°Å¸Å½â„¢Ã¯Â¸Â ${label}`;
+                    option.textContent = `🎙️ ${label}`;
                     audioDeviceSelect.appendChild(option);
                 });
             } catch (err) { console.warn('Could not enumerate audio devices:', err); }
@@ -257,10 +261,10 @@ import { io } from 'socket.io-client';
                 const mins = Math.floor(elapsed / 60);
                 const secs = elapsed % 60;
                 const dur = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-                const ct = info.connType || { icon: 'Ã°Å¸Å’Â', type: 'Network', label: 'NET', color: '#64748b' };
+                const ct = info.connType || { icon: 'Ã°Å¸Å’Â ', type: 'Network', label: 'NET', color: '#64748b' };
                 let qosTier = info.netStats?.tier || 1;
                 let qosPqs = info.netStats?.pqs !== undefined ? info.netStats.pqs : 1.0;
-                let badgeText = qosTier === 1 ? 'Ã°Å¸â€â€” Locked (T1)' : (qosTier === 2 ? 'Ã¢Å¡Â Ã¯Â¸Â Degraded (T2)' : 'Ã°Å¸â€Â´ Poor (T3)');
+                let badgeText = qosTier === 1 ? 'Ã°Å¸â€ â€” Locked (T1)' : (qosTier === 2 ? 'Ã¢Å¡Â Ã¯Â¸Â  Degraded (T2)' : 'Ã°Å¸â€ Â´ Poor (T3)');
                 let badgeColor = qosTier === 1 ? '#10b981' : (qosTier === 2 ? '#f59e0b' : '#ef4444');
                 let badgeBg = qosTier === 1 ? 'rgba(16,185,129,0.15)' : (qosTier === 2 ? 'rgba(245,158,11,0.15)' : 'rgba(239,68,68,0.15)');
 
@@ -612,9 +616,9 @@ import { io } from 'socket.io-client';
                     'transition:opacity 0.4s ease;opacity:0;';
                 document.body.appendChild(el);
             }
-            el.innerHTML = `â ï¸ <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
+            el.innerHTML = `âš ï¸  <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
                 `${fmt(requestedHz)}, so capture is running at <strong>${fmt(achievedHz)}</strong>. ` +
-                `This is a hardware/browser limit, not a bug â audio is still bit-perfect at the delivered rate.`;
+                `This is a hardware/browser limit, not a bug â€” audio is still bit-perfect at the delivered rate.`;
             clearTimeout(el._hideTimer);
             requestAnimationFrame(() => { el.style.opacity = '1'; });
             el._hideTimer = setTimeout(() => {
@@ -622,8 +626,19 @@ import { io } from 'socket.io-client';
                 setTimeout(() => { if (el && el.parentNode) el.parentNode.removeChild(el); }, 500);
             }, 8000);
         }
+        
+        // Attach click handler!
+        document.getElementById('startBtn').onclick = startBroadcast;
 
-        document.getElementById('startBtn').onclick = async () => {
+        async function startBroadcast() {
+            if (isStreaming) return;
+            const b = document.getElementById('startBtn');
+            if (b) { b.disabled = true; b.textContent = 'STARTING...'; }
+            
+            if (socket && socket.connected) {
+                socket.emit('client-debug', { msg: "startBroadcast clicked", sourceType: (document.getElementById('sourceType') as HTMLSelectElement).value });
+            }
+
             try {
                 const sourceType = document.getElementById('sourceType').value;
                 const audioFormat = document.getElementById('audioFormat').value;
@@ -639,7 +654,7 @@ import { io } from 'socket.io-client';
                 let requestedSampleRate = null;   // what the user asked for (null = OS-native / no preference)
                 // Descending ladder of high-res rates to probe. The browser either throws
                 // NotSupportedError for an unavailable rate or clamps AudioContext.sampleRate to
-                // a different value â so we check the ACHIEVED rate, not just that construction
+                // a different value â€” so we check the ACHIEVED rate, not just that construction
                 // succeeded, and step down one rung at a time instead of jumping straight to 192k.
                 const RATE_LADDER = [768000, 384000, 192000, 96000, 48000];
                 let rateCandidates = null;
@@ -659,7 +674,7 @@ import { io } from 'socket.io-client';
                             const achieved = testCtx.sampleRate;
                             await testCtx.close();
                             if (achieved) { resolvedSampleRate = achieved; break; }
-                        } catch (e) { /* rate unsupported â try the next lower rung */ }
+                        } catch (e) { /* rate unsupported â€” try the next lower rung */ }
                     }
                 }
 
@@ -681,30 +696,35 @@ import { io } from 'socket.io-client';
                         if (selectedDeviceId && selectedDeviceId !== 'default') fb.deviceId = selectedDeviceId;
                         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: fb });
                     }
-                    if (!mediaStream.getAudioTracks() || mediaStream.getAudioTracks().length === 0) { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); throw new Error("No audio track captured from selected device."); }
+                    if (!mediaStream || mediaStream.getAudioTracks().length === 0) {
+                        if (socket) socket.emit('client-debug', { msg: "Stream empty or no tracks!" });
+                        throw new Error('No audio track available from constraints.');
+                    }
+                    const track = mediaStream.getAudioTracks()[0];
+                    if (socket) socket.emit('client-debug', { msg: "Stream acquired", track: track.label });
                 }
 
                 // Auto-match the SOURCE: on an auto mode, read the captured track's real
                 // sample rate/channels and lock the AudioContext to it so there's no hidden
-                // OS-mixer resample. The user never has to pick a rate â we adopt the source's.
+                // OS-mixer resample. The user never has to pick a rate â€” we adopt the source's.
                 let sourceTrackRate = null;
                 try {
                     const at = mediaStream.getAudioTracks()[0];
                     const settings = at && at.getSettings ? at.getSettings() : null;
                     if (settings && settings.sampleRate) sourceTrackRate = settings.sampleRate;
-                } catch (e) { /* getSettings unsupported â fall back to negotiated rate */ }
+                } catch (e) { /* getSettings unsupported â€” fall back to negotiated rate */ }
 
                 const ctxOptions = { latencyHint: 0 };
                 if (resolvedSampleRate) {
                     ctxOptions.sampleRate = resolvedSampleRate;
                 } else if ((sampleRateMode === 'native' || sampleRateMode === 'auto') && sourceTrackRate) {
-                    // No explicit rate picked â follow the source track's own rate.
+                    // No explicit rate picked â€† follow the source track's own rate.
                     ctxOptions.sampleRate = sourceTrackRate;
                 }
                 try {
                     audioCtx = new AudioContext(ctxOptions);
                 } catch (e) {
-                    // Browser rejected the exact rate â retry letting it negotiate its default.
+                    // Browser rejected the exact rate â€” retry letting it negotiate its default.
                     audioCtx = new AudioContext({ latencyHint: 0 });
                 }
 
@@ -752,11 +772,35 @@ import { io } from 'socket.io-client';
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                     }
                 }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
+                
+                let packetCount = 0;
                 const sendAudioPacketToListeners = (packet) => {
                     if (!isStreaming) return;
-                    if (isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
-                    if (!packet || !(packet instanceof ArrayBuffer)) return;
-                    // B2: Only send if there are listeners â skip pointless empty broadcast
+                    
+                    try {
+                        if (isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
+                    } catch(e) {
+                        if (socket && packetCount % 500 === 0) socket.emit('client-debug', { msg: "startVisualizer threw in hot loop", err: e.message });
+                    }
+                    
+                    if (!packet) {
+                        if (socket && packetCount % 500 === 0) socket.emit('client-debug', { msg: "packet is null" });
+                        return;
+                    }
+                    if (!(packet instanceof ArrayBuffer)) {
+                        if (socket && packetCount % 500 === 0) socket.emit('client-debug', { msg: "packet is NOT ArrayBuffer", type: typeof packet });
+                        return;
+                    }
+                    
+                    packetCount++;
+                    if (packetCount % 500 === 0 && socket) {
+                        socket.emit('client-debug', { msg: "Sending 500th packet", size: packet.byteLength });
+                    }
+                    
+                    // Force emit directly!
+                    socket.emit('audio-stream-chunk', { chunk: packet });
+                    
+                    // B2: Only send if there are listeners — skip pointless empty broadcast
                     if (listenerRegistry.size === 0) {
                         totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
                         return;
@@ -821,7 +865,14 @@ import { io } from 'socket.io-client';
                 extractorNode.connect(silentSink);
                 silentSink.connect(audioCtx.destination);
                 isStreaming = true;
-                startVisualizer();
+                if (socket) socket.emit('client-debug', { msg: "AudioGraph setup complete, isStreaming=true" });
+                
+                try {
+                    startVisualizer();
+                } catch(e) {
+                    if (socket) socket.emit('client-debug', { msg: "startVisualizer crashed!", err: e.message });
+                }
+                
                 document.getElementById('startBtn').style.display = 'none';
                 document.getElementById('stopBtn').style.display = 'flex';
                 ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id); if (el) el.disabled = true; });

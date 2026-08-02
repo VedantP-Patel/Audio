@@ -142,17 +142,21 @@ impl DspWorkerOrchestrator {
         let payload_bytes = &packet_data[header_len..];
         let mut samples_pushed = 0;
 
+        // H2 FIX: Clamp capacity to a sane maximum (e.g., 5 seconds at 192kHz = ~1M frames)
+        // to prevent arbitrary Wasm memory corruption if JS passes a bogus length.
+        let safe_cap = ring_payload_cap_samples.min(1_000_000).max(1);
+
         // Read pointers atomically / volatile from ring_header_ptr
         // Index 0 is writeHead, Index 4 (16 bytes) is readTail
-        let mut write_head = unsafe { core::ptr::read_volatile(ring_header_ptr) as usize };
-        let read_tail = unsafe { core::ptr::read_volatile(ring_header_ptr.add(4)) as usize };
+        let mut write_head = (unsafe { core::ptr::read_volatile(ring_header_ptr) as usize }) % safe_cap;
+        let read_tail = (unsafe { core::ptr::read_volatile(ring_header_ptr.add(4)) as usize }) % safe_cap;
 
         // Decode based on format tag (0: 16-bit PCM, 1: 32-bit Float, 4: 24-bit PCM)
         if format_tag == 1 {
             // 32-bit Float Native (4 bytes left, 4 bytes right per frame)
             let frame_count = payload_bytes.len() / 8;
             for i in 0..frame_count {
-                let next_write = (write_head + 1) % ring_payload_cap_samples;
+                let next_write = (write_head + 1) % safe_cap;
                 if next_write == read_tail {
                     break; // Ring full
                 }
@@ -189,7 +193,7 @@ impl DspWorkerOrchestrator {
             // 24-Bit Studio PCM (3 bytes left, 3 bytes right per frame)
             let frame_count = payload_bytes.len() / 6;
             for i in 0..frame_count {
-                let next_write = (write_head + 1) % ring_payload_cap_samples;
+                let next_write = (write_head + 1) % safe_cap;
                 if next_write == read_tail {
                     break;
                 }
@@ -224,7 +228,7 @@ impl DspWorkerOrchestrator {
             // Default 16-Bit PCM (2 bytes left, 2 bytes right per frame)
             let frame_count = payload_bytes.len() / 4;
             for i in 0..frame_count {
-                let next_write = (write_head + 1) % ring_payload_cap_samples;
+                let next_write = (write_head + 1) % safe_cap;
                 if next_write == read_tail {
                     break;
                 }

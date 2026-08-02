@@ -25,6 +25,7 @@ pub struct AppState {
     pub receivers: Arc<Mutex<HashMap<String, ReceiverInfo>>>, // client_id -> ReceiverInfo
     pub rooms: Arc<Mutex<HashMap<String, RoomInfo>>>,       // pin -> RoomInfo
     pub udp_socket: Option<Arc<UdpSocket>>,
+    pub native_listeners: Arc<Mutex<HashMap<std::net::SocketAddr, std::time::Instant>>>,
     pub ip_rate_limiter: Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
 }
 
@@ -311,6 +312,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
     while let Some(Ok(msg)) = ws_receiver.next().await {
         match msg {
             Message::Binary(bin) => {
+                log::info!("RAW WS RECV: Binary Frame, len={}", bin.len());
+                if bin.len() >= 16 {
+                    log::info!("Received Binary Frame. Length: {}, First 4 bytes: {:?}", bin.len(), &bin[0..4]);
+                }
                 match pending_binary.take() {
                     Some(PendingBinary::Broadcast) => {
                         let is_broadcaster = state.broadcasters.lock().await.contains_key(&client_id);
@@ -322,6 +327,16 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         }
                         if let Some(udp) = &state.udp_socket {
                             let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
+                        }
+                        if let Some(udp) = &state.udp_socket {
+                            let native_listeners = {
+                                let mut l = state.native_listeners.lock().await;
+                                l.retain(|_, time| time.elapsed().as_secs() < 60);
+                                l.keys().copied().collect::<Vec<_>>()
+                            };
+                            for addr in native_listeners {
+                                let _ = udp.send_to(&bin, addr).await;
+                            }
                         }
                         let targets: Vec<mpsc::Sender<Vec<Message>>> = {
                             let recs = state.receivers.lock().await;
@@ -361,6 +376,12 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                 }
             }
             Message::Text(text) => {
+                log::info!("RAW WS RECV: Text Frame, len={}", text.len());
+                if text.len() < 100 {
+                    log::info!("RAW WS RECV Text: {}", text);
+                } else {
+                    log::info!("RAW WS RECV Text (starts with): {:.50}", text);
+                }
                 if text == "2" {
                     let _ = client_tx.send(vec![Message::Text("3".into())]).await;
                     continue;
@@ -387,6 +408,9 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                     };
 
                     match event.as_str() {
+                        "client-debug" => {
+                            log::info!("CLIENT DEBUG: {:?}", payload);
+                        }
                         "join-broadcaster" => {
                             if state.ip_rate_limiter.check_key(&client_ip).is_err() {
                                 send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Rate limit exceeded" })).await;

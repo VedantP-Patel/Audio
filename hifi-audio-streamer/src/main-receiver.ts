@@ -154,7 +154,11 @@ import { io } from 'socket.io-client';
             });
 
             navigator.serviceWorker.addEventListener('controllerchange', () => {
-                window.location.reload();
+                if (window.isReceiving) {
+                    console.warn('App updated. Reload the page after listening to apply changes.');
+                } else {
+                    window.location.reload();
+                }
             });
         }
 
@@ -329,7 +333,7 @@ import { io } from 'socket.io-client';
         function setupMediaSession() {
             if (!('mediaSession' in navigator)) return;
             navigator.mediaSession.metadata = new MediaMetadata({ title: 'Hi-Fi Lossless Stream', artist: 'HiFi Audio Streamer', album: 'Live Audio' });
-            navigator.mediaSession.setActionHandler('play', () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); });
+            navigator.mediaSession.setActionHandler('play', () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {}); });
             navigator.mediaSession.setActionHandler('pause', () => { });
             navigator.mediaSession.setActionHandler('stop', () => disconnectSync());
             navigator.mediaSession.playbackState = 'playing';
@@ -1128,7 +1132,7 @@ import { io } from 'socket.io-client';
                         ]
                     });
                     navigator.mediaSession.setActionHandler('play', () => {
-                        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+                        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
                         logEvent('INFO', 'MediaSession: PLAY action triggered.');
                     });
                     navigator.mediaSession.setActionHandler('pause', () => {
@@ -2600,12 +2604,140 @@ window.addEventListener('beforeinstallprompt', (e) => {
 });
 
 
+// Lossless WAV Recording Engine & Ultimate Visualizer Helpers
+let isWavRecording = false;
+let wavRecordedChunks: Float32Array[] = [];
+let wavRecordSampleRate = 48000;
+let wavRecordTimer: any = null;
+let wavRecordSeconds = 0;
+
+function toggleWavRecording() {
+    if (isWavRecording) {
+        stopWavRecording();
+    } else {
+        startWavRecording();
+    }
+}
+
+function startWavRecording() {
+    isWavRecording = true;
+    wavRecordedChunks = [];
+    wavRecordSeconds = 0;
+    const btn = document.getElementById('btnRecordWav');
+    const badge = document.getElementById('recPulseBadge');
+    const timerEl = document.getElementById('recTimerReadout');
+    
+    if (btn) {
+        btn.classList.add('recording');
+        btn.style.background = 'rgba(244, 63, 94, 0.25)';
+        btn.style.borderColor = 'var(--coral)';
+        btn.style.color = 'var(--coral)';
+    }
+    if (badge) badge.style.display = 'inline-block';
+    
+    if (wavRecordTimer) clearInterval(wavRecordTimer);
+    wavRecordTimer = setInterval(() => {
+        wavRecordSeconds++;
+        const mins = Math.floor(wavRecordSeconds / 60).toString().padStart(2, '0');
+        const secs = (wavRecordSeconds % 60).toString().padStart(2, '0');
+        if (timerEl) timerEl.textContent = `${mins}:${secs}`;
+    }, 1000);
+}
+
+function stopWavRecording() {
+    if (!isWavRecording) return;
+    isWavRecording = false;
+    if (wavRecordTimer) { clearInterval(wavRecordTimer); wavRecordTimer = null; }
+    
+    const btn = document.getElementById('btnRecordWav');
+    const badge = document.getElementById('recPulseBadge');
+    const timerEl = document.getElementById('recTimerReadout');
+    
+    if (btn) {
+        btn.classList.remove('recording');
+        btn.style.background = 'var(--surface)';
+        btn.style.borderColor = 'var(--border)';
+        btn.style.color = 'var(--text2)';
+    }
+    if (badge) badge.style.display = 'none';
+    if (timerEl) timerEl.textContent = '00:00';
+    
+    if (wavRecordedChunks.length === 0) return;
+    exportWavFile(wavRecordedChunks, wavRecordSampleRate || 48000);
+}
+
+function exportWavFile(chunks: Float32Array[], sr: number) {
+    let totalSamples = 0;
+    for (const chunk of chunks) totalSamples += chunk.length;
+    
+    const wavBuffer = new ArrayBuffer(44 + totalSamples * 2);
+    const view = new DataView(wavBuffer);
+    
+    const writeString = (v: DataView, offset: number, string: string) => {
+        for (let i = 0; i < string.length; i++) v.setUint8(offset + i, string.charCodeAt(i));
+    };
+    
+    writeString(view, 0, 'RIFF');
+    view.setUint32(4, 36 + totalSamples * 2, true);
+    writeString(view, 8, 'WAVE');
+    writeString(view, 12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 2, true);
+    view.setUint32(24, sr, true);
+    view.setUint32(28, sr * 4, true);
+    view.setUint16(32, 4, true);
+    view.setUint16(34, 16, true);
+    writeString(view, 36, 'data');
+    view.setUint32(40, totalSamples * 2, true);
+    
+    let offset = 44;
+    for (const chunk of chunks) {
+        for (let i = 0; i < chunk.length; i++) {
+            const s = Math.max(-1, Math.min(1, chunk[i]));
+            const pcm16 = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            view.setInt16(offset, pcm16, true);
+            offset += 2;
+        }
+    }
+    
+    const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hifi-stream-recording-${Date.now()}.wav`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function switchVizMode(mode: string, btnEl?: HTMLElement) {
+    if (window._visWorker) {
+        window._visWorker.postMessage({ command: 'set-mode', vizMode: mode });
+    }
+    document.querySelectorAll('.viz-mode-btn').forEach(b => b.classList.remove('active'));
+    if (btnEl) btnEl.classList.add('active');
+    const badge = document.getElementById('vizModeBadge');
+    if (badge) badge.textContent = mode.toUpperCase();
+}
+
+function selectComboTheme(combo: string) {
+    document.documentElement.setAttribute('data-combo', combo);
+    try { localStorage.setItem('hifi-combo', combo); } catch(e){}
+    if (window._visWorker) {
+        window._visWorker.postMessage({ command: 'set-combo', combo });
+    }
+}
+
 // Expose for HTML onclick handlers
-window.toggleTheme = typeof toggleTheme !== 'undefined' ? toggleTheme : null;
-window.switchMobView = typeof switchMobView !== 'undefined' ? switchMobView : null;
-window.openSidebar = typeof openSidebar !== 'undefined' ? openSidebar : null;
-window.closeSidebar = typeof closeSidebar !== 'undefined' ? closeSidebar : null;
-window.switchNavTab = typeof switchNavTab !== 'undefined' ? switchNavTab : null;
-window.joinRoom = typeof joinRoom !== 'undefined' ? joinRoom : null;
-window.copyPin = typeof copyPin !== 'undefined' ? copyPin : null;
+(window as any).toggleTheme = typeof toggleTheme !== 'undefined' ? toggleTheme : null;
+(window as any).switchMobView = typeof switchMobView !== 'undefined' ? switchMobView : null;
+(window as any).openSidebar = typeof openSidebar !== 'undefined' ? openSidebar : null;
+(window as any).closeSidebar = typeof closeSidebar !== 'undefined' ? closeSidebar : null;
+(window as any).switchNavTab = typeof switchNavTab !== 'undefined' ? switchNavTab : null;
+(window as any).joinRoom = typeof joinRoom !== 'undefined' ? joinRoom : null;
+(window as any).copyPin = typeof copyPin !== 'undefined' ? copyPin : null;
+(window as any).toggleWavRecording = toggleWavRecording;
+(window as any).switchVizMode = switchVizMode;
+(window as any).selectComboTheme = selectComboTheme;
+
 

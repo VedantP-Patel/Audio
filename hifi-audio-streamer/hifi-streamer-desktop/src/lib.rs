@@ -80,14 +80,19 @@ fn setup_desktop_features(app: &mut tauri::App) -> Result<(), Box<dyn std::error
                     }
                 }
                 "show_broadcaster" => {
-                    let _ = WebviewWindowBuilder::new(
-                        app,
-                        "broadcaster",
-                        WebviewUrl::External("http://localhost:3000/broadcaster.html".parse().unwrap())
-                    )
-                    .title("Hi-Fi Broadcaster Monitor v8.0.0")
-                    .inner_size(1400.0, 900.0)
-                    .build();
+                    if let Some(window) = app.get_webview_window("broadcaster") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    } else {
+                        let _ = WebviewWindowBuilder::new(
+                            app,
+                            "broadcaster",
+                            WebviewUrl::App("broadcaster.html".into())
+                        )
+                        .title("Hi-Fi Broadcaster Monitor v8.0.0")
+                        .inner_size(1400.0, 900.0)
+                        .build();
+                    }
                 }
                 "toggle_mute" => {
                     let _ = app.emit("global-hotkey", HotkeyPayload { action: "toggle_mute".to_string() });

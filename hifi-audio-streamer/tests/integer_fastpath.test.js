@@ -37,12 +37,14 @@ async function runTest() {
     // Override readStep and readIdxFloat
     playerA.TARGET_HEADROOM = 200;
     playerA.smoothedCount = 200;
+    playerA.count = 200;
     playerA.readStep = 1.0;
     playerA.readIdxFloat = 1000;
     playerA.writeIdx = 1200;
     
     playerB.TARGET_HEADROOM = 200;
     playerB.smoothedCount = 200;
+    playerB.count = 200;
     playerB.readStep = 1.0000000000000001;
     playerB.readIdxFloat = 1000;
     playerB.writeIdx = 1200;

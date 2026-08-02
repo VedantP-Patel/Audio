@@ -10,7 +10,8 @@ use crate::signaling::{AppState, classify_receiver_ip};
 pub async fn status_handler() -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "status": "ok",
-        "version": "7.0.0",
+        // H4 FIX: version was "7.0.0" but Cargo.toml declares 8.0.0.
+        "version": "8.0.0",
         "engine": "Rust Axum + Socket2 Zero-Delay Architecture",
         "buffer_health": "optimal"
     }))
@@ -93,6 +94,71 @@ pub async fn network_info_handler() -> impl IntoResponse {
     }))
 }
 
+/// Simple discovery endpoint: Android app scans the local subnet by trying
+/// http://<candidate_ip>:3001/api/discover and checking for {"hifi":true}.
+/// Returns the server's primary LAN IP and the UDP audio port.
+pub async fn discover_handler() -> impl IntoResponse {
+    let lan_ip = match std::net::UdpSocket::bind("0.0.0.0:0") {
+        Ok(sock) => {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                sock.local_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "127.0.0.1".to_string())
+            } else {
+                "127.0.0.1".to_string()
+            }
+        }
+        Err(_) => "127.0.0.1".to_string(),
+    };
+    axum::Json(serde_json::json!({
+        "hifi": true,
+        "server_ip": lan_ip,
+        "udp_port": 41234,
+        "version": "8.0.0"
+    }))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RegisterParams {
+    port: u16,
+    ip: Option<String>,
+}
+
+/// Allows Android to register its UDP listener port via HTTP, bypassing
+/// Windows Firewall inbound UDP drops.
+pub async fn register_receiver_handler(
+    axum::extract::State(state): axum::extract::State<crate::signaling::AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Query(params): axum::extract::Query<RegisterParams>,
+) -> impl axum::response::IntoResponse {
+    let client_ip: std::net::IpAddr = if let Some(ref ip_str) = params.ip {
+        ip_str.parse().ok()
+    } else {
+        None
+    }
+    .or_else(|| {
+        headers.get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+    })
+    .or_else(|| {
+        headers.get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse().ok())
+    })
+    .unwrap_or_else(|| addr.ip());
+
+    let udp_addr = std::net::SocketAddr::new(client_ip, params.port);
+    
+    let mut l = state.native_listeners.lock().await;
+    l.insert(udp_addr, std::time::Instant::now());
+    l.retain(|_, time| time.elapsed().as_secs() < 60);
+    
+    log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
+    
+    axum::Json(serde_json::json!({ "status": "ok", "registered": udp_addr.to_string() }))
+}
+
 pub async fn ice_servers_handler() -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "iceServers": [
@@ -152,6 +218,19 @@ pub async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrPar
     if url.len() > 512 || (!url.starts_with("http://") && !url.starts_with("https://")) {
         return (http::StatusCode::BAD_REQUEST, [(axum::http::header::CONTENT_TYPE, "text/plain")], vec![]).into_response();
     }
+    
+    // Fix QR URL validation to prevent open-redirect / phishing QR codes.
+    let host_part = url.trim_start_matches("http://").trim_start_matches("https://");
+    let host = host_part.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+    let is_valid_host = host == "localhost" 
+        || host == "127.0.0.1" 
+        || host.starts_with("192.168.") 
+        || host.starts_with("10.") 
+        || (host.starts_with("172.") && host.split('.').nth(1).and_then(|s| s.parse::<u8>().ok()).map_or(false, |o| (16..=31).contains(&o)));
+        
+    if !is_valid_host {
+        return (http::StatusCode::BAD_REQUEST, [(axum::http::header::CONTENT_TYPE, "text/plain")], b"Invalid or untrusted URL host".to_vec()).into_response();
+    }
     match qrcode::QrCode::new(url.as_bytes()) {
         Ok(code) => {
             let image = code.render::<image::Luma<u8>>()
@@ -165,7 +244,10 @@ pub async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrPar
                     http::StatusCode::OK,
                     [
                         (axum::http::header::CONTENT_TYPE, "image/png"),
-                        (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+                        // L3 FIX: max-age=3600 made QR codes stale after IP/port changes
+                        // (DHCP reassignment, port change). Changed to no-store so every
+                        // request generates a fresh, accurate QR code.
+                        (axum::http::header::CACHE_CONTROL, "no-store"),
                     ],
                     buf,
                 ).into_response();
@@ -175,3 +257,42 @@ pub async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrPar
     }
     (http::StatusCode::INTERNAL_SERVER_ERROR, [(axum::http::header::CONTENT_TYPE, "text/plain")], vec![]).into_response()
 }
+
+pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let rm_guard = state.rooms.lock().await;
+    let b_guard = state.broadcasters.lock().await;
+    let r_guard = state.receivers.lock().await;
+    let c_guard = state.clients.lock().await;
+    
+    let rooms_cnt = rm_guard.len();
+    let broadcaster_cnt = b_guard.len();
+    let receivers_cnt = r_guard.len();
+    let clients_cnt = c_guard.len();
+    
+    drop(c_guard);
+    drop(r_guard);
+    drop(b_guard);
+    drop(rm_guard);
+
+    let metrics_text = format!(
+        "# HELP hifi_streamer_active_clients Current active client WebSocket connections\n\
+         # TYPE hifi_streamer_active_clients gauge\n\
+         hifi_streamer_active_clients {}\n\
+         # HELP hifi_streamer_broadcasters Current active audio broadcaster nodes\n\
+         # TYPE hifi_streamer_broadcasters gauge\n\
+         hifi_streamer_broadcasters {}\n\
+         # HELP hifi_streamer_receivers Current active receiver endpoints\n\
+         # TYPE hifi_streamer_receivers gauge\n\
+         hifi_streamer_receivers {}\n\
+         # HELP hifi_streamer_rooms Current active room sessions\n\
+         # TYPE hifi_streamer_rooms gauge\n\
+         hifi_streamer_rooms {}\n",
+        clients_cnt, broadcaster_cnt, receivers_cnt, rooms_cnt
+    );
+
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        metrics_text,
+    )
+}
+

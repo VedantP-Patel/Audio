@@ -1,4 +1,4 @@
-﻿# start-hifi-v2.ps1  (v3 - Ultimate Orchestrator)
+# start-hifi-v2.ps1  (v3 - Ultimate Orchestrator)
 # Professional Process Multiplexer & Orchestrator
 
 $ProjectRoot = $PSScriptRoot
@@ -22,6 +22,7 @@ Kill-Tree "cargo"
 $env:PORT = "3001"
 $env:PUBLIC_PORT = "3000"
 $env:PUBLIC_SCHEME = "https"
+$global:startTime = Get-Date
 
 Write-Host "=============================================" -ForegroundColor Cyan
 Write-Host "  HiFi Audio Streamer - Ultimate Orchestrator" -ForegroundColor Cyan
@@ -46,11 +47,19 @@ function Start-MultiplexedProcess {
     $proc.StartInfo = $pinfo
 
     $outHandler = {
-        if ($EventArgs.Data) {
+        $line = $EventArgs.Data
+        if ($null -ne $line) {
+            Add-Content -Path "$env:TEMP\orchestrator.log" -Value "[$Name] $line"
+        }
+        $uptime = (Get-Date) - $global:startTime
+        if ($Name -eq "Caddy" -and $uptime.TotalSeconds -lt 3 -and $line -match "connection refused") {
+            return
+        }
+        if ($line) {
             [Console]::ForegroundColor = $Event.MessageData
             [Console]::Write("[$($Name)] ")
             [Console]::ResetColor()
-            [Console]::WriteLine($EventArgs.Data)
+            [Console]::WriteLine($line)
         }
     }
 
@@ -74,13 +83,14 @@ Start-Sleep -Seconds 2
 
 $caddyProc = Start-MultiplexedProcess -Name "Caddy" -Command "caddy" -ArgList "run --config Caddyfile" -WorkDir $CaddyConfigDir -Color "Yellow"
 
-Write-Host "==> Services booting. Waiting for Caddy health check..." -ForegroundColor Cyan
+Write-Host "==> Services booting. Waiting for Caddy & Server health check..." -ForegroundColor Cyan
 
 $broadcasterUrl = "https://localhost:$($env:PUBLIC_PORT)/broadcaster.html"
 $ready = $false
-for ($i = 0; $i -lt 60; $i++) {
+for ($i = 0; $i -lt 120; $i++) {
     $res = curl.exe -k -s "https://localhost:$($env:PUBLIC_PORT)/"
-    if ($res -match "ok" -or $res -match "Vite" -or $res -match "broadcaster") {
+    $resApi = curl.exe -k -s "http://127.0.0.1:3001/socket.io/socket.io.js"
+    if (($res -match "ok" -or $res -match "Vite" -or $res -match "broadcaster") -and ($resApi -match "function")) {
         $ready = $true
         break
     }

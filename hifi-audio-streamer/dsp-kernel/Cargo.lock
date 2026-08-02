@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "dsp-kernel"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "chacha20poly1305",
  "wasm-bindgen",

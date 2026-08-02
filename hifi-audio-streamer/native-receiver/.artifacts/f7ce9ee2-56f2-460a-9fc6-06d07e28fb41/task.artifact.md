@@ -1,0 +1,7 @@
+- [x] Update dependencies for extended material icons
+    - [x] Add `extended-icons` to `libs.versions.toml`
+    - [x] Add `libs.extended.icons` to `app/build.gradle.kts`
+- [x] Fix icon references in `MainActivity.kt`
+    - [x] Replace `Icons.AutoMirrored.Filled.List` with `Icons.Default.List`
+    - [x] Replace `Icons.AutoMirrored.Filled.ArrowForward` with `Icons.Default.ArrowForward`
+- [x] Verify build passes with `./gradlew :app:compileDebugKotlin`

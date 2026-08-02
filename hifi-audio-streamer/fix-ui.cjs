@@ -1,4 +1,4 @@
-﻿const fs = require('fs');
+const fs = require('fs');
 
 let pb = fs.readFileSync('src/main-broadcaster.ts', 'utf8');
 if (!pb.includes("import { io }")) {
@@ -35,6 +35,9 @@ window.closeSidebar = closeSidebar || null;
 window.switchNavTab = switchNavTab || null;
 window.joinRoom = joinRoom || null;
 window.copyPin = copyPin || null;
+window.toggleWavRecording = typeof toggleWavRecording !== 'undefined' ? toggleWavRecording : null;
+window.switchVizMode = typeof switchVizMode !== 'undefined' ? switchVizMode : null;
+window.selectComboTheme = typeof selectComboTheme !== 'undefined' ? selectComboTheme : null;
 `;
 fs.writeFileSync('src/main-receiver.ts', pr);
 console.log("Fixed!");

@@ -8,9 +8,9 @@
         <!-- Secondary brand color. -->
         <item name="colorSecondary">@color/accent_cyan</item>
         <item name="colorOnSecondary">@color/text_dark</item>
-        <!-- Status bar color. -->
+        <!-- Status bar color. Dark theme needs light=false so icons are white. -->
         <item name="android:statusBarColor">@color/bg_cream</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightStatusBar">false</item>
         <!-- Window background -->
         <item name="android:windowBackground">@color/bg_cream</item>
     </style>

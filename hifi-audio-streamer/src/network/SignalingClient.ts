@@ -1,4 +1,4 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import { io, Socket } from 'socket.io-client';
 
 export type SignalingRole = 'receiver' | 'broadcaster';
@@ -35,7 +35,14 @@ export class SignalingClient {
     }
 
     public joinRoom(pin: string, role: SignalingRole) {
-        this.socket.emit('join', { pin, role });
+        // M6 FIX: The server has no 'join' event handler — it only handles
+        // 'join-broadcaster' and 'join-receiver'. Emitting the wrong event name
+        // caused all join attempts to be silently ignored by the server.
+        if (role === 'broadcaster') {
+            this.socket.emit('join-broadcaster', { pin });
+        } else {
+            this.socket.emit('join-receiver', { pin });
+        }
     }
 
     public sendAnswer(answer: RTCSessionDescriptionInit) {

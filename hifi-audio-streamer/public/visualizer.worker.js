@@ -134,10 +134,31 @@ function startLoop() {
 
 function getComboColors(comboName) {
     switch (comboName) {
-        case 'cyberpunk': return { primary: '#f43f5e', secondary: '#ec4899', accent: '#fb7185' };
-        case 'midnight': return { primary: '#38bdf8', secondary: '#818cf8', accent: '#60a5fa' };
-        case 'obsidian': return { primary: '#10b981', secondary: '#059669', accent: '#34d399' };
-        default: return { primary: '#06b6d4', secondary: '#3b82f6', accent: '#22d3ee' }; // aurora
+        case 'cyberpunk': return { primary: '#f43f5e', secondary: '#ec4899', accent: '#fb7185', glow: 'rgba(244, 63, 94, 0.4)' };
+        case 'synthwave': return { primary: '#d946ef', secondary: '#06b6d4', accent: '#f97316', glow: 'rgba(217, 70, 239, 0.4)' };
+        case 'obsidian': return { primary: '#10b981', secondary: '#059669', accent: '#34d399', glow: 'rgba(16, 185, 129, 0.4)' };
+        case 'solar': return { primary: '#f59e0b', secondary: '#ef4444', accent: '#fbbf24', glow: 'rgba(245, 158, 11, 0.4)' };
+        case 'matrix': return { primary: '#22c55e', secondary: '#15803d', accent: '#4ade80', glow: 'rgba(34, 197, 94, 0.4)' };
+        default: return { primary: '#06b6d4', secondary: '#3b82f6', accent: '#22d3ee', glow: 'rgba(6, 182, 212, 0.4)' }; // aurora
+    }
+}
+
+// 3D Audio Nebula Particle Engine State
+let particlePool = [];
+const NUM_PARTICLES = 90;
+
+function initParticles(w, h) {
+    particlePool = [];
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+        particlePool.push({
+            x: (Math.random() - 0.5) * w,
+            y: (Math.random() - 0.5) * h,
+            z: Math.random() * 400 + 50,
+            baseRadius: Math.random() * 3 + 1.5,
+            angle: Math.random() * Math.PI * 2,
+            speed: Math.random() * 0.02 + 0.005,
+            bandIdx: Math.floor(Math.random() * 128)
+        });
     }
 }
 
@@ -147,12 +168,12 @@ function renderFrame() {
     const h = canvasHeight;
 
     // Background clear with subtle gradient fade
-    ctx.fillStyle = theme === 'light' ? '#f8fafc' : '#0a0d14';
+    ctx.fillStyle = theme === 'light' ? '#f8fafc' : '#070a12';
     ctx.fillRect(0, 0, w, h);
 
     if (!isPlaying) {
         // Draw idle center line
-        ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+        ctx.strokeStyle = 'rgba(255,255,255,0.08)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(0, h / 2);
@@ -163,7 +184,85 @@ function renderFrame() {
 
     const colors = getComboColors(combo);
 
-    if (vizMode === 'waterfall') {
+    // Energy calculation across 3 bands
+    let bassEnergy = 0, midEnergy = 0, trebleEnergy = 0;
+    if (freqData && freqData.length > 0) {
+        for (let i = 0; i < 16; i++) bassEnergy += freqData[i];
+        bassEnergy /= (16 * 255);
+        for (let i = 16; i < 96; i++) midEnergy += freqData[i];
+        midEnergy /= (80 * 255);
+        for (let i = 96; i < 256; i++) trebleEnergy += freqData[i];
+        trebleEnergy /= (160 * 255);
+    }
+
+    if (vizMode === 'particles') {
+        if (particlePool.length === 0) initParticles(w, h);
+
+        const cx = w / 2;
+        const cy = h / 2;
+
+        // Ambient bass glow halo
+        const haloRadius = Math.min(w, h) * (0.2 + bassEnergy * 0.35);
+        const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, haloRadius * 1.5);
+        grad.addColorStop(0, colors.glow);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, haloRadius * 1.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Render 3D Nebula Particles
+        const fov = 300;
+        ctx.lineWidth = 1;
+
+        for (let i = 0; i < particlePool.length; i++) {
+            const p = particlePool[i];
+            p.angle += p.speed * (1.0 + midEnergy * 2.0);
+            p.z -= (1.0 + bassEnergy * 5.0);
+            if (p.z < 10) p.z += 450;
+
+            const audioVal = (freqData[p.bandIdx] || 0) / 255.0;
+            const scale = fov / p.z;
+            const px = cx + (p.x * Math.cos(p.angle) - p.y * Math.sin(p.angle)) * scale;
+            const py = cy + (p.x * Math.sin(p.angle) + p.y * Math.cos(p.angle)) * scale;
+            const r = p.baseRadius * scale * (1.0 + audioVal * 2.5);
+
+            if (px < 0 || px > w || py < 0 || py > h) continue;
+
+            ctx.fillStyle = audioVal > 0.6 ? colors.accent : (p.bandIdx % 2 === 0 ? colors.primary : colors.secondary);
+            ctx.globalAlpha = Math.min(1.0, (1.0 - p.z / 500.0) * (0.4 + audioVal * 0.6));
+            ctx.beginPath();
+            ctx.arc(px, py, r, 0, Math.PI * 2);
+            ctx.fill();
+
+            if (audioVal > 0.4 && trebleEnergy > 0.15) {
+                for (let j = i + 1; j < Math.min(i + 8, particlePool.length); j++) {
+                    const p2 = particlePool[j];
+                    const scale2 = fov / p2.z;
+                    const px2 = cx + (p2.x * Math.cos(p2.angle) - p2.y * Math.sin(p2.angle)) * scale2;
+                    const py2 = cy + (p2.x * Math.sin(p2.angle) + p2.y * Math.cos(p2.angle)) * scale2;
+                    const distSq = (px - px2) ** 2 + (py - py2) ** 2;
+
+                    if (distSq < (90 * scale) ** 2) {
+                        ctx.strokeStyle = colors.accent;
+                        ctx.globalAlpha = 0.3 * (1.0 - Math.sqrt(distSq) / (90 * scale));
+                        ctx.beginPath();
+                        ctx.moveTo(px, py);
+                        ctx.lineTo(px2, py2);
+                        ctx.stroke();
+                    }
+                }
+            }
+        }
+        ctx.globalAlpha = 1.0;
+
+        ctx.strokeStyle = colors.primary;
+        ctx.lineWidth = 2 + bassEnergy * 4;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.min(w, h) * 0.18 * (1.0 + bassEnergy * 0.25), 0, Math.PI * 2);
+        ctx.stroke();
+
+    } else if (vizMode === 'waterfall') {
         if (useWebGPU && webGpu) {
             webGpu.pushData(freqData);
             webGpu.render(colors);
@@ -174,7 +273,6 @@ function renderFrame() {
             return;
         }
 
-        // Record current frequency row into circular rolling decay history
         waterfallHistory.unshift(new Uint8Array(freqData));
         if (waterfallHistory.length > MAX_WATERFALL_ROWS) {
             waterfallHistory.pop();
@@ -189,78 +287,65 @@ function renderFrame() {
             for (let c = 0; c < rowData.length; c++) {
                 const val = rowData[c] / 255.0;
                 if (val < 0.05) continue;
-                // Color mapping: low (blue/dark) -> mid (accent/purple) -> high (primary pink/gold)
                 ctx.fillStyle = val > 0.7 ? colors.primary : (val > 0.35 ? colors.accent : colors.secondary);
                 ctx.globalAlpha = Math.min(1.0, val * 1.3) * (1.0 - (r / MAX_WATERFALL_ROWS) * 0.6);
                 ctx.fillRect(c * colWidth, y, colWidth + 1, rowHeight + 1);
             }
         }
         ctx.globalAlpha = 1.0;
-        return;
-    }
-
-    if (vizMode === 'timeline') {
-        // Draw Network Latency & PQS Timeline
-        if (timelineHistory.length < 2) return;
-        
-        const ptW = w / MAX_TIMELINE_POINTS;
-        const maxBuffer = Math.max(50, ...timelineHistory.map(d => d.bufferMs * 1.5));
-        
-        // Draw Target Line
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-        ctx.setLineDash([5, 5]);
-        ctx.beginPath();
-        const lastTarget = timelineHistory[timelineHistory.length - 1].targetMs;
-        const targetY = h - (lastTarget / maxBuffer) * h;
-        ctx.moveTo(0, targetY);
-        ctx.lineTo(w, targetY);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        
-        // Draw Buffer Line
-        ctx.strokeStyle = colors.primary;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        for (let i = 0; i < timelineHistory.length; i++) {
-            const x = w - (timelineHistory.length - i) * ptW;
-            const y = h - (timelineHistory.length > 0 ? (timelineHistory[i].bufferMs / maxBuffer) * h : 0);
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
+    } else if (vizMode === 'timeline') {
+        if (timelineHistory.length >= 2) {
+            const ptW = w / MAX_TIMELINE_POINTS;
+            const maxBuffer = Math.max(50, ...timelineHistory.map(d => d.bufferMs * 1.5));
+            
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+            ctx.setLineDash([5, 5]);
+            ctx.beginPath();
+            const lastTarget = timelineHistory[timelineHistory.length - 1].targetMs;
+            const targetY = h - (lastTarget / maxBuffer) * h;
+            ctx.moveTo(0, targetY);
+            ctx.lineTo(w, targetY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            
+            ctx.strokeStyle = colors.primary;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for (let i = 0; i < timelineHistory.length; i++) {
+                const x = w - (timelineHistory.length - i) * ptW;
+                const y = h - (timelineHistory.length > 0 ? (timelineHistory[i].bufferMs / maxBuffer) * h : 0);
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+            
+            ctx.fillStyle = colors.secondary;
+            ctx.globalAlpha = 0.2;
+            ctx.beginPath();
+            ctx.moveTo(w - timelineHistory.length * ptW, h);
+            for (let i = 0; i < timelineHistory.length; i++) {
+                const x = w - (timelineHistory.length - i) * ptW;
+                const pqs = timelineHistory[i].pqs;
+                const y = h - pqs * h;
+                ctx.lineTo(x, y);
+            }
+            ctx.lineTo(w, h);
+            ctx.fill();
+            ctx.globalAlpha = 1.0;
+            
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+            ctx.font = '10px Inter';
+            ctx.textAlign = 'right';
+            ctx.fillText(`Target: ${lastTarget.toFixed(1)}ms`, w - 10, targetY - 5);
+            const lastPqs = timelineHistory[timelineHistory.length - 1].pqs;
+            ctx.fillStyle = colors.secondary;
+            ctx.fillText(`PQS: ${(lastPqs*100).toFixed(0)}%`, w - 10, h - lastPqs*h - 5);
         }
-        ctx.stroke();
-        
-        // Draw PQS Area
-        ctx.fillStyle = colors.secondary;
-        ctx.globalAlpha = 0.2;
-        ctx.beginPath();
-        ctx.moveTo(w - timelineHistory.length * ptW, h);
-        for (let i = 0; i < timelineHistory.length; i++) {
-            const x = w - (timelineHistory.length - i) * ptW;
-            const pqs = timelineHistory[i].pqs;
-            const y = h - pqs * h;
-            ctx.lineTo(x, y);
-        }
-        ctx.lineTo(w, h);
-        ctx.fill();
-        ctx.globalAlpha = 1.0;
-        
-        // Draw Labels
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-        ctx.font = '10px Inter';
-        ctx.textAlign = 'right';
-        ctx.fillText(`Target: ${lastTarget.toFixed(1)}ms`, w - 10, targetY - 5);
-        const lastPqs = timelineHistory[timelineHistory.length - 1].pqs;
-        ctx.fillStyle = colors.secondary;
-        ctx.fillText(`PQS: ${(lastPqs*100).toFixed(0)}%`, w - 10, h - lastPqs*h - 5);
-        return;
-    }
-
-    if (vizMode === 'vectorscope') {
+    } else if (vizMode === 'vectorscope') {
         const cx = w / 2;
         const cy = h / 2;
         const radius = Math.min(cx, cy) * 0.85;
 
-        // Draw Lissajous polar grid lines
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -272,14 +357,12 @@ function renderFrame() {
         ctx.moveTo(cx - radius * 0.707, cy + radius * 0.707); ctx.lineTo(cx + radius * 0.707, cy - radius * 0.707);
         ctx.stroke();
 
-        // Draw labels (+M Mid/Mono Top, -M Bottom, +S Side Left/Right)
         ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
         ctx.font = '11px Outfit, Inter, sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText('+M (Mono)', cx, cy - radius - 6);
         ctx.fillText('+S (Wide)', cx + radius + 24, cy + 4);
 
-        // Draw Lissajous X-Y Phase Correlation Trace
         ctx.strokeStyle = colors.primary;
         ctx.lineWidth = 1.5;
         ctx.globalAlpha = 0.85;
@@ -288,8 +371,6 @@ function renderFrame() {
         for (let i = 0; i < pts; i++) {
             const lVal = timeDataL[i] || timeData[i] || 0;
             const rVal = timeDataR[i] || timeData[i] || 0;
-            // Mid = (L + R) * 0.707 (Vertical Axis Y, up is negative Y in canvas)
-            // Side = (L - R) * 0.707 (Horizontal Axis X)
             const mid = (lVal + rVal) * 0.707;
             const side = (lVal - rVal) * 0.707;
             const px = cx + side * radius;
@@ -300,7 +381,6 @@ function renderFrame() {
         ctx.stroke();
         ctx.globalAlpha = 1.0;
 
-        // Draw Phase Correlation Meter Bar bottom left (-1 to +1)
         const barW = 120, barH = 8, bx = 20, by = h - 25;
         ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
         ctx.fillRect(bx, by, barW, barH);
@@ -311,49 +391,52 @@ function renderFrame() {
         ctx.textAlign = 'left';
         ctx.fillText(`Phase: ${phaseCorrelation >= 0 ? '+' : ''}${phaseCorrelation.toFixed(2)}`, bx, by - 6);
 
-        // Draw EBU R128 LUFS Readout bottom right
         ctx.textAlign = 'right';
         ctx.fillStyle = lufsIntegrated > -14 ? '#f59e0b' : colors.secondary;
         ctx.fillText(`LUFS: ${lufsIntegrated.toFixed(1)} dB`, w - 20, h - 18);
-        return;
-    }
-
-    // Draw glowing FFT spectrum bars
-    const barWidth = (w / freqData.length) * 1.8;
-    let x = 0;
-    for (let i = 0; i < freqData.length; i++) {
-        const val = freqData[i] / 255.0;
-        const barHeight = val * (h * 0.75);
-        if (barHeight > 2) {
-            ctx.fillStyle = colors.primary;
-            ctx.globalAlpha = 0.3 + val * 0.5;
-            ctx.fillRect(x, h - barHeight, barWidth - 1, barHeight);
+    } else {
+        const barWidth = (w / freqData.length) * 1.8;
+        let x = 0;
+        for (let i = 0; i < freqData.length; i++) {
+            const val = freqData[i] / 255.0;
+            const barHeight = val * (h * 0.75);
+            if (barHeight > 2) {
+                ctx.fillStyle = colors.primary;
+                ctx.globalAlpha = 0.3 + val * 0.5;
+                ctx.fillRect(x, h - barHeight, barWidth - 1, barHeight);
+            }
+            x += barWidth;
+            if (x > w) break;
         }
-        x += barWidth;
-        if (x > w) break;
-    }
-    ctx.globalAlpha = 1.0;
+        ctx.globalAlpha = 1.0;
 
-    // Draw oscilloscope time waveform
-    ctx.strokeStyle = colors.accent;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    const sliceWidth = w / timeData.length;
-    let tx = 0;
-    for (let i = 0; i < timeData.length; i++) {
-        const v = timeData[i];
-        const ty = (h / 2) + v * (h * 0.45);
-        if (i === 0) ctx.moveTo(tx, ty);
-        else ctx.lineTo(tx, ty);
-        tx += sliceWidth;
-    }
-    ctx.stroke();
+        ctx.strokeStyle = colors.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        const sliceWidth = w / timeData.length;
+        let tx = 0;
+        for (let i = 0; i < timeData.length; i++) {
+            const v = timeData[i];
+            const ty = (h / 2) + v * (h * 0.45);
+            if (i === 0) ctx.moveTo(tx, ty);
+            else ctx.lineTo(tx, ty);
+            tx += sliceWidth;
+        }
+        ctx.stroke();
 
-    // Subtle center reference line
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
-    ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, h / 2);
+        ctx.lineTo(w, h / 2);
+        ctx.stroke();
+    }
+
+    // Top-Left Audio Telemetry HUD Stamp
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    const modeBadge = vizMode.toUpperCase();
+    const lufsVal = lufsIntegrated.toFixed(1);
+    ctx.fillText(`[${modeBadge}] LUFS: ${lufsVal} dB | BASS: ${Math.round(bassEnergy*100)}% | MIDS: ${Math.round(midEnergy*100)}% | TREB: ${Math.round(trebleEnergy*100)}%`, 12, 18);
 }

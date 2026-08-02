@@ -144,8 +144,16 @@ impl AudioRingBuffer {
         }
     }
 
-    fn pop_stereo(&self) -> (f32, f32) {
-        self.queue.pop().unwrap_or((0.0, 0.0))
+    fn pop_stereo(&self, last_val: &mut (f32, f32)) -> (f32, f32) {
+        if let Some(val) = self.queue.pop() {
+            *last_val = val;
+            val
+        } else {
+            // H1 FIX: Rapidly fade to zero instead of emitting hard clicks (0.0)
+            last_val.0 *= 0.8;
+            last_val.1 *= 0.8;
+            *last_val
+        }
     }
 }
 
@@ -273,11 +281,12 @@ fn setup_default_audio_stream(
     let mut stream_config: StreamConfig = config.into();
 
     if exclusive {
-        log::info!("⚡ Configuring WASAPI Exclusive Mode (32-sample hardware micro-buffer)...");
+        log::info!("⚡ Configuring WASAPI Exclusive Mode (hardware default buffer)...");
     } else {
-        log::info!("ℹ️ Configuring WASAPI Shared Mode (64-sample buffer alignment)...");
+        log::info!("ℹ️ Configuring WASAPI Shared Mode...");
     }
-    stream_config.buffer_size = cpal::BufferSize::Fixed(if exclusive { 32 } else { 64 });
+    // C3 FIX: Let the OS dictate the optimal buffer size. Forcing 32 or 64 causes cpal to panic on unsupported DACs.
+    stream_config.buffer_size = cpal::BufferSize::Default;
 
     let err_fn = |err| log::error!("Audio output stream error: {}", err);
 
@@ -285,48 +294,55 @@ fn setup_default_audio_stream(
     let elevated_i16 = elevated_f32.clone();
 
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [f32], _| {
-                if !elevated_f32.swap(true, Ordering::Relaxed) {
-                    #[cfg(target_os = "windows")]
-                    win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
-                }
-                let guard = &*ring;
-                let dsp = DspEngine::new(); // In a real app, this would be Arc<Mutex<DspEngine>>
-                for frame in data.chunks_mut(2) {
-                    let (l, r) = guard.pop_stereo();
-                    let (l_out, r_out) = dsp.process_64bit(l, r);
-                    if frame.len() == 2 {
-                        frame[0] = l_out;
-                        frame[1] = r_out;
-                    } else if !frame.is_empty() {
-                        frame[0] = (l_out + r_out) * 0.5;
+        SampleFormat::F32 => {
+            // C1 FIX: Instantiate DspEngine ONCE outside the hot audio loop
+            let mut dsp = DspEngine::new();
+            let mut last_val = (0.0, 0.0);
+            device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _| {
+                    if !elevated_f32.swap(true, Ordering::Relaxed) {
+                        #[cfg(target_os = "windows")]
+                        win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
                     }
-                }
-            },
-            err_fn,
-            None,
-        )?,
-        SampleFormat::I16 => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [i16], _| {
-                if !elevated_i16.swap(true, Ordering::Relaxed) {
-                    #[cfg(target_os = "windows")]
-                    win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
-                }
-                let guard = &*ring;
-                for frame in data.chunks_mut(2) {
-                    let (l, r) = guard.pop_stereo();
-                    if frame.len() == 2 {
-                        frame[0] = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                        frame[1] = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    let guard = &*ring;
+                    for frame in data.chunks_mut(2) {
+                        let (l, r) = guard.pop_stereo(&mut last_val);
+                        let (l_out, r_out) = dsp.process_64bit(l, r);
+                        if frame.len() == 2 {
+                            frame[0] = l_out;
+                            frame[1] = r_out;
+                        } else if !frame.is_empty() {
+                            frame[0] = (l_out + r_out) * 0.5;
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        )?,
+                },
+                err_fn,
+                None,
+            )?
+        },
+        SampleFormat::I16 => {
+            let mut last_val = (0.0, 0.0);
+            device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], _| {
+                    if !elevated_i16.swap(true, Ordering::Relaxed) {
+                        #[cfg(target_os = "windows")]
+                        win_rt::HighResTimerGuard::elevate_current_thread_to_realtime();
+                    }
+                    let guard = &*ring;
+                    for frame in data.chunks_mut(2) {
+                        let (l, r) = guard.pop_stereo(&mut last_val);
+                        if frame.len() == 2 {
+                            frame[0] = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            frame[1] = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        },
         _ => return Err("Unsupported sample format".into()),
     };
 
@@ -347,8 +363,8 @@ fn setup_default_audio_capture(
     let sample_format = config.sample_format();
     let mut stream_config: StreamConfig = config.into();
 
-    log::info!("⚡ Configuring WASAPI Loopback Capture Mode (32-sample hardware micro-buffer)...");
-    stream_config.buffer_size = cpal::BufferSize::Fixed(32);
+    log::info!("⚡ Configuring WASAPI Loopback Capture Mode...");
+    stream_config.buffer_size = cpal::BufferSize::Default;
 
     let err_fn = |err| log::error!("Audio capture stream error: {}", err);
 

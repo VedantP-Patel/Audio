@@ -152,8 +152,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                             console.error('Invalid E2EE key length: expected 32 hex bytes, got', matches ? matches.length : 0);
                         } else {
                             const bytes = new Uint8Array(matches.map(byte => parseInt(byte, 16)));
+                            const newCrypto = AudioCrypto.from_key(bytes);
                             if (this.crypto) { this.crypto.free(); }
-                            this.crypto = AudioCrypto.from_key(bytes);
+                            this.crypto = newCrypto;
                         }
                     } catch (e) {
                         console.error('Failed to init AudioCrypto in player:', e);
@@ -209,7 +210,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const hasPtp = (headerView[0] & 0x20) !== 0;
                 const formatTag = headerView[0] & 0x1F;
                 const headerLen = (hasPtp && ab.byteLength >= 16) ? 16 : 8;
-                const originTimeMs = (hasPtp && ab.byteLength >= 16) ? new Float64Array(ab, 8, 1)[0] : 0;
+                const originTimeMs = (hasPtp && ab.byteLength >= 16) ? new DataView(ab).getFloat64(8, true) : 0;
 
                 const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
                 if (sampleRateCode > 0 && sampleRateCode !== Math.round(this.sampleRateVal)) {
@@ -234,7 +235,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 if (formatTag === 3) frameCount = payloadLen >> 4;
                 else if (formatTag === 4 || formatTag === 5) frameCount = Math.floor(payloadLen / 6);
                 else if (formatTag === 1) frameCount = payloadLen >> 3;
-                else frameCount = payloadLen >> 2;
+                else if (formatTag === 0 || formatTag === 2) frameCount = payloadLen >> 2;
+                else frameCount = 0;
 
                 // Option D: Kalman Filter / DLL dynamic jitter buffer tracking
                 const nowMs = typeof currentTime !== 'undefined' ? (currentTime * 1000) : Date.now();
@@ -518,9 +520,10 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
             let readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
             const ringCapacity = this.sharedPayload.length;
+            if (!this._prefixBytes) this._prefixBytes = new Uint8Array(4);
             while (((writeHead - readTail) >>> 0) >= 4) {
-                const prefixBytes = new Uint8Array(4);
-                const prefixOffset = readTail % ringCapacity;
+                const prefixBytes = this._prefixBytes;
+                const prefixOffset = (readTail >>> 0) % ringCapacity;
                 if (prefixOffset + 4 <= ringCapacity) {
                     prefixBytes.set(this.sharedPayload.subarray(prefixOffset, prefixOffset + 4));
                 } else {
@@ -531,6 +534,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 const len = new DataView(prefixBytes.buffer).getUint32(0, true);
                 
                 if (len <= 8 || len > ringCapacity) {
+                    // M4 FIX: If len is corrupted (bit-flip giving a huge value like 2^32-1),
+                    // advancing readTail by `len + 4` overflows Int32Array and permanently
+                    // corrupts the ring pointer. Cap the skip to ringCapacity bytes.
                     readTail += (len > ringCapacity ? 4 : len + 4);
                     Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
                     continue;
@@ -539,7 +545,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 
                 let ab = new ArrayBuffer(len);
                 let dest = new Uint8Array(ab);
-                const payloadOffset = (readTail + 4) % ringCapacity;
+                const payloadOffset = ((readTail + 4) >>> 0) % ringCapacity;
                 if (payloadOffset + len <= ringCapacity) {
                     dest.set(this.sharedPayload.subarray(payloadOffset, payloadOffset + len));
                 } else {
@@ -965,8 +971,14 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                         outL[i] = (finalL + finalR) * 0.5;
                     }
 
-                    this.prevSampleL = this.lastSampleL; this.lastSampleL = interpL;
-                    this.prevSampleR = this.lastSampleR; this.lastSampleR = interpR;
+                    this.prevSampleL = this.lastSampleL;
+                    this.prevSampleR = this.lastSampleR;
+                    // H6 FIX: Store post-gain/post-limiter finalL/R as the decay seed for
+                    // the underrun path. Previously stored pre-gain interpL/interpR, which
+                    // meant the underrun path applied gain AGAIN to an already-different
+                    // scale value, causing a level jump (pop) at each underrun transition.
+                    this.lastSampleL = finalL;
+                    this.lastSampleR = finalR;
 
                     if (t === 0 && this.readStep === 1.0) {
                         this.readIdxFloat = (idx0 + 1) & bufMask;
@@ -976,8 +988,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     }
                 }
                 // === [END_LEGACY_JS_FALLBACK] ===
-                const newReadInt = this.readIdxFloat | 0;
-                this.count = Math.max(0, this.count - ((newReadInt - oldReadInt + this.BUFFER_SIZE) & (this.BUFFER_SIZE - 1)));
+                // M5 FIX: The old delta `(newReadInt - oldReadInt + BUFFER_SIZE) & (BUFFER_SIZE-1)`
+                // wraps when readStep > 1.0 causes more than BUFFER_SIZE/2 samples to be consumed
+                // in a single block, producing a wildly incorrect (sometimes negative) count that
+                // breaks the jitter buffer permanently. Use Math.round(frameCount * readStep)
+                // to match exactly what the WASM kernel path accounts for.
+                this.count = Math.max(0, this.count - Math.round(frameCount * this.readStep));
             }
 
             if (this.profile === 'auto' || this.profile === 'auto-max') {
