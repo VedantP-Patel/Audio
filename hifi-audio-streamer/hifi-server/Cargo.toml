@@ -14,7 +14,6 @@ futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"
-env_logger = "0.11"
 http = "1.1"
 uuid = { version = "1.8", features = ["v4"] }
 rand = "0.8"
@@ -24,6 +23,13 @@ governor = { version = "0.10.4", features = ["std"] }
 axum-extra = { version = "0.12.6", features = ["typed-header"] }
 headers = "0.4.1"
 parking_lot = "0.12"
+subtle = "2"
+dashmap = "6.2.1"
+metrics = "0.24.6"
+metrics-exporter-prometheus = "0.18.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+if-addrs = "0.15.0"
 
 [profile.release]
 lto = "fat"

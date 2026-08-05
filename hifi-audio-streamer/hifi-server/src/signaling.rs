@@ -28,6 +28,7 @@ pub struct AppState {
     pub udp_socket: Option<Arc<UdpSocket>>,
     pub native_listeners: Arc<RwLock<HashMap<std::net::SocketAddr, std::time::Instant>>>,
     pub ip_rate_limiter: Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
+    pub prometheus_handle: metrics_exporter_prometheus::PrometheusHandle,
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +180,8 @@ async fn verify_broadcaster_token(state: &AppState, client_id: &str, provided_to
     if let Some(room) = r_guard.get(&pin) {
         if room.broadcaster_id == client_id {
             if let Some(token) = provided_token {
-                return room.token == token;
+                use subtle::ConstantTimeEq;
+                return room.token.as_bytes().ct_eq(token.as_bytes()).into();
             }
         }
     }
@@ -250,7 +252,7 @@ async fn broadcast_listener_update(state: &AppState, broadcaster_id: &str) {
 
 pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (client_tx, mut client_rx) = mpsc::channel::<Vec<Message>>(256);
+    let (client_tx, mut client_rx) = mpsc::channel::<Vec<Message>>(64);
 
     let client_id = Uuid::new_v4().to_string();
     let conn_type = classify_receiver_ip(&client_ip);
@@ -338,9 +340,14 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             // Multicast send — no lock held
                             let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
                             // Unicast sends — no lock held
-                            for addr in native_targets {
-                                let _ = udp.send_to(&bin, addr).await;
-                            }
+                            let futures = native_targets.into_iter().map(|addr| {
+                                let udp = udp.clone();
+                                let bin = bin.clone();
+                                async move {
+                                    let _ = udp.send_to(&bin, addr).await;
+                                }
+                            });
+                            futures_util::future::join_all(futures).await;
                         }
 
                         let targets: Vec<mpsc::Sender<Vec<Message>>> = {
@@ -431,7 +438,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 };
 
                                 if let Some(room) = room_data {
-                                    let valid = provided_token.as_ref() == Some(&room.token);
+                                    let valid = provided_token.as_deref().map(|t| {
+                                        use subtle::ConstantTimeEq;
+                                        t.as_bytes().ct_eq(room.token.as_bytes()).into()
+                                    }).unwrap_or(false);
                                     if !valid {
                                         send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Invalid or missing token for existing PIN. Room is already owned by someone else." })).await;
                                         continue;
@@ -997,53 +1007,14 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             }
                         }
                         "audio-stream-chunk" => {
-                            if let Some(chunk) = payload.get("chunk") {
-                                let mut targets = Vec::new();
-                                {
-                                    let rec_guard = state.receivers.read().await;
-                                    for (rec_id, info) in rec_guard.iter() {
-                                        if info.broadcaster_id == client_id {
-                                            targets.push(rec_id.clone());
-                                        }
-                                    }
-                                }
-                                for rec_id in targets {
-                                    send_sio_event(
-                                        &state.clients,
-                                        &rec_id,
-                                        "audio-stream-chunk",
-                                        chunk.clone(),
-                                    )
-                                    .await;
-                                }
-                            } else {
-                                pending_binary = Some(PendingBinary::Broadcast);
-                            }
+                            pending_binary = Some(PendingBinary::Broadcast);
                         }
                         "audio-stream-chunk-targeted" => {
                             if let Some(target_id) =
                                 payload.get("target").and_then(|v| v.as_str())
                             {
-                                if let Some(chunk) = payload.get("chunk") {
-                                    let is_valid_target = {
-                                        let recs = state.receivers.read().await;
-                                        recs.get(target_id)
-                                            .map(|info| info.broadcaster_id == client_id)
-                                            .unwrap_or(false)
-                                    };
-                                    if is_valid_target {
-                                        send_sio_event(
-                                            &state.clients,
-                                            target_id,
-                                            "audio-stream-chunk-targeted",
-                                            chunk.clone(),
-                                        )
-                                        .await;
-                                    }
-                                } else {
-                                    pending_binary =
-                                        Some(PendingBinary::Targeted(target_id.to_string()));
-                                }
+                                pending_binary =
+                                    Some(PendingBinary::Targeted(target_id.to_string()));
                             }
                         }
                         _ => {}

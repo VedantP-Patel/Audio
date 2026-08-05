@@ -27,7 +27,11 @@ use crate::http::{discover_handler, ice_servers_handler, metrics_handler, networ
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
+        .init();
+    let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
+    let prometheus_handle = builder.install_recorder().expect("Failed to install Prometheus recorder");
     info!("── Starting HiFi Rust Async Server v7.0.0 ──");
 
     let udp_socket = match setup_udp_multicast().await {
@@ -49,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         udp_socket,
         native_listeners: Arc::new(RwLock::new(HashMap::new())),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
+        prometheus_handle,
     };
 
     // Spawn a background task to listen for UDP HIFI_PING from Android clients.

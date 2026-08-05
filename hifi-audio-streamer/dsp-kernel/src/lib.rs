@@ -52,6 +52,7 @@ pub struct DspKernel {
     /// Kalman DLL Jitter tracking
     sigma_rtt_ms: f32,
     dynamic_headroom_ms: f32,
+    ppm_estimate: f32,
     /// 4x true-peak oversampler: polyphase FIR coeffs (4 phases x TP_TAPS), history, and write idx.
     tp_coeffs: Vec<f32>,
     tp_hist_l: [f32; TP_TAPS],
@@ -92,6 +93,7 @@ impl DspKernel {
             sinc_table: Vec::new(),
             sigma_rtt_ms: 0.5,
             dynamic_headroom_ms: 5.0,
+            ppm_estimate: 0.0,
             tp_coeffs: Vec::new(),
             tp_hist_l: [0.0; TP_TAPS],
             tp_hist_r: [0.0; TP_TAPS],
@@ -419,10 +421,14 @@ impl DspKernel {
         let isp_peak = isp_l.max(isp_r);
         let ceiling = 0.995; // -0.04 dBFS digital limiter ceiling
 
+        let attack_coeff = 0.5; // Fast attack
+        let release_coeff = 0.001; // Smooth release
+
         if isp_peak * self.limiter_gain > ceiling {
-            self.limiter_gain = ceiling / isp_peak.max(1e-6);
+            let target_gain = ceiling / isp_peak.max(1e-6);
+            self.limiter_gain += (target_gain - self.limiter_gain) * attack_coeff;
         } else {
-            self.limiter_gain = (self.limiter_gain + 0.0001).min(1.0);
+            self.limiter_gain += (1.0 - self.limiter_gain) * release_coeff;
         }
 
         (l * self.limiter_gain, r * self.limiter_gain)
@@ -441,11 +447,22 @@ impl DspKernel {
     pub fn update_kalman_dll(&mut self, jitter_error_ms: f32, base_block_ms: f32) -> f32 {
         self.sigma_rtt_ms = 0.95 * self.sigma_rtt_ms + 0.05 * jitter_error_ms;
         self.dynamic_headroom_ms = (base_block_ms + 3.0 * self.sigma_rtt_ms).clamp(0.33, 5.0);
+        
+        // Map jitter error directly to PPM correction (proportional controller)
+        // e.g. if we are behind by 1ms, speed up. 1ms over 1s is 1000 PPM.
+        // Using a gentle proportional gain of 10.0 to avoid overshoot.
+        let target_ppm = (jitter_error_ms * 10.0).clamp(-500.0, 500.0);
+        self.ppm_estimate = self.ppm_estimate * 0.9 + target_ppm * 0.1;
+        
         self.dynamic_headroom_ms
     }
 
     pub fn get_dynamic_headroom_ms(&self) -> f32 {
         self.dynamic_headroom_ms
+    }
+
+    pub fn get_ppm_estimate(&self) -> f32 {
+        self.ppm_estimate
     }
 
     pub fn get_sigma_rtt_ms(&self) -> f32 {

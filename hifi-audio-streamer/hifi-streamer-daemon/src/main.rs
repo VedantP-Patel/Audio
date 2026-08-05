@@ -237,7 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             if bin.len() >= 8 && bin.len() % 4 == 0 {
                                                 let sample_count = bin.len() / 4 / 2;
                                                 let floats: Vec<f32> = bin.chunks_exact(4)
-                                                    .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                                                    .map(|c| c.try_into().map(f32::from_ne_bytes).unwrap_or(0.0))
                                                     .collect();
                                                 let (left, right) = floats.split_at(sample_count);
                                                 _ring.push_stereo(left, right);
@@ -425,7 +425,7 @@ async fn handle_client(
                         if bin.len() >= 8 && bin.len() % 4 == 0 {
                             let sample_count = bin.len() / 4 / 2;
                             let floats: Vec<f32> = bin.chunks_exact(4)
-                                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                                .map(|c| c.try_into().map(f32::from_ne_bytes).unwrap_or(0.0))
                                 .collect();
                             let (left, right) = floats.split_at(sample_count);
                             ring.push_stereo(left, right);

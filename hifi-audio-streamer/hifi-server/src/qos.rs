@@ -23,7 +23,7 @@ pub async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Erro
     
     // Apply DSCP Expedited Forwarding (QoS) to prioritize audio over standard Wi-Fi traffic.
     if let Err(e) = socket.set_tos(DSCP_VOICE_QOS) {
-        log::warn!("Could not set TOS/DSCP QoS (requires Admin/Root on some OSs): {}", e);
+        tracing::warn!("Could not set TOS/DSCP QoS (requires Admin/Root on some OSs): {}", e);
     }
 
     // Reverted OPT-8: Pinning OS send buffer to 4KB caused WSAEWOULDBLOCK on Windows,

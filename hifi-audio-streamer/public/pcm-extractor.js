@@ -244,34 +244,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     }
                 }
             } else {
-                // === [START_LEGACY_JS_FALLBACK] ===
-                for (let i = 0; i < frameCount; i++) {
-                    const rawL = leftChannel[i];
-                    const rawR = rightChannel[i];
-                    let yL, yR;
-
-                    if (isFloatMode) {
-                        // 100% Bit-Perfect Native Pass-Through for Float modes without DC blocking filter coloration
-                        yL = rawL;
-                        yR = rawR;
-                    } else {
-                        // SQ1: DC Blocking filter (y[n] = x[n] - x[n-1] + R * y[n-1]) for integer quantization modes
-                        yL = rawL - this.dcX_L + coeff * this.dcY_L;
-                        yR = rawR - this.dcX_R + coeff * this.dcY_R;
-                        this.dcX_L = rawL; this.dcY_L = yL;
-                        this.dcX_R = rawR; this.dcY_R = yR;
-                    }
-
-                    this.bufferL[this.bufferIndex] = yL;
-                    this.bufferR[this.bufferIndex] = yR;
-                    this.bufferIndex++;
-
-                    if (this.bufferIndex >= this.BATCH_SIZE) {
-                        this.flushBuffer();
-                        this.bufferIndex = 0;
-                    }
-                }
-                // === [END_LEGACY_JS_FALLBACK] ===
+                // Legacy JavaScript fallback block pruned via automated maintenance tool (npm run prune-legacy)
             }
         }
         return true;

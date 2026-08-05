@@ -147,10 +147,17 @@ impl DspWorkerOrchestrator {
         // to prevent arbitrary Wasm memory corruption if JS passes a bogus length.
         let safe_cap = ring_payload_cap_samples.min(1_000_000).max(1);
 
-        // Read pointers atomically / volatile from ring_header_ptr
+        // PERF-8: Read pointers atomically from ring_header_ptr
         // Index 0 is writeHead, Index 4 (16 bytes) is readTail
-        let mut write_head = (unsafe { core::ptr::read_volatile(ring_header_ptr) as usize }) % safe_cap;
-        let read_tail = (unsafe { core::ptr::read_volatile(ring_header_ptr.add(4)) as usize }) % safe_cap;
+        let (write_head_atomic, read_tail_atomic) = unsafe {
+            (
+                &*(ring_header_ptr as *const core::sync::atomic::AtomicU32),
+                &*(ring_header_ptr.add(4) as *const core::sync::atomic::AtomicU32)
+            )
+        };
+
+        let mut write_head = (write_head_atomic.load(core::sync::atomic::Ordering::Acquire) as usize) % safe_cap;
+        let read_tail = (read_tail_atomic.load(core::sync::atomic::Ordering::Acquire) as usize) % safe_cap;
 
         // Decode based on format tag (0: 16-bit PCM, 1: 32-bit Float, 4: 24-bit PCM)
         if format_tag == 1 {
@@ -255,9 +262,7 @@ impl DspWorkerOrchestrator {
         }
 
         // Atomically update writeHead pointer at index 0
-        unsafe {
-            core::ptr::write_volatile(ring_header_ptr, write_head as u32);
-        }
+        write_head_atomic.store(write_head as u32, core::sync::atomic::Ordering::Release);
         self.processed_packets += 1;
         samples_pushed
     }

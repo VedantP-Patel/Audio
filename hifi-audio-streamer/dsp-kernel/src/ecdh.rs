@@ -47,9 +47,17 @@ pub fn encrypt_master_key(shared_secret: &[u8], master_key: &[u8]) -> Result<Vec
     }
     let key = Key::from_slice(shared_secret);
     let cipher = ChaCha20Poly1305::new(key);
-    let nonce = Nonce::from_slice(b"hifi-ecdh-00");
+    
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes).map_err(|_| JsValue::from_str("RNG failed"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    
     let ciphertext = cipher.encrypt(nonce, master_key).map_err(|_| JsValue::from_str("Encryption failed"))?;
-    Ok(ciphertext)
+    
+    let mut result = Vec::with_capacity(12 + ciphertext.len());
+    result.extend_from_slice(&nonce_bytes);
+    result.extend_from_slice(&ciphertext);
+    Ok(result)
 }
 
 #[wasm_bindgen]
@@ -58,9 +66,16 @@ pub fn decrypt_master_key(shared_secret: &[u8], ciphertext: &[u8]) -> Result<Vec
     if shared_secret.len() != 32 {
         return Err(JsValue::from_str("Invalid shared secret length"));
     }
+    if ciphertext.len() < 12 {
+        return Err(JsValue::from_str("Ciphertext too short"));
+    }
+    
     let key = Key::from_slice(shared_secret);
     let cipher = ChaCha20Poly1305::new(key);
-    let nonce = Nonce::from_slice(b"hifi-ecdh-00");
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| JsValue::from_str("Decryption failed"))?;
+    
+    let nonce = Nonce::from_slice(&ciphertext[0..12]);
+    let actual_ciphertext = &ciphertext[12..];
+    
+    let plaintext = cipher.decrypt(nonce, actual_ciphertext).map_err(|_| JsValue::from_str("Decryption failed"))?;
     Ok(plaintext)
 }

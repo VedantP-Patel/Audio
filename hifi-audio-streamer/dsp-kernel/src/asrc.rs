@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
-pub const ASRC_PHASES: usize = 64;
-pub const ASRC_TAPS: usize = 8;
+pub const ASRC_PHASES: usize = 128;
+pub const ASRC_TAPS: usize = 32;
 
 /// Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -61,9 +61,12 @@ impl AsrcPllEngine {
                 } else {
                     (PI * x).sin() / (PI * x)
                 };
-                // Blackman window for maximum stopband attenuation (> 110 dB)
-                let window = 0.42 - 0.5 * (2.0 * PI * (t as f32) / (ASRC_TAPS as f32 - 1.0)).cos()
-                    + 0.08 * (4.0 * PI * (t as f32) / (ASRC_TAPS as f32 - 1.0)).cos();
+                // Blackman-Harris window for maximum stopband attenuation (> 92 dB)
+                let n = (t as f32) / (ASRC_TAPS as f32 - 1.0);
+                let window = 0.35875 
+                    - 0.48829 * (2.0 * PI * n).cos() 
+                    + 0.14128 * (4.0 * PI * n).cos() 
+                    - 0.01168 * (6.0 * PI * n).cos();
                 let coeff = sinc * window;
                 self.poly_table[p * ASRC_TAPS + t] = coeff;
                 sum += coeff;

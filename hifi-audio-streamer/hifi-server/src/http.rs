@@ -130,35 +130,39 @@ pub async fn register_receiver_handler(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Query(params): axum::extract::Query<RegisterParams>,
 ) -> impl axum::response::IntoResponse {
-    let client_ip: std::net::IpAddr = if let Some(ref ip_str) = params.ip {
-        ip_str.parse().ok()
-    } else {
-        None
-    }
-    .or_else(|| {
-        headers.get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
-    })
-    .or_else(|| {
-        headers.get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse().ok())
-    })
-    .unwrap_or_else(|| addr.ip());
+    let client_ip_str = headers.get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers.get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').last())
+                .map(|s| s.trim())
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| addr.ip().to_string());
 
+    if state.ip_rate_limiter.check_key(&client_ip_str).is_err() {
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(serde_json::json!({ "error": "Rate limit exceeded" }))).into_response();
+    }
+
+    let client_ip: std::net::IpAddr = client_ip_str.parse().unwrap_or_else(|_| addr.ip());
     let udp_addr = std::net::SocketAddr::new(client_ip, params.port);
     
     {
         let mut l = state.native_listeners.write().await;
+        // SEC-4: Cap size to 256 to prevent memory DoS
+        if l.len() >= 256 {
+            if let Some(oldest) = l.clone().into_iter().min_by_key(|(_, t)| *t) {
+                l.remove(&oldest.0);
+            }
+        }
         l.insert(udp_addr, std::time::Instant::now());
         l.retain(|_, time| time.elapsed().as_secs() < 60);
     }
     
     log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
     
-    axum::Json(serde_json::json!({ "status": "ok", "registered": udp_addr.to_string() }))
+    axum::Json(serde_json::json!({ "status": "ok", "registered": udp_addr.to_string() })).into_response()
 }
 
 pub async fn ice_servers_handler() -> impl IntoResponse {
@@ -260,41 +264,50 @@ pub async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrPar
     (http::StatusCode::INTERNAL_SERVER_ERROR, [(axum::http::header::CONTENT_TYPE, "text/plain")], vec![]).into_response()
 }
 
-pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn metrics_handler(
+    State(state): State<AppState>,
+    auth: Option<TypedHeader<Authorization<Bearer>>>,
+) -> impl IntoResponse {
+    let token = match auth {
+        Some(TypedHeader(Authorization(bearer))) => bearer.token().to_string(),
+        None => return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Missing token" }))).into_response(),
+    };
+
+    let mut is_authorized = false;
+    {
+        let r_guard = state.rooms.read().await;
+        for room in r_guard.values() {
+            if room.token == token {
+                is_authorized = true;
+                break;
+            }
+        }
+    }
+
+    if !is_authorized {
+        return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Invalid token" }))).into_response();
+    }
+
     let rm_guard = state.rooms.read().await;
     let b_guard = state.broadcasters.read().await;
     let r_guard = state.receivers.read().await;
     let c_guard = state.clients.read().await;
     
-    let rooms_cnt = rm_guard.len();
-    let broadcaster_cnt = b_guard.len();
-    let receivers_cnt = r_guard.len();
-    let clients_cnt = c_guard.len();
+    metrics::gauge!("hifi_streamer_rooms").set(rm_guard.len() as f64);
+    metrics::gauge!("hifi_streamer_broadcasters").set(b_guard.len() as f64);
+    metrics::gauge!("hifi_streamer_receivers").set(r_guard.len() as f64);
+    metrics::gauge!("hifi_streamer_active_clients").set(c_guard.len() as f64);
     
     drop(c_guard);
     drop(r_guard);
     drop(b_guard);
     drop(rm_guard);
 
-    let metrics_text = format!(
-        "# HELP hifi_streamer_active_clients Current active client WebSocket connections\n\
-         # TYPE hifi_streamer_active_clients gauge\n\
-         hifi_streamer_active_clients {}\n\
-         # HELP hifi_streamer_broadcasters Current active audio broadcaster nodes\n\
-         # TYPE hifi_streamer_broadcasters gauge\n\
-         hifi_streamer_broadcasters {}\n\
-         # HELP hifi_streamer_receivers Current active receiver endpoints\n\
-         # TYPE hifi_streamer_receivers gauge\n\
-         hifi_streamer_receivers {}\n\
-         # HELP hifi_streamer_rooms Current active room sessions\n\
-         # TYPE hifi_streamer_rooms gauge\n\
-         hifi_streamer_rooms {}\n",
-        clients_cnt, broadcaster_cnt, receivers_cnt, rooms_cnt
-    );
+    let metrics_text = state.prometheus_handle.render();
 
     (
         [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         metrics_text,
-    )
+    ).into_response()
 }
 
