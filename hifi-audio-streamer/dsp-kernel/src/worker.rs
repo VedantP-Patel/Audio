@@ -13,6 +13,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 /// Background Worker Orchestrator structure managing offscreen worker state and ring pointers.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct DspWorkerOrchestrator {
+    #[allow(dead_code)]
     audio_ring_cap: usize,
     room_correction_enabled: bool,
     coeffs: [[f32; 5]; 6],

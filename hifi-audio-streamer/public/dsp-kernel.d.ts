@@ -146,6 +146,14 @@ export class EbuR128LoudnessMeter {
     process_sample(l: number, r: number): void;
 }
 
+export class EcdhKeypair {
+    free(): void;
+    [Symbol.dispose](): void;
+    derive_shared_secret(peer_pub_bytes: Uint8Array): Uint8Array;
+    get_public_key(): Uint8Array;
+    constructor();
+}
+
 /**
  * 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
  */
@@ -236,6 +244,33 @@ export class WasmPacketPool {
 }
 
 /**
+ * **OPT-3: Batch 16-bit TPDF + 2nd-order E-weighted noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved signed 16-bit LE PCM into `dst` (u8).
+ *
+ * Returns the updated PRNG seed.
+ */
+export function batch_dither_int16(frames: number, src_l_ptr: number, src_r_ptr: number, dst_ptr: number, seed_lo: number, seed_hi: number): bigint;
+
+/**
+ * **OPT-3: Batch 24-bit TPDF + 2nd-order noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved 24-bit little-endian PCM into `dst` (u8).
+ *
+ * Called from JavaScript AudioWorklet via WASM memory:
+ * ```js
+ * kernel.batch_dither_int24(frames, srcLPtr, srcRPtr, dstPtr, seed)
+ * ```
+ *
+ * Returns the updated PRNG seed (u64 packed as two u32s via the i64 ABI).
+ */
+export function batch_dither_int24(frames: number, src_l_ptr: number, src_r_ptr: number, dst_ptr: number, seed_lo: number, seed_hi: number): bigint;
+
+export function decrypt_master_key(shared_secret: Uint8Array, ciphertext: Uint8Array): Uint8Array;
+
+export function encrypt_master_key(shared_secret: Uint8Array, master_key: Uint8Array): Uint8Array;
+
+/**
  * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
  */
 export function simd_xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
@@ -249,6 +284,7 @@ export interface InitOutput {
     readonly __wbg_dspkernel_free: (a: number, b: number) => void;
     readonly __wbg_dspworkerorchestrator_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
+    readonly __wbg_ecdhkeypair_free: (a: number, b: number) => void;
     readonly __wbg_get_stereosample_l: (a: number) => number;
     readonly __wbg_get_stereosample_r: (a: number) => number;
     readonly __wbg_hrtfbinauralengine_free: (a: number, b: number) => void;
@@ -266,6 +302,9 @@ export interface InitOutput {
     readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_from_key: (a: number, b: number) => number;
+    readonly batch_dither_int16: (a: number, b: number, c: number, d: number, e: number, f: number) => bigint;
+    readonly batch_dither_int24: (a: number, b: number, c: number, d: number, e: number, f: number) => bigint;
+    readonly decrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly dspkernel_get_dynamic_headroom_ms: (a: number) => number;
     readonly dspkernel_get_limiter_gain_db: (a: number) => number;
     readonly dspkernel_get_read_idx: (a: number) => number;
@@ -293,6 +332,10 @@ export interface InitOutput {
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_new: () => number;
     readonly ebur128loudnessmeter_process_sample: (a: number, b: number, c: number) => void;
+    readonly ecdhkeypair_derive_shared_secret: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly ecdhkeypair_get_public_key: (a: number) => [number, number];
+    readonly ecdhkeypair_new: () => number;
+    readonly encrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly hrtfbinauralengine_new: () => number;
     readonly hrtfbinauralengine_process_binaural: (a: number, b: number, c: number) => number;
     readonly hrtfbinauralengine_set_spatial_width: (a: number, b: number) => void;
@@ -313,9 +356,12 @@ export interface InitOutput {
     readonly wasmpacketpool_new: () => number;
     readonly wasmpacketpool_release_slot: (a: number, b: number) => void;
     readonly stereosample_new: (a: number, b: number) => number;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

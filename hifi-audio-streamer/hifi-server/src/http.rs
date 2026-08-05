@@ -150,9 +150,11 @@ pub async fn register_receiver_handler(
 
     let udp_addr = std::net::SocketAddr::new(client_ip, params.port);
     
-    let mut l = state.native_listeners.lock().await;
-    l.insert(udp_addr, std::time::Instant::now());
-    l.retain(|_, time| time.elapsed().as_secs() < 60);
+    {
+        let mut l = state.native_listeners.write().await;
+        l.insert(udp_addr, std::time::Instant::now());
+        l.retain(|_, time| time.elapsed().as_secs() < 60);
+    }
     
     log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
     
@@ -179,7 +181,7 @@ pub async fn receivers_handler(
 
     let mut is_authorized = false;
     {
-        let r_guard = state.rooms.lock().await;
+        let r_guard = state.rooms.read().await;
         for room in r_guard.values() {
             if room.token == token {
                 is_authorized = true;
@@ -192,7 +194,7 @@ pub async fn receivers_handler(
         return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Invalid token" }))).into_response();
     }
 
-    let recs = state.receivers.lock().await;
+    let recs = state.receivers.read().await;
     let list: Vec<serde_json::Value> = recs.iter().map(|(id, info)| {
         serde_json::json!({
             "id": id,
@@ -259,10 +261,10 @@ pub async fn qr_handler(axum::extract::Query(params): axum::extract::Query<QrPar
 }
 
 pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let rm_guard = state.rooms.lock().await;
-    let b_guard = state.broadcasters.lock().await;
-    let r_guard = state.receivers.lock().await;
-    let c_guard = state.clients.lock().await;
+    let rm_guard = state.rooms.read().await;
+    let b_guard = state.broadcasters.read().await;
+    let r_guard = state.receivers.read().await;
+    let c_guard = state.clients.read().await;
     
     let rooms_cnt = rm_guard.len();
     let broadcaster_cnt = b_guard.len();

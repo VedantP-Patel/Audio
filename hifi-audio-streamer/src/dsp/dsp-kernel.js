@@ -433,6 +433,51 @@ export class EbuR128LoudnessMeter {
 }
 if (Symbol.dispose) EbuR128LoudnessMeter.prototype[Symbol.dispose] = EbuR128LoudnessMeter.prototype.free;
 
+export class EcdhKeypair {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        EcdhKeypairFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_ecdhkeypair_free(ptr, 0);
+    }
+    /**
+     * @param {Uint8Array} peer_pub_bytes
+     * @returns {Uint8Array}
+     */
+    derive_shared_secret(peer_pub_bytes) {
+        const ptr = this.__destroy_into_raw();
+        const ptr0 = passArray8ToWasm0(peer_pub_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.ecdhkeypair_derive_shared_secret(ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get_public_key() {
+        const ret = wasm.ecdhkeypair_get_public_key(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    constructor() {
+        const ret = wasm.ecdhkeypair_new();
+        this.__wbg_ptr = ret;
+        EcdhKeypairFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) EcdhKeypair.prototype[Symbol.dispose] = EcdhKeypair.prototype.free;
+
 /**
  * 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
  */
@@ -701,6 +746,87 @@ export class WasmPacketPool {
 if (Symbol.dispose) WasmPacketPool.prototype[Symbol.dispose] = WasmPacketPool.prototype.free;
 
 /**
+ * **OPT-3: Batch 16-bit TPDF + 2nd-order E-weighted noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved signed 16-bit LE PCM into `dst` (u8).
+ *
+ * Returns the updated PRNG seed.
+ * @param {number} frames
+ * @param {number} src_l_ptr
+ * @param {number} src_r_ptr
+ * @param {number} dst_ptr
+ * @param {number} seed_lo
+ * @param {number} seed_hi
+ * @returns {bigint}
+ */
+export function batch_dither_int16(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi) {
+    const ret = wasm.batch_dither_int16(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi);
+    return BigInt.asUintN(64, ret);
+}
+
+/**
+ * **OPT-3: Batch 24-bit TPDF + 2nd-order noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved 24-bit little-endian PCM into `dst` (u8).
+ *
+ * Called from JavaScript AudioWorklet via WASM memory:
+ * ```js
+ * kernel.batch_dither_int24(frames, srcLPtr, srcRPtr, dstPtr, seed)
+ * ```
+ *
+ * Returns the updated PRNG seed (u64 packed as two u32s via the i64 ABI).
+ * @param {number} frames
+ * @param {number} src_l_ptr
+ * @param {number} src_r_ptr
+ * @param {number} dst_ptr
+ * @param {number} seed_lo
+ * @param {number} seed_hi
+ * @returns {bigint}
+ */
+export function batch_dither_int24(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi) {
+    const ret = wasm.batch_dither_int24(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi);
+    return BigInt.asUintN(64, ret);
+}
+
+/**
+ * @param {Uint8Array} shared_secret
+ * @param {Uint8Array} ciphertext
+ * @returns {Uint8Array}
+ */
+export function decrypt_master_key(shared_secret, ciphertext) {
+    const ptr0 = passArray8ToWasm0(shared_secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.decrypt_master_key(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * @param {Uint8Array} shared_secret
+ * @param {Uint8Array} master_key
+ * @returns {Uint8Array}
+ */
+export function encrypt_master_key(shared_secret, master_key) {
+    const ptr0 = passArray8ToWasm0(shared_secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(master_key, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.encrypt_master_key(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
  * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
  * @param {Uint8Array} primary
  * @param {Uint8Array} parity
@@ -725,6 +851,14 @@ function __wbg_get_imports() {
         },
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
+        },
+        __wbg_getRandomValues_cc7f052a444bb2ce: function() { return handleError(function (arg0, arg1) {
+            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        }, arguments); },
+        __wbindgen_cast_0000000000000001: function(arg0, arg1) {
+            // Cast intrinsic for `Ref(String) -> Externref`.
+            const ret = getStringFromWasm0(arg0, arg1);
+            return ret;
         },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
@@ -757,6 +891,9 @@ const DspWorkerOrchestratorFinalization = (typeof FinalizationRegistry === 'unde
 const EbuR128LoudnessMeterFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_ebur128loudnessmeter_free(ptr, 1));
+const EcdhKeypairFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_ecdhkeypair_free(ptr, 1));
 const HrtfBinauralEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hrtfbinauralengine_free(ptr, 1));
@@ -772,6 +909,12 @@ const StereoSampleFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmPacketPoolFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmpacketpool_free(ptr, 1));
+
+function addToExternrefTable0(obj) {
+    const idx = wasm.__externref_table_alloc();
+    wasm.__wbindgen_externrefs.set(idx, obj);
+    return idx;
+}
 
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
@@ -798,6 +941,15 @@ function getUint8ArrayMemory0() {
     return cachedUint8ArrayMemory0;
 }
 
+function handleError(f, args) {
+    try {
+        return f.apply(this, args);
+    } catch (e) {
+        const idx = addToExternrefTable0(e);
+        wasm.__wbindgen_exn_store(idx);
+    }
+}
+
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
@@ -810,6 +962,12 @@ function passArrayF32ToWasm0(arg, malloc) {
     getFloat32ArrayMemory0().set(arg, ptr / 4);
     WASM_VECTOR_LEN = arg.length;
     return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
 }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });

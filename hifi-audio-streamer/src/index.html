@@ -1955,10 +1955,10 @@
     <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
 
     <div class="app-shell">
-        <!-- ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Left Sidebar Navigation ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ -->
+        <!--  Left Sidebar Navigation  -->
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-header">
-                <div class="logo-icon">((ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢))</div>
+                <div class="logo-icon">((</div>
                 <div class="logo-text">
                     Receiver <span>Dashboard</span>
                     <span class="logo-ver">RX-820 · V.8.0.0-STABLE</span>
@@ -2015,25 +2015,25 @@
                 <div class="sb-presets" style="display:flex;flex-direction:column;gap:0.45rem;">
                     <div class="sb-preset-card active" onclick="applySyncPreset('native', 'float32', 'auto-max', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:var(--cyan);text-transform:uppercase;">ÃƒÂ¢Ã‚Â­Ã‚Â
+                        <div style="font-size:0.6rem;font-weight:800;color:var(--cyan);text-transform:uppercase;">
                             Bit-Perfect Studio</div>
                         <div style="font-size:0.78rem;font-weight:700;color:var(--text);">40ms Locked Quartz Sync</div>
                     </div>
                     <div class="sb-preset-card" onclick="applySyncPreset('esports', 'float32', 'auto-max', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:#f43f5e;text-transform:uppercase;">ÃƒÂ¢Ã…Â¡Ã‚Â¡ Esports
+                        <div style="font-size:0.6rem;font-weight:800;color:#f43f5e;text-transform:uppercase;"> Esports
                             Ultra-Fast</div>
                         <div style="font-size:0.78rem;font-weight:700;color:var(--text);">15ms Direct Low Latency</div>
                     </div>
                     <div class="sb-preset-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:var(--amber);text-transform:uppercase;">ÃƒÂ°Ã…Â¸Ã‚Â§Ã‚Âª
+                        <div style="font-size:0.6rem;font-weight:800;color:var(--amber);text-transform:uppercase;">
                             Double Precision</div>
                         <div style="font-size:0.78rem;font-weight:700;color:var(--text);">64-Bit Float Container</div>
                     </div>
                     <div class="sb-preset-card" onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:#a855f7;text-transform:uppercase;">ÃƒÂ°Ã…Â¸Ã…Â½Ã‚Â§
+                        <div style="font-size:0.6rem;font-weight:800;color:#a855f7;text-transform:uppercase;">
                             Bluetooth Wireless</div>
                         <div style="font-size:0.78rem;font-weight:700;color:var(--text);">200ms Jitter Shield + Wide
                             Deadband</div>
@@ -2053,15 +2053,15 @@
                 </a>
                 <button onclick="toggleTheme()" class="nav-item"
                     style="background:none;border:none;width:100%;text-align:left;">
-                    <span class="nav-icon" id="themeIcon">ÃƒÂ°Ã…Â¸Ã…â€™Ã¢â€žÂ¢</span>
+                    <span class="nav-icon" id="themeIcon"></span>
                     <span id="themeText">Dark Mode</span>
                 </button>
             </div>
         </aside>
 
-        <!-- ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Top Header Bar ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ -->
+        <!--  Top Header Bar  -->
         <header class="top-header">
-            <button class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Toggle Navigation Menu">ÃƒÂ¢Ã‹Å“Ã‚Â°</button>
+            <button class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Toggle Navigation Menu"></button>
             <div class="breadcrumbs">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="7" height="7" />
@@ -2076,28 +2076,28 @@
                     <button class="quick-pill-btn"
                         onclick="applySyncPreset('instant', 'float32', 'instant', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="1.5ms Ultra-Fast">ÃƒÂ°Ã…Â¸Ã…Â¡Ã¢â€šÂ¬ Instant</button>
+                        title="1.5ms Ultra-Fast"> Instant</button>
                     <button class="quick-pill-btn"
                         onclick="applySyncPreset('esports', 'float32', 'auto-max', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="3.5ms Low Latency">ÃƒÂ¢Ã…Â¡Ã‚Â¡ Esports</button>
+                        title="3.5ms Low Latency"> Esports</button>
                     <button class="quick-pill-btn active"
                         onclick="applySyncPreset('native', 'float32', 'auto-max', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--cyan); background:rgba(34,211,238,0.15); color:var(--cyan); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="5ms Studio Bit-Perfect (Note: OS-mixer mediated, ensure OS sample rate matches for literal 1:1 exclusive pass-through)">ÃƒÂ¢Ã‚Â­Ã‚Â
+                        title="5ms Studio Bit-Perfect (Note: OS-mixer mediated, ensure OS sample rate matches for literal 1:1 exclusive pass-through)">
                         Studio</button>
                     <button class="quick-pill-btn"
                         onclick="applySyncPreset('double', 'float64', 'auto-max', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="40ms High Stability">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ‚Â¡ÃƒÂ¯Ã‚Â¸Ã‚Â Stability</button>
+                        title="40ms High Stability"> Stability</button>
                     <button class="quick-pill-btn"
                         onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="200ms Wireless Shield">ÃƒÂ°Ã…Â¸Ã…Â½Ã‚Â§ Bluetooth</button>
+                        title="200ms Wireless Shield"> Bluetooth</button>
                 </div>
 
                 <div class="room-sync-box" style="display:flex; align-items:center; gap:0.4rem; padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-size:0.72rem; font-weight:600;" title="Multi-Device Room Sync Delay Offset (-50ms to +50ms)">
-                    <span>ÃƒÂ°Ã…Â¸Ã‚ÂÃ‚Â  Room Sync:</span>
+                    <span>  Room Sync:</span>
                     <input type="range" id="roomSyncSlider" min="-50" max="50" value="0" step="1" style="width:70px; cursor:pointer;" oninput="updateRoomSyncOffset(this.value)">
                     <span id="roomSyncVal" style="min-width:32px; color:var(--cyan); font-weight:700;">0 ms</span>
                 </div>
@@ -2131,20 +2131,20 @@
         <div class="mob-tab-bar" id="mobTabBar"
             style="display:none; padding:0.45rem 0.65rem; background:var(--surface2); border-bottom:1px solid var(--border); gap:0.35rem; overflow-x:auto; flex-shrink:0;">
             <button class="mob-nav-tab active" onclick="switchNavTab('dashboard', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--cyan); background:var(--cyan); color:#000; font-weight:700; font-size:0.75rem; cursor:pointer;">ÃƒÂ°Ã…Â¸Ã‚ÂÃ‚Â 
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--cyan); background:var(--cyan); color:#000; font-weight:700; font-size:0.75rem; cursor:pointer;"> 
                 Dashboard</button>
             <button class="mob-nav-tab" onclick="switchNavTab('telemetry', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">ÃƒÂ°Ã…Â¸Ã¢â‚¬Å“Ã…Â 
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;"> 
                 Telemetry</button>
             <button class="mob-nav-tab" onclick="switchNavTab('hardware', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">ÃƒÂ¢Ã…Â¡Ã‚Â¡
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
                 Runtime Logs</button>
             <button class="mob-nav-tab" onclick="switchNavTab('settings', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">ÃƒÂ¢Ã…Â¡Ã¢â€žÂ¢ÃƒÂ¯Ã‚Â¸Ã‚Â
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
                 Settings</button>
         </div>
 
-        <!-- ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Main Workspace ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ -->
+        <!--  Main Workspace  -->
         <main class="main-workspace" id="mainWorkspace">
             <!-- Left Column: Parameters & Setup Guide -->
             <div class="col-left">
@@ -2153,7 +2153,7 @@
                     style="display:none; background:linear-gradient(135deg, rgba(34,211,238,0.12), rgba(99,102,241,0.15)); border:1px solid rgba(34,211,238,0.35); border-radius:var(--radius-sm); padding:0.9rem 1.1rem; margin-bottom:1.25rem; box-shadow:0 8px 24px rgba(0,0,0,0.4);">
                     <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:1rem;">
                         <div style="display:flex; align-items:flex-start; gap:0.75rem;">
-                            <span style="font-size:1.35rem; line-height:1;">ÃƒÂ¢Ã…Â¡Ã‚Â¡</span>
+                            <span style="font-size:1.35rem; line-height:1;"></span>
                             <div>
                                 <div
                                     style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:0.88rem; color:var(--cyan); margin-bottom:0.25rem;">
@@ -2161,19 +2161,19 @@
                                 <div style="font-size:0.76rem; color:var(--text2); line-height:1.45;">For sub-10ms
                                     esports or instant latency on mobile devices and laptops, disable Wi-Fi Power Saving
                                     Mode (WMM-PS) or keep your device plugged into power. Power saving introduces
-                                    50ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“150ms of sleep-wake jitter to incoming UDP delivery.</div>
+                                    50 of sleep-wake jitter to incoming UDP delivery.</div>
                             </div>
                         </div>
                         <button onclick="dismissWifiBanner()"
                             style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:0.4rem 0.8rem; font-size:0.74rem; font-weight:700; cursor:pointer; flex-shrink:0; transition:all 0.2s;">Got
-                            It ÃƒÂ¢Ã…â€œÃ¢â‚¬Å“</button>
+                            It </button>
                     </div>
                 </div>
 
                 <!-- Receiver Parameters Card -->
                 <div class="dashboard-card" data-section="settings" data-mobile-panel="params">
                     <div class="card-header">
-                        <div class="card-title">ÃƒÂ¢Ã…Â¡Ã¢â€žÂ¢ÃƒÂ¯Ã‚Â¸Ã‚Â RECEIVER PARAMETERS</div>
+                        <div class="card-title"> RECEIVER PARAMETERS</div>
                     </div>
                     <div class="card-subtitle">Adjust real-time processing and synchronization settings.</div>
 
@@ -2184,7 +2184,7 @@
                             style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:#f43f5e; text-transform:uppercase; margin-bottom:0.2rem;">
-                                ÃƒÂ°Ã…Â¸Ã…Â¡Ã¢â€šÂ¬ Instant</div>
+                                 Instant</div>
                             <div style="font-size:0.82rem; font-weight:700; color:var(--text);">&lt; 2 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Zero Buffer
                                 Pass-Through</div>
@@ -2193,7 +2193,7 @@
                             style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:0.2rem;">
-                                ÃƒÂ¢Ã…Â¡Ã‚Â¡ Esports</div>
+                                 Esports</div>
                             <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~3.5 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Ultra-Low Gaming Sync
                             </div>
@@ -2202,7 +2202,7 @@
                             style="padding:0.75rem; border:1px solid var(--cyan); border-radius:10px; background:rgba(34,211,238,0.12); text-align:left; cursor:pointer; transition:all 0.25s;">
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
-                                ÃƒÂ¢Ã‚Â­Ã‚Â Studio</div>
+                                 Studio</div>
                             <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~5 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Bit-Perfect Wasm DSP
                             </div>
@@ -2211,7 +2211,7 @@
                             style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:#a855f7; text-transform:uppercase; margin-bottom:0.2rem;">
-                                ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ‚Â¡ÃƒÂ¯Ã‚Â¸Ã‚Â Stability</div>
+                                 Stability</div>
                             <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~150 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Wireless &amp; Flaky
                                 Wi-Fi</div>
@@ -2223,7 +2223,7 @@
                         style="background:var(--surface-inset); border:1px solid var(--border); border-radius:10px; padding:0.8rem 1rem;">
                         <summary
                             style="cursor:pointer; font-size:0.82rem; font-weight:700; color:var(--cyan); user-select:none;">
-                            ÃƒÂ¢Ã…Â¡Ã¢â€žÂ¢ÃƒÂ¯Ã‚Â¸Ã‚Â Advanced Tuning &amp; Routing Controls (Manual Buffer, DAC Output, Wake Lock)</summary>
+                             Advanced Tuning &amp; Routing Controls (Manual Buffer, DAC Output, Wake Lock)</summary>
                         <div style="margin-top:1rem; padding-top:0.8rem; border-top:1px solid rgba(255,255,255,0.05);">
                             <div class="param-row">
                                 <div class="param-info">
@@ -2295,7 +2295,7 @@
                                     </select>
                                     <button id="selectSinkBtn" onclick="triggerAudioOutputSelection()"
                                         style="background:var(--surface); border:1px solid var(--border-a); border-radius:var(--radius-sm); color:var(--cyan); padding:0.4rem 0.7rem; font-size:0.75rem; font-weight:600; cursor:pointer; transition:all 0.2s;"
-                                        title="Select Output Device">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂÃ…â€™ Select DAC</button>
+                                        title="Select Output Device"> Select DAC</button>
                                 </div>
                             </div>
 
@@ -2303,7 +2303,7 @@
                                 style="margin-top:0.8rem; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:0.7rem 0.9rem;">
                                 <div class="slider-header">
                                     <span class="param-label" style="font-size:0.85rem;">RAW BUFFER OVERRIDE
-                                        (1ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“256ms)</span>
+                                        (1</span>
                                     <span id="audioBufferText"
                                         style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">5ms</span>
                                 </div>
@@ -2324,7 +2324,7 @@
                             style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.8rem; border-bottom:1px solid rgba(255,255,255,0.06); padding-bottom:0.6rem;">
                             <span
                                 style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:0.85rem; color:var(--cyan); display:flex; align-items:center; gap:0.4rem;">
-                                ÃƒÂ°Ã…Â¸Ã…Â½Ã¢â‚¬ÂºÃƒÂ¯Ã‚Â¸Ã‚Â STUDIO MASTER DSP SUITE
+                                 STUDIO MASTER DSP SUITE
                             </span>
                             <span id="dspPresetBadge"
                                 style="font-family:'JetBrains Mono',monospace; font-size:0.68rem; background:rgba(34,211,238,0.12); color:var(--cyan); padding:0.2rem 0.5rem; border-radius:4px; font-weight:700; cursor:help;"
@@ -2375,7 +2375,7 @@
                         <div style="margin-top:0.65rem; margin-bottom:0.65rem;">
                             <button onclick="openSonarCalibrationModal()"
                                 style="width:100%; background:linear-gradient(135deg, rgba(34,211,238,0.15), rgba(99,102,241,0.15)); border:1px solid var(--cyan); border-radius:8px; padding:0.65rem; color:var(--cyan); font-weight:700; font-size:0.78rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:0.5rem; box-shadow:0 4px 12px rgba(34,211,238,0.1); transition:all 0.2s;">
-                                ÃƒÂ°Ã…Â¸Ã…Â½Ã¢â‚¬ÂºÃƒÂ¯Ã‚Â¸Ã‚Â Sonar Room Acoustic Calibration & Auto-EQ
+                                 Sonar Room Acoustic Calibration & Auto-EQ
                             </button>
                         </div>
 
@@ -2424,7 +2424,7 @@
                 <!-- System Setup Guide Accordion -->
                 <div class="dashboard-card" data-section="settings" data-mobile-panel="guide">
                     <div class="card-header">
-                        <div class="card-title">ÃƒÂ°Ã…Â¸Ã¢â‚¬Å“Ã¢â‚¬â€œ SYSTEM SETUP GUIDE</div>
+                        <div class="card-title"> SYSTEM SETUP GUIDE</div>
                     </div>
                     <div class="card-subtitle" style="margin-bottom:0.8rem;">Follow step-by-step handshake protocols to
                         verify hardware.</div>
@@ -2473,7 +2473,7 @@
 
                     <button onclick="window.open('DOCUMENTATION.md','_blank')"
                         style="width:100%;margin-top:0.5rem;padding:0.7rem;border-radius:var(--radius-sm);background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text2);font-size:0.78rem;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:0.45rem;transition:all 0.2s;">
-                        ÃƒÂ¢Ã¢â‚¬Å“Ã‹Å“ Troubleshooting &amp; Protocol Manual
+                         Troubleshooting &amp; Protocol Manual
                     </button>
                 </div>
 
@@ -2514,7 +2514,7 @@
                         <div style="display:flex;align-items:center;gap:0.75rem;">
                             <span class="card-title" style="font-size:0.95rem;">LIVE TELEMETRY MONITOR</span>
                             <span id="systemStateTag"
-                                style="font-size:0.68rem;font-weight:700;color:var(--text3);background:rgba(255,255,255,0.05);padding:0.25rem 0.6rem;border-radius:6px;border:1px solid var(--border);">ÃƒÂ°Ã…Â¸Ã¢â‚¬Â¢Ã¢â‚¬â„¢
+                                style="font-size:0.68rem;font-weight:700;color:var(--text3);background:rgba(255,255,255,0.05);padding:0.25rem 0.6rem;border-radius:6px;border:1px solid var(--border);">
                                 SYSTEM IDLE</span>
                             <span id="unitStateText" style="display:none;">IDLE / NO SOURCE</span>
                         </div>
@@ -2524,11 +2524,11 @@
                             <div class="live-chip">STATUS: <span id="chipStatus">IDLE</span></div>
                             <div class="live-chip">DRIFT: <span id="chipDrift">0 PPM</span></div>
                             <div class="live-chip">CPU BUDGET: <span id="chipCpuBudget">--%</span></div>
-                            <div class="live-chip">TRUE-PEAK: <span id="chipTruePeak">-ÃƒÂ¢Ã‹â€ Ã…Â¾ dBTP</span></div>
+                            <div class="live-chip">TRUE-PEAK: <span id="chipTruePeak">- Ã…Â¾ dBTP</span></div>
                             <div class="live-chip">LUFS: <span id="chipLufs">-- LUFS</span></div>
                             <div class="live-chip">PHASE: <span id="chipPhase">+1.0</span></div>
                             <div class="live-chip">LISTENERS: <span id="networkCountBadge">1</span></div>
-                            <div class="live-chip" id="e2eeBadge" style="display:none;color:var(--fuchsia);font-weight:700;">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂÃ¢â‚¬â„¢ E2EE SECURED</div>
+                            <div class="live-chip" id="e2eeBadge" style="display:none;color:var(--fuchsia);font-weight:700;"> E2EE SECURED</div>
                         </div>
                     </div>
 
@@ -2540,14 +2540,14 @@
                                 <span class="leg-chip"><span class="leg-dot" style="background:var(--cyan)"></span>Right
                                     CH (Auxiliary)</span>
                                 <button onclick="toggleWaterfallMode(this)" id="btnWaterfallToggle"
-                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">ÃƒÂ°Ã…Â¸Ã¢â‚¬Å“Ã…Â 
+                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;"> 
                                     Mode: Spectrum</button>
                                 <button onclick="toggleTimelineMode(this)" id="btnTimelineToggle"
-                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">ÃƒÂ°Ã…Â¸Ã¢â‚¬Å“Ã‹â€ 
+                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;"> 
                                     Network Timeline</button>
                             </div>
                             <span id="canvasStatusLabel"
-                                style="font-size:0.7rem;font-weight:700;color:var(--cyan);">((ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢)) WAITING FOR
+                                style="font-size:0.7rem;font-weight:700;color:var(--cyan);">(( WAITING FOR
                                 SIGNAL</span>
                         </div>
                         <div style="position:relative; width:800px; height:250px;">
@@ -2559,13 +2559,13 @@
 
                     <div class="vu-row">
                         <div class="vu-box">
-                            <div class="vu-hdr"><span>Left Channel (0)</span><span id="vuTextLeft">-ÃƒÂ¢Ã‹â€ Ã…Â¾ dB</span></div>
+                            <div class="vu-hdr"><span>Left Channel (0)</span><span id="vuTextLeft">- Ã…Â¾ dB</span></div>
                             <div class="vu-track">
                                 <div id="vuBarLeft" class="vu-fill vu-l"></div>
                             </div>
                         </div>
                         <div class="vu-box">
-                            <div class="vu-hdr"><span>Right Channel (1)</span><span id="vuTextRight">-ÃƒÂ¢Ã‹â€ Ã…Â¾ dB</span></div>
+                            <div class="vu-hdr"><span>Right Channel (1)</span><span id="vuTextRight">- Ã…Â¾ dB</span></div>
                             <div class="vu-track">
                                 <div id="vuBarRight" class="vu-fill vu-r"></div>
                             </div>
@@ -2576,7 +2576,7 @@
                     <div class="slider-control-wrap"
                         style="margin-top:1.2rem; padding-top:1rem; border-top:1px solid rgba(255,255,255,0.06);">
                         <div class="slider-header">
-                            <span class="param-label" style="font-size:0.85rem;">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂÃ…Â  OUTPUT VOLUME</span>
+                            <span class="param-label" style="font-size:0.85rem;">  OUTPUT VOLUME</span>
                             <span id="gainReadoutText"
                                 style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">0.0
                                 dB</span>
@@ -2596,53 +2596,53 @@
                     <div class="telemetry-card">
                         <div>
                             <div class="tel-hdr"><span>SAMPLING CLOCK</span> <span
-                                    style="color:var(--cyan)">((ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢))</span></div>
+                                    style="color:var(--cyan)">((</span></div>
                             <div class="tel-val" id="visilyFreqVal">48.0 kHz Quartz</div>
                         </div>
-                        <div class="tel-status" style="color:var(--text3)"><span id="visilySampleRateText">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ 32-Bit
+                        <div class="tel-status" style="color:var(--text3)"><span id="visilySampleRateText"> 32-Bit
                                 Float Engine</span></div>
                     </div>
 
                     <div class="telemetry-card">
                         <div>
-                            <div class="tel-hdr"><span>WORKLET BUFFER</span> <span style="color:var(--amber)">ÃƒÂ¢Ã…Â¡Ã‚Â¡</span>
+                            <div class="tel-hdr"><span>WORKLET BUFFER</span> <span style="color:var(--amber)"></span>
                             </div>
                             <div class="tel-val" id="visilySignalVal">20 ms Locked</div>
                         </div>
-                        <div class="tel-status" style="color:var(--green)">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ LOW LATENCY DIRECT</div>
+                        <div class="tel-status" style="color:var(--green)"> LOW LATENCY DIRECT</div>
                     </div>
 
                     <div class="telemetry-card">
                         <div>
-                            <div class="tel-hdr"><span>PACKET HEALTH</span> <span style="color:var(--green)">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ‚Â¡ÃƒÂ¯Ã‚Â¸Ã‚Â</span>
+                            <div class="tel-hdr"><span>PACKET HEALTH</span> <span style="color:var(--green)"></span>
                             </div>
                             <div class="tel-val" id="metricHealth" style="color:var(--green)">100% Bit-Perfect</div>
                         </div>
-                        <div class="tel-status" style="color:var(--text3)">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ 0 UNDERRUNS</div>
+                        <div class="tel-status" style="color:var(--text3)"> 0 UNDERRUNS</div>
                     </div>
 
                     <div class="telemetry-card">
                         <div>
-                            <div class="tel-hdr"><span>BANDWIDTH</span> <span>ÃƒÂ°Ã…Â¸Ã¢â‚¬â„¢Ã‚Â¾</span></div>
+                            <div class="tel-hdr"><span>BANDWIDTH</span> <span></span></div>
                             <div class="tel-val" id="metricBitrate">0 kbps</div>
                         </div>
-                        <div class="tel-status" style="color:var(--cyan)" id="metricFormat">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ Waiting...</div>
+                        <div class="tel-status" style="color:var(--cyan)" id="metricFormat"> Waiting...</div>
                     </div>
 
                     <div class="telemetry-card">
                         <div>
-                            <div class="tel-hdr"><span>FRAME DELAY</span> <span style="color:var(--teal)">ÃƒÂ¢Ã‚ÂÃ‚Â±</span></div>
+                            <div class="tel-hdr"><span>FRAME DELAY</span> <span style="color:var(--teal)"></span></div>
                             <div class="tel-val" id="metricLatency" style="color:var(--teal)">0 ms</div>
                         </div>
-                        <div class="tel-status" style="color:var(--text3)" id="targetDepthText">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ 40 ms Target</div>
+                        <div class="tel-status" style="color:var(--text3)" id="targetDepthText"> 40 ms Target</div>
                     </div>
 
                     <div class="telemetry-card">
                         <div>
-                            <div class="tel-hdr"><span>CLOCK DRIFT</span> <span>ÃƒÂ¢Ã¢â‚¬Å“Ã‹Å“</span></div>
+                            <div class="tel-hdr"><span>CLOCK DRIFT</span> <span></span></div>
                             <div class="tel-val" id="driftReadout">+0.00 ms (0 PPM)</div>
                         </div>
-                        <div class="tel-status" style="color:var(--green)" id="underrunCount">ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ 0 Realigns</div>
+                        <div class="tel-status" style="color:var(--green)" id="underrunCount"> 0 Realigns</div>
                     </div>
                 </div>
 
@@ -2650,7 +2650,7 @@
                 <div class="dashboard-card event-log-card" data-section="hardware" data-mobile-panel="stats">
                     <div>
                         <div class="card-header">
-                            <div class="card-title" style="font-size:0.92rem;">ÃƒÂ¢Ã…Â¡Ã‚Â¡ RECEIVER RUNTIME EVENT LOG</div>
+                            <div class="card-title" style="font-size:0.92rem;"> RECEIVER RUNTIME EVENT LOG</div>
                             <button onclick="clearEventLog()"
                                 style="background:none;border:none;color:var(--cyan);font-size:0.72rem;font-weight:700;cursor:pointer;">CLEAR
                                 LOGS</button>
@@ -2699,19 +2699,19 @@
                         </div>
 
                         <div class="hw-status-pills">
-                            <div class="hw-pill active"><span>ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢</span> WEBRTC UDP LINK</div>
-                            <div class="hw-pill active"><span>ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢</span> WORKLET ISOLATED</div>
-                            <div class="hw-pill active"><span>ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢</span> TPDF DITHER 114dB</div>
+                            <div class="hw-pill active"><span></span> WEBRTC UDP LINK</div>
+                            <div class="hw-pill active"><span></span> WORKLET ISOLATED</div>
+                            <div class="hw-pill active"><span></span> TPDF DITHER 114dB</div>
                             <div class="hw-pill active" style="border-color:rgba(16,185,129,0.3);color:var(--green);">
-                                <span>ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢</span> AES-256 GCM ENCRYPTED
+                                <span></span> AES-256 GCM ENCRYPTED
                             </div>
                         </div>
                     </div>
 
                     <div class="security-banner">
-                        <div class="sec-icon">ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ‚Â¡ÃƒÂ¯Ã‚Â¸Ã‚Â</div>
+                        <div class="sec-icon"></div>
                         <div>
-                            <strong>SECURITY INTEGRITY VERIFIED</strong> ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â This terminal session is encrypted using
+                            <strong>SECURITY INTEGRITY VERIFIED</strong>  This terminal session is encrypted using
                             AES-256 GCM. All telemetry logs and PCM buffers are locally processed inside secure
                             AudioWorklet isolation with zero third-party telemetry.
                         </div>
@@ -2756,7 +2756,7 @@
             </a>
         </nav>
 
-        <!-- ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ Bottom Status Bar ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ -->
+        <!--  Bottom Status Bar  -->
         <footer class="bottom-bar">
             <div class="bar-section">
                 <div class="bar-dot" id="bottomRxDot"></div>
@@ -2772,7 +2772,7 @@
                 <span class="bar-clock" id="liveClockEl">UTC: 00:00:00</span>
                 <button onclick="toggleTheme()"
                     style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:0.25rem 0.6rem;color:var(--text2);cursor:pointer;font-size:0.72rem;">
-                    <span id="barThemeIcon">ÃƒÂ°Ã…Â¸Ã…â€™Ã¢â€žÂ¢</span> <span id="barThemeText">Dark</span>
+                    <span id="barThemeIcon"></span> <span id="barThemeText">Dark</span>
                 </button>
             </div>
         </footer>
@@ -2798,11 +2798,11 @@
             style="background:var(--surface); border:1px solid var(--cyan); border-radius:14px; max-width:520px; width:100%; padding:1.75rem; box-shadow:0 20px 50px rgba(0,0,0,0.7); position:relative;">
             <h3
                 style="font-size:1.15rem; font-weight:800; color:#fff; margin-bottom:0.75rem; display:flex; align-items:center; gap:0.5rem;">
-                ÃƒÂ°Ã…Â¸Ã…Â½Ã¢â‚¬ÂºÃƒÂ¯Ã‚Â¸Ã‚Â Sonar Room Acoustic Calibration & Auto-EQ
+                 Sonar Room Acoustic Calibration & Auto-EQ
             </h3>
             <p style="font-size:0.82rem; color:var(--text2); line-height:1.5; margin-bottom:1.25rem;">
                 Position your microphone or headset at your listening position. When initiated, Sonar will emit a
-                calibrated logarithmic frequency sweep (<b style="color:var(--cyan);">20 Hz ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“ 20 kHz</b>) through your
+                calibrated logarithmic frequency sweep (<b style="color:var(--cyan);">20 Hz  20 kHz</b>) through your
                 speakers, record the room acoustic response, and compute an inverse 6-band cascaded biquad correction
                 filter to flatten room resonances automatically.
             </p>
@@ -2814,7 +2814,7 @@
                 <button onclick="closeSonarCalibrationModal()"
                     style="background:transparent; border:1px solid var(--border); border-radius:8px; padding:0.6rem 1.1rem; color:var(--text2); font-weight:600; font-size:0.8rem; cursor:pointer;">Cancel</button>
                 <button id="sonarRunBtn" onclick="runSonarSweep()"
-                    style="background:var(--surface2); border:1px solid var(--border-a); border-radius:8px; padding:0.6rem 1.1rem; color:var(--text); font-weight:700; font-size:0.8rem; cursor:pointer;">ÃƒÂ°Ã…Â¸Ã…Â½Ã¢â€žÂ¢ÃƒÂ¯Ã‚Â¸Ã‚Â
+                    style="background:var(--surface2); border:1px solid var(--border-a); border-radius:8px; padding:0.6rem 1.1rem; color:var(--text); font-weight:700; font-size:0.8rem; cursor:pointer;">
                     Run Sweep</button>
                 <button onclick="applySonarCorrection()"
                     style="background:var(--cyan); border:none; border-radius:8px; padding:0.6rem 1.25rem; color:#000; font-weight:800; font-size:0.8rem; cursor:pointer; box-shadow:0 4px 12px rgba(34,211,238,0.2);">Apply

@@ -2,10 +2,11 @@
 import { registerSW } from 'virtual:pwa-register';
 import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
+import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
 
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
-         * Both bundles export the same interface and share the same JS glue ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â only the
+         * Both bundles export the same interface and share the same JS glue  only the
          * internal DSP hot loops differ (dsp-kernel.simd.wasm uses f32x4). We validate a
          * tiny module containing an f32x4 instruction; if the browser rejects it we fall
          * back to the universal scalar bundle.
@@ -107,9 +108,14 @@ import { io } from 'socket.io-client';
         let analyserLeft = null;
         let analyserRight = null;
         let isReceiving = false;
+        
+        let clientEcdhKeypair = null;
+        let clientPubKeyB64 = null;
+        let sessionMasterKeyHex = null;
+        let dspKernelInited = false;
 
         let nextPlayTime = 0;
-        let LookAheadBuffer = 0.005; // Optimized down to 5ms for ultra-low latency native/auto mode (adjusts dynamically via slider)
+        let LookAheadBuffer = 0.002; // Optimized down to 2ms for ultra-low latency native/auto mode (adjusts dynamically via slider)
         let activeSampleRate = 48000;
         let activeFormatText = '32-Bit Float / 48,000Hz';
 
@@ -128,7 +134,7 @@ import { io } from 'socket.io-client';
         let canvasCtx = null;
         let animFrameId = null;
 
-        // Service Worker Registration ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â unregister stale first, then register fresh
+        // Service Worker Registration  unregister stale first, then register fresh
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.getRegistrations().then(regs => {
                 const stale = regs.filter(r => !r.active || !r.active.scriptURL.includes('sw.js'));
@@ -228,7 +234,7 @@ import { io } from 'socket.io-client';
                         const hwStr = hwLatMs > 0 ? ` (+${hwLatMs.toFixed(1)} ms HW)` : '';
                         const approxBufMs = Math.round((fallbackCount / (audioCtx.sampleRate || 48000)) * 1000);
                         if (elPillText && totalBytesReceived > 0) {
-                            elPillText.textContent = `ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· FALLBACK STREAMING (${approxBufMs}MS BUFFER${hwStr.toUpperCase()})`;
+                            elPillText.textContent = `  SYNC ACTIVE  FALLBACK STREAMING (${approxBufMs}MS BUFFER${hwStr.toUpperCase()})`;
                         }
                         const cb = document.getElementById('chipBuffer'); if (cb) cb.textContent = `${approxBufMs} ms${hwStr}`;
                         const cs = document.getElementById('chipStatus'); if (cs) cs.textContent = 'ScriptProcessor Fallback';
@@ -243,12 +249,12 @@ import { io } from 'socket.io-client';
                     const vf = document.getElementById('visilyFreqVal'); if (vf) vf.textContent = activeSampleRate ? `${(activeSampleRate / 1000).toFixed(1)} kHz Quartz` : '48.0 kHz Quartz';
                     const vs = document.getElementById('visilySignalVal'); if (vs) vs.textContent = `${depthMs} ms Locked`;
 
-                    // Phase 2 (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.4): Multi-Room Perceptual Clock Ping
+                    // Phase 2 ( Multi-Room Perceptual Clock Ping
                     if (_healthCheckCounter === 0 && socket && socket.connected) {
                         socket.emit('clock-ping', { t0: performance.now() });
                     }
 
-                    // Phase 2 (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.2): Network Stats & Auto-Profile Suggestion
+                    // Phase 2 ( Network Stats & Auto-Profile Suggestion
                     if (peerConnection && peerConnection.connectionState === 'connected') {
                         peerConnection.getStats().then(stats => {
                             let rtt = window.networkRtt || 0, jitter = 0, packetsLost = 0;
@@ -280,10 +286,10 @@ import { io } from 'socket.io-client';
                                 });
                             }
                             if (!window._profileSuggestionShown && rtt > 0 && rtt < 12 && jitter < 2 && depthMs > 12) {
-                                showProfileSuggestion('esports', `ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸Ãƒâ€¦Ã‚Â¡ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Ultra-low RTT (${rtt}ms) & Jitter (${jitter}ms) detected! Switch to Esports (3ms) profile for instant sync?`);
+                                showProfileSuggestion('esports', ` Ultra-low RTT (${rtt}ms) & Jitter (${jitter}ms) detected! Switch to Esports (3ms) profile for instant sync?`);
                                 window._profileSuggestionShown = true;
                             } else if (!window._profileSuggestionShown && (packetsLost > 5 || jitter > 25) && depthMs < 40) {
-                                showProfileSuggestion('double', `ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â High Jitter (${jitter}ms / ${packetsLost} lost) detected. Switch to Stability (150ms) profile to eliminate dropouts?`);
+                                showProfileSuggestion('double', `  High Jitter (${jitter}ms / ${packetsLost} lost) detected. Switch to Stability (150ms) profile to eliminate dropouts?`);
                                 window._profileSuggestionShown = true;
                             }
                         }).catch(() => { });
@@ -312,15 +318,15 @@ import { io } from 'socket.io-client';
         function scheduleAudioTimeout() {
             audioTimeoutTimer = setTimeout(() => {
                 if (!isReceiving) return;
-                logEvent('WARN', `No audio stream packets received ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â auto-healing (rebuilding peer). Next retry in ${Math.round(reconnectDelay/1000)}s.`);
-                const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = 'ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â No audio ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â reconnectingÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦';
+                logEvent('WARN', `No audio stream packets received  auto-healing (rebuilding peer). Next retry in ${Math.round(reconnectDelay/1000)}s.`);
+                const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = '  No audio  reconnecting';
                 const sr = document.getElementById('statusRing'); if (sr) sr.classList.remove('connected');
                 // Self-heal instead of just warning: silence means the transport died.
                 // Rebuild the peer and rejoin so the stream comes back without user action.
                 try {
                     if (socket && !socket.connected) socket.connect();
                     setupPeerConnection();
-                    if (activePin) socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    if (activePin) socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => { });
                 } catch (e) { logEvent('ERR', 'Auto-heal attempt failed: ' + (e && e.message ? e.message : e)); }
                 
@@ -350,7 +356,7 @@ import { io } from 'socket.io-client';
                 if (pinIn) pinIn.value = urlPin;
                 // shows), connect on the visitor's first interaction with the page. Browsers
                 // require a user gesture to unlock the AudioContext, so we can't fire it purely
-                // on load ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but this makes "scan QR ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ tap once ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ hear audio" the whole flow,
+                // on load  but this makes "scan QR   tap once   hear audio" the whole flow,
                 // with no PIN typing and no hunting for the connect button.
                 const autoConnectOnce = () => {
                     document.removeEventListener('pointerdown', autoConnectOnce);
@@ -386,7 +392,7 @@ import { io } from 'socket.io-client';
             }
             if (isReceiving) {
                 setupPeerConnection();
-                socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                 startHandshakeWatchdog();
                 if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().then(() => { nextPlayTime = audioCtx.currentTime + LookAheadBuffer; });
             }
@@ -413,7 +419,7 @@ import { io } from 'socket.io-client';
             }
             if (isReceiving) {
                 const pt = document.getElementById('readyPillText');
-                if (pt && pt.textContent.includes('INITIALIZING')) pt.textContent = 'SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· WAITING FOR AUDIO STREAM...';
+                if (pt && pt.textContent.includes('INITIALIZING')) pt.textContent = 'SYNC ACTIVE  WAITING FOR AUDIO STREAM...';
                 startOfferWatchdog();
             }
             const errEl = document.getElementById('pinErrorBanner');
@@ -455,11 +461,11 @@ import { io } from 'socket.io-client';
                 if (!isReceiving) return;
                 handshakeRetryCount++;
                 if (handshakeRetryCount <= 3) {
-                    logEvent('WARN', `Handshake timed out (attempt ${handshakeRetryCount}/3) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â reconnecting socket and retrying join...`);
+                    logEvent('WARN', `Handshake timed out (attempt ${handshakeRetryCount}/3)  reconnecting socket and retrying join...`);
                     const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = `Retrying sync (${handshakeRetryCount}/3)...`;
                     if (!socket.connected) socket.connect();
                     if (peerConnection) setupPeerConnection();
-                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                     startHandshakeWatchdog();
                 } else {
                     logEvent('ERR', 'Signaling connection timed out after multiple retries.');
@@ -479,11 +485,11 @@ import { io } from 'socket.io-client';
                 if (!isReceiving) return;
                 if (!peerConnection || peerConnection.connectionState !== 'connected') {
                     if (remotePeerId) {
-                        logEvent('WARN', 'Waiting for SDP offer from Broadcaster ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â requesting direct offer...');
+                        logEvent('WARN', 'Waiting for SDP offer from Broadcaster  requesting direct offer...');
                         socket.emit('request-offer', { target: remotePeerId });
                     } else {
-                        logEvent('WARN', 'Broadcaster not yet identified ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â re-emitting join-receiver to refresh room membership...');
-                        socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                        logEvent('WARN', 'Broadcaster not yet identified  re-emitting join-receiver to refresh room membership...');
+                        socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                     }
                     startOfferWatchdog();
                 }
@@ -491,7 +497,7 @@ import { io } from 'socket.io-client';
         }
 
         // Main Visily Button Trigger
-        function toggleSyncAction() {
+        async function toggleSyncAction() {
             if (!isReceiving) {
                 const pinEl = document.getElementById('roomPinInput');
                 const pinVal = pinEl ? pinEl.value.trim() : (activePin || '');
@@ -511,6 +517,25 @@ import { io } from 'socket.io-client';
                 const _bgAudioEl = document.getElementById('bgKeepAliveAudio');
                 if (_bgAudioEl) _bgAudioEl.play().catch(() => { });
 
+                // PHASE 8: Native Rust Backend Bypass
+                if (window.__TAURI__) {
+                    logEvent('INFO', 'Native App detected! Initiating handshake for pure Rust CPAL processing...');
+                    if (!dspKernelInited) {
+                        try {
+                            await dspInit(dspKernelUrl() + '?v=21');
+                            dspKernelInited = true;
+                        } catch(e) { console.error(e); }
+                    }
+                    if (dspKernelInited && !clientEcdhKeypair) {
+                        clientEcdhKeypair = new EcdhKeypair();
+                        clientPubKeyB64 = btoa(String.fromCharCode(...clientEcdhKeypair.get_public_key()));
+                    }
+                    if (!socket.connected) socket.connect();
+                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
+                    isReceiving = true;
+                    return; // Bypass Web Audio Engine setup
+                }
+
                 // If it's suspended and we are about to start a new stream, it might be bricked by iOS (e.g. after phone lock/call).
                 // Recreating it synchronously here is the safest way to guarantee audio on iOS.
                 if (audioCtx && audioCtx.state !== 'running') {
@@ -519,10 +544,10 @@ import { io } from 'socket.io-client';
                 }
 
                 // CRITICAL FOR MOBILE: Synchronously create and unlock AudioContext right inside the direct user touch/click gesture
-                // B4 / AQ5: Do NOT hardcode sampleRate ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â let browser negotiate; we'll reinit at first packet if needed
+                // B4 / AQ5: Do NOT hardcode sampleRate  let browser negotiate; we'll reinit at first packet if needed
                 if (!audioCtx) {
                     const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
-                    audioCtx = new AudioCtxClass({ latencyHint: 'playback' }); // 'interactive' is the spec-compliant minimum-latency hint
+                    audioCtx = new AudioCtxClass({ latencyHint: 'interactive' }); // 'interactive' is the spec-compliant minimum-latency hint
                 }
                 unlockAudioContext(audioCtx);
                 setupDocumentUnlock();
@@ -540,10 +565,10 @@ import { io } from 'socket.io-client';
                     logEvent('INFO', 'Initiated WebRTC and Socket.IO handshake with Broadcaster...');
 
                     if (!socket.connected) {
-                        logEvent('WARN', 'Signaling socket not currently connected ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â reconnecting now...');
+                        logEvent('WARN', 'Signaling socket not currently connected  reconnecting now...');
                         socket.connect();
                     }
-                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                     startHandshakeWatchdog();
                     startTelemetry();
                     startVisualizer();
@@ -576,11 +601,11 @@ import { io } from 'socket.io-client';
                 if (btn) btn.classList.add('connected');
                 if (label) label.textContent = 'EMERGENCY OFF / DISCONNECT';
                 if (icon) icon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="2"/>';
-                if (pillText) pillText.textContent = 'SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· INITIALIZING...'; // P13: will be updated live from telemetry
+                if (pillText) pillText.textContent = 'SYNC ACTIVE  INITIALIZING...'; // P13: will be updated live from telemetry
                 if (topStatus) topStatus.textContent = 'Sync Establishing...';
                 if (npDot) npDot.classList.add('connected');
                 if (npBadge) npBadge.classList.add('connected');
-                if (sysTag) { sysTag.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸Ãƒâ€¦Ã‚Â¸Ãƒâ€šÃ‚Â¢ LIVE SYNC ACTIVE'; sysTag.style.borderColor = 'var(--green)'; sysTag.style.color = 'var(--green)'; }
+                if (sysTag) { sysTag.textContent = ' LIVE SYNC ACTIVE'; sysTag.style.borderColor = 'var(--green)'; sysTag.style.color = 'var(--green)'; }
                 if (rxDot) rxDot.classList.add('active');
                 if (rxText) rxText.textContent = 'RX-MODULE: CONNECTED';
                 if (unitEl) unitEl.textContent = 'SYNC ACTIVE';
@@ -980,7 +1005,7 @@ import { io } from 'socket.io-client';
                 }
             }
 
-            // Phase 2 (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.3): RMS Loudness Normalization & 0 dBFS Limiter Ceiling Indicator
+            // Phase 2 ( RMS Loudness Normalization & 0 dBFS Limiter Ceiling Indicator
             let sumGainSq = 0, maxPeak = 0;
             for (let i = 0; i < numPoints; i++) {
                 sumGainSq += totalMagResponse[i] * totalMagResponse[i];
@@ -1039,14 +1064,14 @@ import { io } from 'socket.io-client';
             if (fallbackScriptNode) { try { fallbackScriptNode.disconnect(); } catch (e) { } fallbackScriptNode = null; }
             fallbackWriteIdx = 0; fallbackReadIdx = 0; fallbackCount = 0; fallbackUnderruns = 0; fallbackReadIdxFloat = 0;
             const elPillText = document.getElementById('readyPillText');
-            if (elPillText) elPillText.textContent = 'ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· SCRIPTPROCESSOR FALLBACK (NO WORKLET)';
+            if (elPillText) elPillText.textContent = '  SYNC ACTIVE  SCRIPTPROCESSOR FALLBACK (NO WORKLET)';
             const elTopStatus = document.getElementById('topStatusText');
-            if (elTopStatus) elTopStatus.textContent = 'AudioWorklet Failed ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Fallback Active';
+            if (elTopStatus) elTopStatus.textContent = 'AudioWorklet Failed  Fallback Active';
             const elChipStatus = document.getElementById('chipStatus');
             if (elChipStatus) elChipStatus.textContent = 'ScriptProcessor Fallback (Degraded)';
             if (errMessage && !_fallbackLoggedOnce) {
                 _fallbackLoggedOnce = true;
-                logEvent('ERR', `AudioWorklet load failure (${errMessage}) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â running in legacy ScriptProcessor fallback mode.`);
+                logEvent('ERR', `AudioWorklet load failure (${errMessage})  running in legacy ScriptProcessor fallback mode.`);
             }
             fallbackScriptNode = audioCtx.createScriptProcessor(2048, 0, 2);
             fallbackScriptNode.onaudioprocess = (e) => {
@@ -1086,7 +1111,7 @@ import { io } from 'socket.io-client';
                 fallbackScriptNode.connect(trimGainNode);
                 setupAudiophileDspChain(trimGainNode);
             } else {
-                // trimGainNode not yet created ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â connect directly to destination as last resort
+                // trimGainNode not yet created  connect directly to destination as last resort
                 try { fallbackScriptNode.connect(audioCtx.destination); } catch (e) { }
             }
             // Force-resume the context: ScriptProcessor.onaudioprocess never fires on a suspended context.
@@ -1096,14 +1121,14 @@ import { io } from 'socket.io-client';
             }
         }
 
-        // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Mobile Receiver Background Keep-Alive, WakeLock & MediaSession Engine ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
+        //  Mobile Receiver Background Keep-Alive, WakeLock & MediaSession Engine 
         let _wakeLockSentinel = null;
 
         async function requestWakeLock() {
             try {
                 if ('wakeLock' in navigator) {
                     _wakeLockSentinel = await navigator.wakeLock.request('screen');
-                    logEvent('INFO', 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ Screen Wake Lock acquired (Mobile background audio active).');
+                    logEvent('INFO', ' Screen Wake Lock acquired (Mobile background audio active).');
                     _wakeLockSentinel.addEventListener('release', () => {
                         logEvent('INFO', 'Screen Wake Lock released.');
                     });
@@ -1124,7 +1149,7 @@ import { io } from 'socket.io-client';
             if ('mediaSession' in navigator) {
                 try {
                     navigator.mediaSession.metadata = new MediaMetadata({
-                        title: 'HiFi Stream ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â PC Broadcaster',
+                        title: 'HiFi Stream  PC Broadcaster',
                         artist: 'Audio Streamer Engine',
                         album: 'Low-Latency PCM Stream',
                         artwork: [
@@ -1165,7 +1190,7 @@ import { io } from 'socket.io-client';
                 _silentKeepAliveEl.src = '/silence.wav';
             }
             _silentKeepAliveEl.play().then(() => {
-                logEvent('INFO', 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒâ€¦Ã‚Â  Silent audio keep-alive active (Mobile background playback enabled).');
+                logEvent('INFO', '   Silent audio keep-alive active (Mobile background playback enabled).');
             }).catch(e => {
                 console.warn('[KeepAlive] Audio element play deferred until gesture:', e);
             });
@@ -1182,6 +1207,23 @@ import { io } from 'socket.io-client';
         }
 
         async function initAudioEngine(sampleRate) {
+            if (!dspKernelInited) {
+                try {
+                    await dspInit(dspKernelUrl() + '?v=21');
+                    dspKernelInited = true;
+                } catch(e) {
+                    console.error("Failed to init dsp-kernel on main thread for ECDH", e);
+                }
+            }
+            if (dspKernelInited && !clientEcdhKeypair) {
+                try {
+                    clientEcdhKeypair = new EcdhKeypair();
+                    clientPubKeyB64 = btoa(String.fromCharCode(...clientEcdhKeypair.get_public_key()));
+                } catch(e) {
+                    console.error("Failed to generate ECDH Keypair on receiver", e);
+                }
+            }
+
             window._attemptedSampleRate = sampleRate;
             if (audioCtx && audioCtx.sampleRate !== sampleRate) {
                 stopKeepAlive();
@@ -1195,10 +1237,10 @@ import { io } from 'socket.io-client';
             if (!audioCtx) {
                 const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
                 try {
-                    audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 'playback' }); // spec-compliant minimum-latency hint
+                    audioCtx = new AudioCtxClass({ sampleRate: activeSampleRate, latencyHint: 'interactive' }); // spec-compliant minimum-latency hint
                 } catch (e) {
                     logEvent('WARN', `Browser rejected exact sample rate ${activeSampleRate}Hz (${e.message}). Using OS default mixer rate.`);
-                    audioCtx = new AudioCtxClass({ latencyHint: 'playback' });
+                    audioCtx = new AudioCtxClass({ latencyHint: 'interactive' });
                 }
                 if (audioCtx && audioCtx.sampleRate !== activeSampleRate) {
                     logEvent('WARN', `OS Mixer Mismatch: Target ${activeSampleRate}Hz vs OS Mixer ${audioCtx.sampleRate}Hz (resampling active). For exclusive bit-perfect bypass without OS mixer mediation, use Native Companion Daemon.`);
@@ -1258,7 +1300,7 @@ import { io } from 'socket.io-client';
                     console.error('AudioWorkletProcessor error:', evt);
                     logEvent('ERR', `AudioWorklet processor crashed: ${evt.message || 'unknown error'}. Falling back to ScriptProcessor.`);
                     const elTop = document.getElementById('topStatusText');
-                    if (elTop) elTop.textContent = 'AudioWorklet Crashed ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â Fallback Active';
+                    if (elTop) elTop.textContent = 'AudioWorklet Crashed  Fallback Active';
                     try { playerNode.disconnect(); } catch (e) { }
                     playerNode = null;
                     setupScriptProcessorFallback('processor crash');
@@ -1313,7 +1355,7 @@ import { io } from 'socket.io-client';
                         }
 
                         if (elLatency) elLatency.textContent = `${data.bufferMs} ms${hwStr}`;
-                        if (elPillText && isReceiving) elPillText.textContent = totalBytesReceived > 0 ? `SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· BUFFER: ${data.bufferMs}MS${hwStr.toUpperCase()}` : 'SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· WAITING FOR AUDIO STREAM...';
+                        if (elPillText && isReceiving) elPillText.textContent = totalBytesReceived > 0 ? `SYNC ACTIVE  BUFFER: ${data.bufferMs}MS${hwStr.toUpperCase()}` : 'SYNC ACTIVE  WAITING FOR AUDIO STREAM...';
                         const totalDrops = (data.underruns || 0) + (data.droppedPackets || 0);
                         const actualTrims = (data.outOfOrderPackets || 0);
                         if (elHealth) {
@@ -1345,11 +1387,11 @@ import { io } from 'socket.io-client';
                         }
                         if (elUnder) {
                             const dedupStr = data.hitlessDedup > 0 ? ` (${data.hitlessDedup} Hitless Dedup)` : '';
-                            if (totalDrops === 0 && actualTrims === 0) { elUnder.textContent = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 0 Realigns${dedupStr}`; elUnder.style.color = 'var(--green)'; }
-                            else if (data.droppedPackets > 0 || data.outOfOrderPackets > 0) { elUnder.textContent = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ ${data.droppedPackets || 0} Lost / ${data.outOfOrderPackets || 0} Reordered${dedupStr}`; elUnder.style.color = '#ef4444'; }
-                            else { elUnder.textContent = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ ${totalDrops} Drops${dedupStr}`; elUnder.style.color = '#ef4444'; }
+                            if (totalDrops === 0 && actualTrims === 0) { elUnder.textContent = ` 0 Realigns${dedupStr}`; elUnder.style.color = 'var(--green)'; }
+                            else if (data.droppedPackets > 0 || data.outOfOrderPackets > 0) { elUnder.textContent = ` ${data.droppedPackets || 0} Lost / ${data.outOfOrderPackets || 0} Reordered${dedupStr}`; elUnder.style.color = '#ef4444'; }
+                            else { elUnder.textContent = ` ${totalDrops} Drops${dedupStr}`; elUnder.style.color = '#ef4444'; }
                         }
-                        if (elTarget) elTarget.textContent = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ ${data.targetMs || 15} ms Target`;
+                        if (elTarget) elTarget.textContent = ` ${data.targetMs || 15} ms Target`;
                     }
                 };
                 playerNode.connect(trimGainNode);
@@ -1357,7 +1399,7 @@ import { io } from 'socket.io-client';
                 logEvent('INFO', 'AudioWorklet loaded successfully.');
             } catch (err) {
                 console.warn('AudioWorklet unavailable or suspended, engaging ScriptProcessor fallback:', err);
-                logEvent('WARN', `AudioWorklet unavailable (${err.message || err}) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â engaging universal ScriptProcessor fallback.`);
+                logEvent('WARN', `AudioWorklet unavailable (${err.message || err})  engaging universal ScriptProcessor fallback.`);
                 setupScriptProcessorFallback(err.message || err || 'module load failed');
             }
             if (playerNode && playerNode.port) {
@@ -1377,6 +1419,11 @@ import { io } from 'socket.io-client';
         }
 
         function disconnectSync() {
+            if (window.__TAURI__) {
+                try {
+                    window.__TAURI__.core.invoke('stop_native_receiver').catch(() => {});
+                } catch (e) {}
+            }
             isReceiving = false; remotePeerId = null; pendingIceCandidates.length = 0;
             _statusUpdatedOnce = false; _cachedTopStatus = null; _cachedPillText = null; _fallbackLoggedOnce = false;
             lastUdpPacketTime = 0; // P9: reset so TCP fallback isn't blocked on rapid reconnect
@@ -1403,11 +1450,11 @@ import { io } from 'socket.io-client';
 
             const ml = document.getElementById('metricLatency'); if (ml) ml.textContent = '0 ms';
             const mb = document.getElementById('metricBitrate'); if (mb) mb.textContent = '0 kbps';
-            const mf = document.getElementById('metricFormat'); if (mf) mf.textContent = 'ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ Waiting...';
+            const mf = document.getElementById('metricFormat'); if (mf) mf.textContent = ' Waiting...';
             const vbl = document.getElementById('vuBarLeft'); if (vbl) vbl.style.width = '0%';
             const vbr = document.getElementById('vuBarRight'); if (vbr) vbr.style.width = '0%';
-            const vtl = document.getElementById('vuTextLeft'); if (vtl) vtl.textContent = '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB';
-            const vtr = document.getElementById('vuTextRight'); if (vtr) vtr.textContent = '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB';
+            const vtl = document.getElementById('vuTextLeft'); if (vtl) vtl.textContent = '-  dB';
+            const vtr = document.getElementById('vuTextRight'); if (vtr) vtr.textContent = '-  dB';
         }
 
         function setupPeerConnection() {
@@ -1419,7 +1466,7 @@ import { io } from 'socket.io-client';
                 receiveChannel.onopen = () => {
                     const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = 'LOSSLESS SYNC ACTIVE (UDP)';
                     logEvent('INFO', 'WebRTC UDP DataChannel established! Receiving bit-perfect PCM.');
-                    const cs = document.getElementById('canvasStatusLabel'); if (cs) cs.textContent = 'ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â¡ LIVE SYNC ACTIVE (UDP DATACHANNEL)';
+                    const cs = document.getElementById('canvasStatusLabel'); if (cs) cs.textContent = ' LIVE SYNC ACTIVE (UDP DATACHANNEL)';
                     if (playerNode && playerNode.port) {
                         playerNode.port.postMessage({ command: 'reset-sequence' });
                     }
@@ -1450,7 +1497,7 @@ import { io } from 'socket.io-client';
                 if (state === 'failed' || state === 'disconnected') {
                     if (isReceiving) {
                         const ts = document.getElementById('topStatusText');
-                        if (ts) ts.textContent = state === 'failed' ? 'WebRTC failed ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â engaging WebTransport QUIC...' : 'WebRTC disconnected ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â engaging WebTransport QUIC...';
+                        if (ts) ts.textContent = state === 'failed' ? 'WebRTC failed  engaging WebTransport QUIC...' : 'WebRTC disconnected  engaging WebTransport QUIC...';
                         logEvent('WARN', `WebRTC peer ${state}. Requesting lightweight ICE restart and WebTransport QUIC datagram fallback...`);
                         setupWebTransportFallback();
                         if (remotePeerId) socket.emit('request-ice-restart', { target: remotePeerId });
@@ -1459,7 +1506,7 @@ import { io } from 'socket.io-client';
                             if (isReceiving && peerConnection && ['failed', 'disconnected', 'closed'].includes(peerConnection.connectionState)) {
                                 logEvent('INFO', 'ICE restart timed out. Performing full WebRTC renegotiation...');
                                 setupPeerConnection();
-                                socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId });
+                                socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                             }
                         }, 4500);
                     }
@@ -1507,7 +1554,7 @@ import { io } from 'socket.io-client';
             if (!_statusUpdatedOnce) {
                 if (!_cachedTopStatus) _cachedTopStatus = document.getElementById('topStatusText');
                 if (!_cachedPillText) _cachedPillText = document.getElementById('readyPillText');
-                // Accept any non-idle status ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â including 'LOSSLESS SYNC ACTIVE (UDP)' set by DataChannel.onopen
+                // Accept any non-idle status  including 'LOSSLESS SYNC ACTIVE (UDP)' set by DataChannel.onopen
                 // before the first packet arrives, which previously blocked this update path.
                 const topTxt = _cachedTopStatus ? _cachedTopStatus.textContent : '';
                 const isNonIdleStatus = topTxt.includes('Establishing') || topTxt.includes('Waiting') ||
@@ -1520,7 +1567,7 @@ import { io } from 'socket.io-client';
                     if (_cachedPillText && (pillTxt.includes('INITIALIZING') || pillTxt.includes('NEGOTIATING') ||
                             pillTxt.includes('WAITING') || pillTxt.includes('SCRIPTPROCESSOR FALLBACK') ||
                             pillTxt.includes('SYNC ACTIVE'))) {
-                        _cachedPillText.textContent = fallbackScriptNode ? `ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· FALLBACK STREAMING (${pipeType})` : `SYNC ACTIVE ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· STREAMING (${pipeType})`;
+                        _cachedPillText.textContent = fallbackScriptNode ? `  SYNC ACTIVE  FALLBACK STREAMING (${pipeType})` : `SYNC ACTIVE  STREAMING (${pipeType})`;
                         logEvent('INFO', `Audio streaming active via ${pipeType}${fallbackScriptNode ? ' (ScriptProcessor Fallback)' : ''}!`);
                     }
                     _statusUpdatedOnce = true;
@@ -1568,11 +1615,11 @@ import { io } from 'socket.io-client';
             if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => { });
 
             if (playerNode && playerNode.port) {
-                if (formatTag === 3) activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
-                else if (formatTag === 4) activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 24-Bit Studio PCM / ${activeSampleRate}Hz`;
-                else if (formatTag === 5) activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
-                else if (formatTag === 1) activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 32-Bit Float Native / ${activeSampleRate}Hz`;
-                else activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 16-Bit PCM / ${activeSampleRate}Hz`;
+                if (formatTag === 3) activeFormatText = ` 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
+                else if (formatTag === 4) activeFormatText = ` 24-Bit Studio PCM / ${activeSampleRate}Hz`;
+                else if (formatTag === 5) activeFormatText = ` Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
+                else if (formatTag === 1) activeFormatText = ` 32-Bit Float Native / ${activeSampleRate}Hz`;
+                else activeFormatText = ` 16-Bit PCM / ${activeSampleRate}Hz`;
 
                 if ((window as any)._playerRingBuffer) {
                     const pktBytes = new Uint8Array(ab);
@@ -1594,7 +1641,7 @@ import { io } from 'socket.io-client';
                 const samples = new Float64Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { L[i] = samples[i * 2]; R[i] = samples[i * 2 + 1]; }
-                activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
+                activeFormatText = ` 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
             } else if (formatTag === 4) {
                 frameCount = payloadLen / 6;
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
@@ -1605,7 +1652,7 @@ import { io } from 'socket.io-client';
                     const b0R = bytes[ptr++]; const b1R = bytes[ptr++]; const b2R = (bytes[ptr++] << 24) >> 16;
                     R[i] = (b0R | (b1R << 8) | b2R) * inv8388608;
                 }
-                activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 24-Bit Studio PCM / ${activeSampleRate}Hz`;
+                activeFormatText = ` 24-Bit Studio PCM / ${activeSampleRate}Hz`;
             } else if (formatTag === 5) {
                 frameCount = Math.floor(payloadLen / 6);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
@@ -1629,19 +1676,19 @@ import { io } from 'socket.io-client';
                         R[i] = baseR_float;
                     }
                 }
-                activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
+                activeFormatText = ` Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
             } else if (formatTag === 1) {
                 frameCount = (payloadLen >> 2) >> 1;
                 const samples = new Float32Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { L[i] = samples[i * 2]; R[i] = samples[i * 2 + 1]; }
-                activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 32-Bit Float Native / ${activeSampleRate}Hz`;
+                activeFormatText = ` 32-Bit Float Native / ${activeSampleRate}Hz`;
             } else {
                 frameCount = (payloadLen >> 1) >> 1;
                 const samples = new Int16Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
                 for (let i = 0; i < frameCount; i++) { const ls = samples[i * 2]; const rs = samples[i * 2 + 1]; L[i] = ls / (ls < 0 ? 32768 : 32767); R[i] = rs / (rs < 0 ? 32768 : 32767); }
-                activeFormatText = `ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ 16-Bit PCM / ${activeSampleRate}Hz`;
+                activeFormatText = ` 16-Bit PCM / ${activeSampleRate}Hz`;
             }
 
             if (fallbackScriptNode) {
@@ -1681,9 +1728,39 @@ import { io } from 'socket.io-client';
             }
         }
 
-        socket.on('broadcaster-offer', async ({ sender, offer, senderIp }) => {
+        socket.on('broadcaster-offer', async ({ sender, offer, senderIp, encryptedMasterKey, broadcasterPubKey }) => {
             if (offerWatchdogTimer) { clearTimeout(offerWatchdogTimer); offerWatchdogTimer = null; }
             if (!isReceiving) return;
+            
+            if (encryptedMasterKey && broadcasterPubKey && clientEcdhKeypair && dspKernelInited) {
+                try {
+                    const bcPubBytes = new Uint8Array(atob(broadcasterPubKey).split('').map(c => c.charCodeAt(0)));
+                    const sharedSecret = clientEcdhKeypair.derive_shared_secret(bcPubBytes);
+                    
+                    const encBytes = new Uint8Array(atob(encryptedMasterKey).split('').map(c => c.charCodeAt(0)));
+                    const decKey = decrypt_master_key(encBytes, sharedSecret);
+                    sessionMasterKeyHex = Array.from(decKey).map(b => b.toString(16).padStart(2, '0')).join('');
+                    
+                    if (window.__TAURI__) {
+                        window.__TAURI__.core.invoke('start_native_receiver', { pin: activePin, keyHex: sessionMasterKeyHex }).then(res => {
+                            logEvent('INFO', `Native Receiver Core Started: ${res}`);
+                            updateUIConnectedState(true);
+                            startTelemetry();
+                            startVisualizer();
+                        }).catch(e => {
+                            logEvent('ERR', `Native Receiver failed: ${e}`);
+                            disconnectSync();
+                        });
+                        return; // Native receiver doesn't need WebRTC peer connection
+                    } else if (playerNode && playerNode.port) {
+                        playerNode.port.postMessage({ command: 'set-e2ee-key', key: sessionMasterKeyHex });
+                    }
+                    console.log("ECDH handshake successful, session key decrypted.");
+                } catch(e) {
+                    console.error("ECDH handshake failed", e);
+                }
+            }
+
             if (!peerConnection) setupPeerConnection();
             remotePeerId = sender;
             peerConnection.remotePeerId = sender;
@@ -1734,7 +1811,7 @@ import { io } from 'socket.io-client';
             if (elDrift && window._latestDriftPpm !== undefined) {
                 const ppm = window._latestDriftPpm;
                 const sign = ppm >= 0 ? '+' : '';
-                elDrift.textContent = `${sign}${(ppm * 0.005).toFixed(2)} ms (${sign}${ppm} PPM) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ ${rtt} ms RTT`;
+                elDrift.textContent = `${sign}${(ppm * 0.005).toFixed(2)} ms (${sign}${ppm} PPM)  ${rtt} ms RTT`;
             }
             if (playerNode && playerNode.port) {
                 playerNode.port.postMessage({ command: 'set-clock-offset', offsetMs: offset, rttMs: rtt });
@@ -1758,7 +1835,7 @@ import { io } from 'socket.io-client';
             }
             const pill = document.getElementById('readyPillText');
             if (pill && profile === 'multi-room') {
-                pill.innerHTML = `ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â MULTI-ROOM SYNC LOCKED`;
+                pill.innerHTML = ` MULTI-ROOM SYNC LOCKED`;
                 _cachedPillText = null; // Prevent processAudioPacket from overwriting
             }
         });
@@ -1766,7 +1843,7 @@ import { io } from 'socket.io-client';
         socket.on('kicked', ({ reason }) => {
             disconnectSync();
             logEvent('ERR', `Disconnected: ${reason || 'Closed by Broadcaster'}`);
-            const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = 'ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â Disconnected by Broadcaster';
+            const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = '  Disconnected by Broadcaster';
         });
 
         socket.on('signal-error', ({ code, message }) => {
@@ -1791,7 +1868,7 @@ import { io } from 'socket.io-client';
                 }
             }
             if (data.profile && data.profile !== 'auto') {
-                const targetMs = data.profile === 'instant' ? 1.5 : data.profile === 'esports' ? 3.5 : data.profile === 'bluetooth' ? 200 : 5;
+                const targetMs = data.profile === 'instant' ? 1.5 : data.profile === 'esports' ? 1.5 : data.profile === 'bluetooth' ? 200 : 2;
                 const slider = document.getElementById('audioBufferSlider');
                 if (slider) {
                     slider.value = targetMs;
@@ -1837,7 +1914,7 @@ import { io } from 'socket.io-client';
             const isMobile = window.innerWidth <= 768 || ('ontouchstart' in window);
             const frameInterval = isMobile ? 150 : 33; // ~6.6 FPS on mobile completely eliminates phone heating
 
-            // Phase 1 (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§2.1): OffscreenCanvas & Web Worker offload
+            // Phase 1 ( OffscreenCanvas & Web Worker offload
             if (!window._visWorker && typeof OffscreenCanvas !== 'undefined' && canvas.transferControlToOffscreen && !window._visOffscreenTransferred) {
                 try {
                     window._visWorker = new Worker('/visualizer.worker.js');
@@ -1860,7 +1937,7 @@ import { io } from 'socket.io-client';
                     window._visWorker.onerror = (err) => {
                         console.warn('Visualizer worker error, falling back to main thread canvas:', err);
                         window._visWorker = null;
-                        // Canvas control was already transferred ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â replace with a fresh element
+                        // Canvas control was already transferred  replace with a fresh element
                         if (!window._visOffscreenTransferred && canvas && canvas.parentNode) {
                             const fresh = document.createElement('canvas');
                             fresh.id = canvas.id; fresh.width = canvas.width; fresh.height = canvas.height;
@@ -1917,8 +1994,8 @@ import { io } from 'socket.io-client';
                 const pctR = Math.max(0, Math.min(100, (dbR + 60) * (100 / 60)));
                 if (_vuBarL) _vuBarL.style.width = `${pctL}%`;
                 if (_vuBarR) _vuBarR.style.width = `${pctR}%`;
-                if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB' : `${dbL} dB`;
-                if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB' : `${dbR} dB`;
+                if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '-  dB' : `${dbL} dB`;
+                if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '-  dB' : `${dbR} dB`;
 
                 if (window._visOffscreenTransferred && window._visWorker) {
                     // Send time/freq byte array copies to OffscreenCanvas worker
@@ -2038,7 +2115,7 @@ import { io } from 'socket.io-client';
             if (window._visWorker) window._visWorker.postMessage({ command: 'update-data', isPlaying: false });
         }
 
-        // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Interactive UI Functions ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
+        //  Interactive UI Functions 
         let isHudMode = false;
         async function toggleHudMode() {
             if (!window.__TAURI__) {
@@ -2107,9 +2184,9 @@ import { io } from 'socket.io-client';
         }
 
         function handleLosslessToggle(checked) {
-            LookAheadBuffer = checked ? 0.005 : 0.0035;
+            LookAheadBuffer = checked ? 0.002 : 0.002;
             if (playerNode && playerNode.port) {
-                playerNode.port.postMessage({ command: 'set-profile', profile: checked ? 'auto' : 'esports', targetMs: checked ? 5 : 3.5 });
+                playerNode.port.postMessage({ command: 'set-profile', profile: checked ? 'auto' : 'esports', targetMs: checked ? 2 : 1.5 });
             }
             logEvent('INFO', checked ? 'Lossless 32-Bit Float native precision engaged (5ms target).' : 'Esports ultra-fast low-overhead mode enabled (3.5ms target).');
         }
@@ -2192,7 +2269,7 @@ import { io } from 'socket.io-client';
                 const tlBtn = document.getElementById('btnTimelineToggle');
                 if (tlBtn) { tlBtn.style.background = 'var(--surface2)'; tlBtn.style.color = 'var(--text2)'; tlBtn.style.borderColor = 'var(--border)'; }
                 
-                btn.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒâ€¦Ã‚Â  Mode: Waterfall / Phase';
+                btn.textContent = '  Mode: Waterfall / Phase';
                 btn.style.background = 'rgba(34,211,238,0.1)';
                 btn.style.color = 'var(--cyan)';
                 btn.style.borderColor = 'var(--cyan)';
@@ -2200,7 +2277,7 @@ import { io } from 'socket.io-client';
                 if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'block';
                 if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '0';
             } else {
-                btn.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒâ€¦Ã‚Â  Mode: Spectrum';
+                btn.textContent = '  Mode: Spectrum';
                 btn.style.background = 'var(--surface2)';
                 btn.style.color = 'var(--text2)';
                 btn.style.borderColor = 'var(--border)';
@@ -2223,7 +2300,7 @@ import { io } from 'socket.io-client';
             const statusEl = document.getElementById('sonarSweepStatus');
             const btnEl = document.getElementById('sonarRunBtn');
             if (btnEl) btnEl.disabled = true;
-            if (statusEl) statusEl.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸Ãƒâ€¦Ã‚Â½ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â Requesting microphone access...';
+            if (statusEl) statusEl.textContent = ' Requesting microphone access...';
             try {
                 const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
                 const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -2232,7 +2309,7 @@ import { io } from 'socket.io-client';
                 analyser.fftSize = 2048;
                 micNode.connect(analyser);
 
-                if (statusEl) statusEl.textContent = 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒâ€¦Ã‚Â  Playing 20 Hz - 20 kHz calibration chirp... Stand by...';
+                if (statusEl) statusEl.textContent = '  Playing 20 Hz - 20 kHz calibration chirp... Stand by...';
                 const osc = ctx.createOscillator();
                 const gain = ctx.createGain();
                 osc.type = 'sine';
@@ -2255,11 +2332,11 @@ import { io } from 'socket.io-client';
                         // Set simple peaking biquad coefficients for target
                         _sonarCoeffs[i] = [1.0 - bandGain * 0.05, 0, 0, 1.0, 0];
                     }
-                    if (statusEl) statusEl.innerHTML = `ÃƒÆ’Ã‚Â¢Ãƒâ€¦Ã¢â‚¬Å“ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ Calibration complete! Applied inverse room EQ compensation:<br><div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${outHtml}</div>`;
+                    if (statusEl) statusEl.innerHTML = ` Calibration complete! Applied inverse room EQ compensation:<br><div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${outHtml}</div>`;
                     if (btnEl) btnEl.disabled = false;
                 }, 2600);
             } catch (e) {
-                if (statusEl) statusEl.textContent = 'ÃƒÆ’Ã‚Â¢Ãƒâ€šÃ‚ÂÃƒâ€¦Ã¢â‚¬â„¢ Microphone permission denied or unavailable for calibration.';
+                if (statusEl) statusEl.textContent = '  Microphone permission denied or unavailable for calibration.';
                 if (btnEl) btnEl.disabled = false;
             }
         }
@@ -2305,10 +2382,10 @@ import { io } from 'socket.io-client';
                     if (el.classList.contains('quick-pill-btn')) el.style.color = 'var(--cyan)';
                 }
             });
-            let targetMs = 5;
-            if (mode === 'native') targetMs = 5;
-            else if (mode === 'esports') targetMs = 3;
-            else if (mode === 'double') targetMs = 10;
+            let targetMs = 2;
+            if (mode === 'native') targetMs = 2;
+            else if (mode === 'esports') targetMs = 1.5;
+            else if (mode === 'double') targetMs = 4;
             else if (mode === 'bluetooth') targetMs = 200;
 
             document.getElementById('audioBufferSlider').value = targetMs;
@@ -2322,16 +2399,16 @@ import { io } from 'socket.io-client';
             logEvent('INFO', `Preset applied: ${card ? (card.innerText.split('\n')[1] || mode) : mode}`);
         }
 
-        // AQ6 / U3: Gain slider handler ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â sends gain command to pcm-player worklet
+        // AQ6 / U3: Gain slider handler  sends gain command to pcm-player worklet
         function handleGainSlider(val) {
             const pct = parseInt(val, 10); // 0-200
             const linearGain = pct / 100.0;  // 0.0 to 2.0
-            const dB = pct === 0 ? '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾' : (20 * Math.log10(linearGain)).toFixed(1);
+            const dB = pct === 0 ? '- ' : (20 * Math.log10(linearGain)).toFixed(1);
             const readout = document.getElementById('gainReadoutText');
-            if (readout) readout.textContent = pct === 0 ? '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB' : `${dB >= 0 ? '+' : ''}${dB} dB`;
+            if (readout) readout.textContent = pct === 0 ? '-  dB' : `${dB >= 0 ? '+' : ''}${dB} dB`;
             // Also sync the hidden legacy gainReadout
             const legacyReadout = document.getElementById('gainReadout');
-            if (legacyReadout) legacyReadout.textContent = pct === 0 ? '-ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â Ãƒâ€¦Ã‚Â¾ dB' : `${dB} dB`;
+            if (legacyReadout) legacyReadout.textContent = pct === 0 ? '-  dB' : `${dB} dB`;
             if (playerNode && playerNode.port) {
                 playerNode.port.postMessage({ command: 'set-gain', gain: linearGain });
             }
@@ -2507,7 +2584,7 @@ import { io } from 'socket.io-client';
             updateThemeUI(next);
         }
         function updateThemeUI(t) {
-            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? 'ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã…â€œÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¸Ãƒâ€šÃ‚Â' : 'ÃƒÆ’Ã‚Â°Ãƒâ€¦Ã‚Â¸Ãƒâ€¦Ã¢â‚¬â„¢ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢'; });
+            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? '' : ''; });
             const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = t === 'light' ? 'Light Mode' : 'Dark Mode';
             const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = t === 'light' ? 'Light' : 'Dark';
         }

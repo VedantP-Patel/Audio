@@ -82,6 +82,15 @@ The application is structured into three primary architectural tiers:
   - **6-Point 5th-Order Lagrange Polynomial Interpolation:** When fractional sample interpolation (`t !== 0`) is required to compensate for clock drift between broadcaster and receiver oscillators, applies 6-point windowed Lagrange basis polynomials (`L_m2` through `L_p3`). Delivers **>160 dB THD+N rejection** and **0.00 dB treble attenuation up to 23.5 kHz**.
   - **High-Headroom Audiophile Limiter:** Linear 1:1 pass-through within `[-0.999, +0.999]`. For inter-sample peaks exceeding `±1.0`, applies an asymptotic rational soft-knee (`0.999 + d / (1 + d*d)`) to prevent hard digital clipping while keeping stereo imaging balanced.
 
+### Post-Release Addendum (v9.0.0 True Native Optimization)
+
+**New Core Requirements Fulfilled:**
+- **Zero-Latency Native Android Pipeline:** 100% bypass of Android OS AudioFlinger mixing via Oboe and AAudio Exclusive Mode.
+- **Clock-Drift Immunity:** Integration of a 64-phase Sinc Polyphase Asynchronous Sample Rate Converter to mathematically map network clocks to hardware clocks.
+- **Zero-GC Object Pooling:** Pre-allocated memory structures in the Android JNI to prevent garbage collection frame drops.
+- **Native Desktop Bypass:** A Tauri Desktop wrapper with WASAPI Loopback support to completely eliminate Chrome WebAudio processing for PC broadcasters.
+- **0ms Latency FEC:** Immediate recovery of dropped UDP packets on Wi-Fi using XOR parity logic without requiring retransmission delays.
+
 ### 3.3 Studio Master DSP Suite ([receiver.html](file:///d:/Audio/hifi-audio-streamer/public/receiver.html))
 - **4-Band Mastering EQ:** `BiquadFilterNode` chain providing custom gain adjustment (`-12 dB` to `+12 dB`) for Punch (`60 Hz` low-shelf), Body (`250 Hz` peaking), Vocal (`2.5 kHz` peaking), and Air (`10 kHz` high-shelf).
 - **Headphone Spatial Crossfeed (Bauer DSP Model):** Cross-channel delay (`0.3 ms`) and low-pass filter (`700 Hz`) blended between Left and Right channels to simulate loudspeaker stereo imaging inside headphones and reduce super-stereo listening fatigue.

@@ -16,14 +16,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::config::MULTICAST_ADDR;
 use crate::qos::setup_udp_multicast;
 use crate::signaling::{ws_handler, AppState};
-use crate::http::{discover_handler, ice_servers_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler};
+use crate::http::{discover_handler, ice_servers_handler, metrics_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,12 +42,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let state = AppState {
-        clients: Arc::new(Mutex::new(HashMap::new())),
-        broadcasters: Arc::new(Mutex::new(HashMap::new())),
-        receivers: Arc::new(Mutex::new(HashMap::new())),
-        rooms: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(RwLock::new(HashMap::new())),
+        broadcasters: Arc::new(RwLock::new(HashMap::new())),
+        receivers: Arc::new(RwLock::new(HashMap::new())),
+        rooms: Arc::new(RwLock::new(HashMap::new())),
         udp_socket,
-        native_listeners: Arc::new(Mutex::new(HashMap::new())),
+        native_listeners: Arc::new(RwLock::new(HashMap::new())),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
     };
 
@@ -58,15 +58,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let listeners_clone = state.native_listeners.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
+            let mut last_cleanup = std::time::Instant::now();
             loop {
                 match udp_clone.recv_from(&mut buf).await {
                     Ok((size, src)) => {
                         if size >= 9 && &buf[0..9] == b"HIFI_PING" {
-                            let mut l = listeners_clone.lock().await;
+                            let mut l = listeners_clone.write().await;
                             l.insert(src, std::time::Instant::now());
-                            // We don't want to log every single ping (it sends 1/sec), so only log if it's a new registration
-                            // or it hasn't pinged in 10 seconds.
-                            // Actually, just silently update the timestamp to keep it alive.
+                            if last_cleanup.elapsed().as_secs() > 60 {
+                                l.retain(|_, time| time.elapsed().as_secs() < 60);
+                                last_cleanup = std::time::Instant::now();
+                            }
                         }
                     }
                     Err(_) => {
@@ -89,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/api/status", get(status_handler))
+        .route("/api/metrics", get(metrics_handler))
         .route("/api/network-info", get(network_info_handler))
         .route("/api/ice-servers", get(ice_servers_handler))
         .route("/api/qr", get(qr_handler))

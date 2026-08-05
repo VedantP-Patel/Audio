@@ -312,4 +312,19 @@ In `hifi-server` (Axum 0.8):
 ### 12.3 64-Bit Internal Processing Buffer
 - The native daemon processes all incoming frames (regardless of `formatTag`) using `f64` precision via `rubato`. Packets arriving as `1 = float32` are upcast to `f64` for internal mixing, EQ, and limiting, ensuring quantization noise remains strictly below -300 dB before downcasting to the DAC output format.
 
+---
 
+## 13. v9.0.0 True Native Optimizations
+
+### 13.1 Native UDP Desktop Broadcaster Bypass
+When running in Tauri (`hifi-streamer-desktop`), the broadcaster UI bypasses the WebRTC/WebAudio pipeline and calls `invoke('start_native_audio')`.
+- Captures audio via Windows WASAPI Loopback (Exclusive Mode).
+- Writes exactly 16-byte headers matching the UDP wire format.
+- Computes XOR FEC parity frames (`has_fec1`, `has_fec2`) and appends them directly to the UDP payload.
+- Pushes directly to the local relay `127.0.0.1:41234`.
+
+### 13.2 Native Android Receiver (Oboe + JNI)
+- Opens an AAudio Exclusive Mode stream directly via C++ / Rust JNI (`rust-core`).
+- Instead of allocating memory per packet, the UDP socket pulls `Vec<f32>` buffers from an `ArrayQueue` zero-allocation pool.
+- Packets are passed to `parse_audio_packet()`, which checks sequence numbers. If a packet is missing, it is instantaneously reconstructed using the `0xC0` FEC parity bits from the current packet.
+- Packets are pushed into a lock-free ring buffer and pulled by an asynchronous `AsrcPllEngine` (Polyphase Sinc ASRC) running on the hardware audio thread. This engine matches the incoming network clock (e.g. 48kHz) to the DAC clock dynamically, ensuring zero buffer underruns.

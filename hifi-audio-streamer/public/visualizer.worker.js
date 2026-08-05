@@ -29,6 +29,16 @@ let timelineHistory = [];
 const MAX_TIMELINE_POINTS = 300;
 let animId = null;
 
+// FIX(M5): requestAnimationFrame is only available in OffscreenCanvas dedicated workers
+// (Chrome 69+). In a classic worker context it is undefined, causing a ReferenceError that
+// silently kills the visualizer loop. Provide a fallback using setTimeout at ~60fps.
+const _raf = typeof requestAnimationFrame === 'function'
+    ? (cb) => requestAnimationFrame(cb)
+    : (cb) => setTimeout(cb, 16);
+const _caf = typeof cancelAnimationFrame === 'function'
+    ? (id) => cancelAnimationFrame(id)
+    : (id) => clearTimeout(id);
+
 self.onmessage = function(e) {
     const data = e.data;
     if (!data) return;
@@ -107,16 +117,6 @@ self.onmessage = function(e) {
         }
     }
 };
-
-// FIX(M5): requestAnimationFrame is only available in OffscreenCanvas dedicated workers
-// (Chrome 69+). In a classic worker context it is undefined, causing a ReferenceError that
-// silently kills the visualizer loop. Provide a fallback using setTimeout at ~60fps.
-const _raf = typeof requestAnimationFrame === 'function'
-    ? (cb) => requestAnimationFrame(cb)
-    : (cb) => setTimeout(cb, 16);
-const _caf = typeof cancelAnimationFrame === 'function'
-    ? (id) => cancelAnimationFrame(id)
-    : (id) => clearTimeout(id);
 
 function startLoop() {
     if (animId) _caf(animId);

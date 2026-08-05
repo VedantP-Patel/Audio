@@ -243,3 +243,18 @@ Because pure web applications operate inside the browser sandbox (`v2.0.0`), phy
 - **Tier 3 (WebSocket Binary):** Raw Engine.io Jitter-Buffer fallback.
 - **Tier 4 (Audiophile WebRTC Injection):** Automatic interception of SDP offer signaling (`forceAudiophileOpus`) overriding payload headers to force Opus to 510kbps Stereo CBR with Forward Error Correction.
 
+---
+
+## 11. Post-Release Addendum (v9.0.0 True Optimization)
+
+To achieve absolute lowest latency and highest stability, two major native pipelines were added:
+
+### 11.1 Native Android Receiver (Oboe + JNI)
+- **AAudio Exclusive Bypass:** The Kotlin app uses a JNI core (`rust-core`) to bypass the Android `AudioFlinger` entirely, using Oboe to write directly to the hardware DAC.
+- **Polyphase ASRC (Zero-Drift Clocking):** The network pushes samples into a Lock-Free Ring Buffer. The hardware callback pops them and runs them through an `AsrcPllEngine` (a 64-phase Sinc interpolator), dynamically resampling the network clock to exactly match the DAC clock, eliminating buffer overruns.
+- **Zero-Allocation Pool:** `ArrayQueue` manages pre-allocated float arrays, ensuring zero garbage collection pauses during active network streaming.
+
+### 11.2 Native Desktop Broadcaster Bypass (WASAPI Loopback)
+- **Browser Elimination:** A Tauri desktop shell (`hifi-streamer-desktop`) was introduced. When the "Native Desktop Bypass" toggle is enabled, it uses Rust (`cpal`) to capture the Windows hardware mixer directly in Exclusive mode.
+- **Native XOR FEC:** The WASAPI capture thread natively calculates and appends XOR Forward Error Correction parity to the UDP packets, ensuring dropped network packets do not cause audio dropouts.
+- **Zero-Latency Path:** Windows Mixer ➡️ Native Rust ➡️ UDP Socket ➡️ Native Android JNI ➡️ Android DAC (All skipping browsers entirely).

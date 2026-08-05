@@ -19,8 +19,6 @@ export class AsrcPllEngine {
      * @returns {number}
      */
     get_current_ppm() {
-        // FIX(Bug 14): Guard all public methods against use-after-free (ptr === 0).
-        if (this.__wbg_ptr === 0) throw new Error('AsrcPllEngine has been freed');
         const ret = wasm.asrcpllengine_get_current_ppm(this.__wbg_ptr);
         return ret;
     }
@@ -29,7 +27,6 @@ export class AsrcPllEngine {
      * @returns {number}
      */
     get_phase_increment() {
-        if (this.__wbg_ptr === 0) throw new Error('AsrcPllEngine has been freed');
         const ret = wasm.asrcpllengine_get_phase_increment(this.__wbg_ptr);
         return ret;
     }
@@ -52,40 +49,22 @@ export class AsrcPllEngine {
      * @returns {number}
      */
     process_block(in_l, in_r, out_l, out_r) {
-        if (this.__wbg_ptr === 0) throw new Error('AsrcPllEngine has been freed');
         const ptr0 = passArrayF32ToWasm0(in_l, wasm.__wbindgen_malloc);
-        const len0 = in_l.length;
+        const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArrayF32ToWasm0(in_r, wasm.__wbindgen_malloc);
-        const len1 = in_r.length;
-        // FIX(Bug 4): out_l/out_r are pure outputs — allocate Wasm memory only, do NOT copy
-        // JS content in.  The previous passArrayF32ToWasm0 call wasted O(frames) copies and
-        // contributed to the input-slice leak (Bug 3).
-        const len2 = out_l.length;
-        const ptr2 = (wasm.__wbindgen_malloc(len2 * 4, 4)) >>> 0;
-        const len3 = out_r.length;
-        const ptr3 = (wasm.__wbindgen_malloc(len3 * 4, 4)) >>> 0;
-        const ret = wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
-        // FIX(Bug 3): Free input slices — Wasm borrows &[f32] by reference and does NOT own them.
-        // Omitting these calls leaks `len * 4` bytes of Wasm heap per call.
-        wasm.__wbindgen_free(ptr0, len0 * 4, 4);
-        wasm.__wbindgen_free(ptr1, len1 * 4, 4);
-        const count = ret >>> 0;
-        // Acquire a fresh typed-array view in case any of the malloc calls above triggered
-        // memory.grow, which detaches the previously cached ArrayBuffer.
-        const mem = getFloat32ArrayMemory0();
-        out_l.set(mem.subarray(ptr2 / 4, ptr2 / 4 + count));
-        out_r.set(mem.subarray(ptr3 / 4, ptr3 / 4 + count));
-        // Free output buffers now that we've copied the results back to JS.
-        wasm.__wbindgen_free(ptr2, len2 * 4, 4);
-        wasm.__wbindgen_free(ptr3, len3 * 4, 4);
-        return count;
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        var ptr3 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
+        var len3 = WASM_VECTOR_LEN;
+        const ret = wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, out_l, ptr3, len3, out_r);
+        return ret >>> 0;
     }
     /**
      * Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
      * @param {number} ppm
      */
     set_ppm_offset(ppm) {
-        if (this.__wbg_ptr === 0) throw new Error('AsrcPllEngine has been freed');
         wasm.asrcpllengine_set_ppm_offset(this.__wbg_ptr, ppm);
     }
 }
@@ -115,12 +94,9 @@ export class AudioCrypto {
      * @returns {Uint8Array | undefined}
      */
     decrypt_frame(packet) {
-        if (this.__wbg_ptr === 0) throw new Error('AudioCrypto has been freed');
         const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
-        const len0 = packet.length;
+        const len0 = WASM_VECTOR_LEN;
         const ret = wasm.audiocrypto_decrypt_frame(this.__wbg_ptr, ptr0, len0);
-        // FIX(Bug 3): Free the borrowed input slice after Wasm returns.
-        wasm.__wbindgen_free(ptr0, len0 * 1, 1);
         let v2;
         if (ret[0] !== 0) {
             v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
@@ -136,12 +112,9 @@ export class AudioCrypto {
      * @returns {Uint8Array | undefined}
      */
     encrypt_frame(plaintext) {
-        if (this.__wbg_ptr === 0) throw new Error('AudioCrypto has been freed');
         const ptr0 = passArray8ToWasm0(plaintext, wasm.__wbindgen_malloc);
-        const len0 = plaintext.length;
+        const len0 = WASM_VECTOR_LEN;
         const ret = wasm.audiocrypto_encrypt_frame(this.__wbg_ptr, ptr0, len0);
-        // FIX(Bug 3): Free the borrowed input slice after Wasm returns.
-        wasm.__wbindgen_free(ptr0, len0 * 1, 1);
         let v2;
         if (ret[0] !== 0) {
             v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
@@ -158,10 +131,8 @@ export class AudioCrypto {
      */
     static from_key(key_bytes) {
         const ptr0 = passArray8ToWasm0(key_bytes, wasm.__wbindgen_malloc);
-        const len0 = key_bytes.length;
+        const len0 = WASM_VECTOR_LEN;
         const ret = wasm.audiocrypto_from_key(ptr0, len0);
-        // FIX(Bug 3): Free the borrowed input slice after Wasm returns.
-        wasm.__wbindgen_free(ptr0, len0 * 1, 1);
         return ret === 0 ? undefined : AudioCrypto.__wrap(ret);
     }
 }
@@ -185,7 +156,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_dynamic_headroom_ms() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_dynamic_headroom_ms(this.__wbg_ptr);
         return ret;
     }
@@ -193,7 +163,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_limiter_gain_db() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_limiter_gain_db(this.__wbg_ptr);
         return ret;
     }
@@ -201,19 +170,14 @@ export class DspKernel {
      * @returns {number}
      */
     get_read_idx() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_read_idx(this.__wbg_ptr);
-        // FIX(Bug 10): Apply >>> 0 to treat Wasm i32 as unsigned, consistent with get_write_idx.
-        // Without this, ring indices > 2^31 return negative values, breaking arithmetic like
-        // (write_idx - read_idx) that assumes both are non-negative.
-        return ret >>> 0;
+        return ret;
     }
     /**
      * Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
      * @returns {number}
      */
     get_ring_l_ptr() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_ring_l_ptr(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -222,7 +186,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_ring_r_ptr() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_ring_r_ptr(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -230,7 +193,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_sigma_rtt_ms() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_sigma_rtt_ms(this.__wbg_ptr);
         return ret;
     }
@@ -238,7 +200,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_true_peak_db() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_true_peak_db(this.__wbg_ptr);
         return ret;
     }
@@ -246,7 +207,6 @@ export class DspKernel {
      * @returns {number}
      */
     get_write_idx() {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_get_write_idx(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -267,7 +227,6 @@ export class DspKernel {
      * @returns {number}
      */
     process_batch_capture(frames, apply_limiter) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter);
         return ret;
     }
@@ -281,31 +240,18 @@ export class DspKernel {
      * @returns {number}
      */
     process_batch_playback(out_l, out_r, frames, rate_ratio, use_sinc) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
-        // FIX(Bug 4): Allocate output buffers without copying JS content — Wasm overwrites them.
-        const len0 = out_l.length;
-        const ptr0 = (wasm.__wbindgen_malloc(len0 * 4, 4)) >>> 0;
-        const len1 = out_r.length;
-        const ptr1 = (wasm.__wbindgen_malloc(len1 * 4, 4)) >>> 0;
-        const ret = wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, ptr1, len1, frames, rate_ratio, use_sinc);
-        // FIX(Bug 2): Apply >>> 0 so a Wasm error sentinel (-1 as i32) doesn't produce a huge
-        // negative index in subarray(), which would silently return an empty view and zero out
-        // the output buffers with no exception.
-        const count = ret >>> 0;
-        const mem = getFloat32ArrayMemory0();
-        out_l.set(mem.subarray(ptr0 / 4, ptr0 / 4 + count));
-        out_r.set(mem.subarray(ptr1 / 4, ptr1 / 4 + count));
-        // FIX(Bug 3): Free output buffers after copying results back to JS.
-        wasm.__wbindgen_free(ptr0, len0 * 4, 4);
-        wasm.__wbindgen_free(ptr1, len1 * 4, 4);
-        return count;
+        var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
+        var len0 = WASM_VECTOR_LEN;
+        var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, out_l, ptr1, len1, out_r, frames, rate_ratio, use_sinc);
+        return ret;
     }
     /**
      * Enable or disable the 4096-tap FIR room correction.
      * @param {boolean} enabled
      */
     set_fir_enabled(enabled) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         wasm.dspkernel_set_fir_enabled(this.__wbg_ptr, enabled);
     }
     /**
@@ -314,28 +260,22 @@ export class DspKernel {
      * @param {Float32Array} taps_r
      */
     set_fir_taps(taps_l, taps_r) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ptr0 = passArrayF32ToWasm0(taps_l, wasm.__wbindgen_malloc);
-        const len0 = taps_l.length;
+        const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArrayF32ToWasm0(taps_r, wasm.__wbindgen_malloc);
-        const len1 = taps_r.length;
+        const len1 = WASM_VECTOR_LEN;
         wasm.dspkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
-        // FIX(Bug 3): Free borrowed input slices.
-        wasm.__wbindgen_free(ptr0, len0 * 4, 4);
-        wasm.__wbindgen_free(ptr1, len1 * 4, 4);
     }
     /**
      * @param {number} idx
      */
     set_read_idx(idx) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         wasm.dspkernel_set_read_idx(this.__wbg_ptr, idx);
     }
     /**
      * @param {number} idx
      */
     set_write_idx(idx) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         wasm.dspkernel_set_write_idx(this.__wbg_ptr, idx);
     }
     /**
@@ -345,7 +285,6 @@ export class DspKernel {
      * @returns {number}
      */
     update_kalman_dll(jitter_error_ms, base_block_ms) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ret = wasm.dspkernel_update_kalman_dll(this.__wbg_ptr, jitter_error_ms, base_block_ms);
         return ret;
     }
@@ -356,23 +295,14 @@ export class DspKernel {
      * @returns {number}
      */
     xor_recover_batch(primary, parity, out) {
-        if (this.__wbg_ptr === 0) throw new Error('DspKernel has been freed');
         const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_malloc);
-        const len0 = primary.length;
+        const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_malloc);
-        const len1 = parity.length;
-        // FIX(Bug 5): `out` is a pure output buffer — allocate only, do NOT copy JS content in.
-        const len2 = out.length;
-        const ptr2 = (wasm.__wbindgen_malloc(len2 * 1, 1)) >>> 0;
-        const ret = wasm.dspkernel_xor_recover_batch(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
-        // FIX(Bug 3): Free borrowed input slices immediately after the call.
-        wasm.__wbindgen_free(ptr0, len0 * 1, 1);
-        wasm.__wbindgen_free(ptr1, len1 * 1, 1);
-        const count = ret >>> 0;
-        out.set(getUint8ArrayMemory0().subarray(ptr2, ptr2 + count));
-        // FIX(Bug 3): Free output buffer after copying results back to JS.
-        wasm.__wbindgen_free(ptr2, len2 * 1, 1);
-        return count;
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.dspkernel_xor_recover_batch(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, out);
+        return ret >>> 0;
     }
 }
 if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
@@ -396,7 +326,6 @@ export class DspWorkerOrchestrator {
      * @returns {bigint}
      */
     get_fec_recovered_count() {
-        if (this.__wbg_ptr === 0) throw new Error('DspWorkerOrchestrator has been freed');
         const ret = wasm.dspworkerorchestrator_get_fec_recovered_count(this.__wbg_ptr);
         return BigInt.asUintN(64, ret);
     }
@@ -405,7 +334,6 @@ export class DspWorkerOrchestrator {
      * @returns {bigint}
      */
     get_processed_count() {
-        if (this.__wbg_ptr === 0) throw new Error('DspWorkerOrchestrator has been freed');
         const ret = wasm.dspworkerorchestrator_get_processed_count(this.__wbg_ptr);
         return BigInt.asUintN(64, ret);
     }
@@ -424,12 +352,9 @@ export class DspWorkerOrchestrator {
      * @param {Float32Array} coeffs
      */
     set_room_correction(enabled, coeffs) {
-        if (this.__wbg_ptr === 0) throw new Error('DspWorkerOrchestrator has been freed');
         const ptr0 = passArrayF32ToWasm0(coeffs, wasm.__wbindgen_malloc);
-        const len0 = coeffs.length;
+        const len0 = WASM_VECTOR_LEN;
         wasm.dspworkerorchestrator_set_room_correction(this.__wbg_ptr, enabled, ptr0, len0);
-        // FIX(Bug 3): Free borrowed input slice.
-        wasm.__wbindgen_free(ptr0, len0 * 4, 4);
     }
     /**
      * Decode raw datagram packet, apply background biquad room correction if active,
@@ -448,12 +373,9 @@ export class DspWorkerOrchestrator {
      * @returns {number}
      */
     worker_decode_and_push(packet_data, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) {
-        if (this.__wbg_ptr === 0) throw new Error('DspWorkerOrchestrator has been freed');
         const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_malloc);
-        const len0 = packet_data.length;
+        const len0 = WASM_VECTOR_LEN;
         const ret = wasm.dspworkerorchestrator_worker_decode_and_push(this.__wbg_ptr, ptr0, len0, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples);
-        // FIX(Bug 3): Free borrowed input slice.
-        wasm.__wbindgen_free(ptr0, len0 * 1, 1);
         return ret >>> 0;
     }
 }
@@ -477,7 +399,6 @@ export class EbuR128LoudnessMeter {
      * @returns {number}
      */
     get_integrated_lufs() {
-        if (this.__wbg_ptr === 0) throw new Error('EbuR128LoudnessMeter has been freed');
         const ret = wasm.ebur128loudnessmeter_get_integrated_lufs(this.__wbg_ptr);
         return ret;
     }
@@ -485,7 +406,6 @@ export class EbuR128LoudnessMeter {
      * @returns {number}
      */
     get_phase_correlation() {
-        if (this.__wbg_ptr === 0) throw new Error('EbuR128LoudnessMeter has been freed');
         const ret = wasm.ebur128loudnessmeter_get_phase_correlation(this.__wbg_ptr);
         return ret;
     }
@@ -493,7 +413,6 @@ export class EbuR128LoudnessMeter {
      * @returns {number}
      */
     get_short_term_lufs() {
-        if (this.__wbg_ptr === 0) throw new Error('EbuR128LoudnessMeter has been freed');
         const ret = wasm.ebur128loudnessmeter_get_short_term_lufs(this.__wbg_ptr);
         return ret;
     }
@@ -509,11 +428,55 @@ export class EbuR128LoudnessMeter {
      * @param {number} r
      */
     process_sample(l, r) {
-        if (this.__wbg_ptr === 0) throw new Error('EbuR128LoudnessMeter has been freed');
         wasm.ebur128loudnessmeter_process_sample(this.__wbg_ptr, l, r);
     }
 }
 if (Symbol.dispose) EbuR128LoudnessMeter.prototype[Symbol.dispose] = EbuR128LoudnessMeter.prototype.free;
+
+export class EcdhKeypair {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        EcdhKeypairFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_ecdhkeypair_free(ptr, 0);
+    }
+    /**
+     * @param {Uint8Array} peer_pub_bytes
+     * @returns {Uint8Array}
+     */
+    derive_shared_secret(peer_pub_bytes) {
+        const ptr = this.__destroy_into_raw();
+        const ptr0 = passArray8ToWasm0(peer_pub_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.ecdhkeypair_derive_shared_secret(ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get_public_key() {
+        const ret = wasm.ecdhkeypair_get_public_key(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    constructor() {
+        const ret = wasm.ecdhkeypair_new();
+        this.__wbg_ptr = ret;
+        EcdhKeypairFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) EcdhKeypair.prototype[Symbol.dispose] = EcdhKeypair.prototype.free;
 
 /**
  * 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
@@ -538,26 +501,16 @@ export class HrtfBinauralEngine {
     /**
      * @param {number} l
      * @param {number} r
-     * @returns {{ l: number, r: number }}
+     * @returns {StereoSample}
      */
     process_binaural(l, r) {
-        if (this.__wbg_ptr === 0) throw new Error('HrtfBinauralEngine has been freed');
-        const ptr = wasm.hrtfbinauralengine_process_binaural(this.__wbg_ptr, l, r) >>> 0;
-        // FIX(Bug 13): Avoid creating a full StereoSample JS wrapper for a value that is
-        // immediately destroyed.  The original path did: Object.create() + FinalizationRegistry
-        // .register() + two separate Wasm getter calls + .free() — a total of 5+ operations per
-        // sample.  Instead, call the Wasm getters directly on the raw pointer and free inline.
-        // This reduces overhead to 3 Wasm calls with no GC-registry churn at sample rate.
-        const outL = wasm.__wbg_get_stereosample_l(ptr);
-        const outR = wasm.__wbg_get_stereosample_r(ptr);
-        wasm.__wbg_stereosample_free(ptr, 0);
-        return { l: outL, r: outR };
+        const ret = wasm.hrtfbinauralengine_process_binaural(this.__wbg_ptr, l, r);
+        return StereoSample.__wrap(ret);
     }
     /**
      * @param {number} width
      */
     set_spatial_width(width) {
-        if (this.__wbg_ptr === 0) throw new Error('HrtfBinauralEngine has been freed');
         wasm.hrtfbinauralengine_set_spatial_width(this.__wbg_ptr, width);
     }
 }
@@ -586,17 +539,11 @@ export class RoomCorrectionFilter {
     /**
      * @param {number} l
      * @param {number} r
-     * @returns {{ l: number, r: number }}
+     * @returns {StereoSample}
      */
     process_calibration(l, r) {
-        if (this.__wbg_ptr === 0) throw new Error('RoomCorrectionFilter has been freed');
-        const ptr = wasm.roomcorrectionfilter_process_calibration(this.__wbg_ptr, l, r) >>> 0;
-        // FIX(Bug 13): Same optimization as HrtfBinauralEngine.process_binaural — avoid
-        // StereoSample JS wrapper overhead on every sample.
-        const outL = wasm.__wbg_get_stereosample_l(ptr);
-        const outR = wasm.__wbg_get_stereosample_r(ptr);
-        wasm.__wbg_stereosample_free(ptr, 0);
-        return { l: outL, r: outR };
+        const ret = wasm.roomcorrectionfilter_process_calibration(this.__wbg_ptr, l, r);
+        return StereoSample.__wrap(ret);
     }
     /**
      * Set biquad coefficients for a specific correction band index (0..5).
@@ -608,14 +555,12 @@ export class RoomCorrectionFilter {
      * @param {number} a2
      */
     set_band_coeffs(band, b0, b1, b2, a1, a2) {
-        if (this.__wbg_ptr === 0) throw new Error('RoomCorrectionFilter has been freed');
         wasm.roomcorrectionfilter_set_band_coeffs(this.__wbg_ptr, band, b0, b1, b2, a1, a2);
     }
     /**
      * @param {boolean} enabled
      */
     set_enabled(enabled) {
-        if (this.__wbg_ptr === 0) throw new Error('RoomCorrectionFilter has been freed');
         wasm.roomcorrectionfilter_set_enabled(this.__wbg_ptr, enabled);
     }
 }
@@ -648,7 +593,6 @@ export class SpectralDenoiser {
      * @returns {number}
      */
     process_channel(channel, sample) {
-        if (this.__wbg_ptr === 0) throw new Error('SpectralDenoiser has been freed');
         const ret = wasm.spectraldenoiser_process_channel(this.__wbg_ptr, channel, sample);
         return ret;
     }
@@ -656,7 +600,6 @@ export class SpectralDenoiser {
      * @param {number} threshold
      */
     set_threshold(threshold) {
-        if (this.__wbg_ptr === 0) throw new Error('SpectralDenoiser has been freed');
         wasm.spectraldenoiser_set_threshold(this.__wbg_ptr, threshold);
     }
 }
@@ -686,7 +629,6 @@ export class StereoSample {
      * @returns {number}
      */
     get l() {
-        if (this.__wbg_ptr === 0) throw new Error('StereoSample has been freed');
         const ret = wasm.__wbg_get_stereosample_l(this.__wbg_ptr);
         return ret;
     }
@@ -694,7 +636,6 @@ export class StereoSample {
      * @returns {number}
      */
     get r() {
-        if (this.__wbg_ptr === 0) throw new Error('StereoSample has been freed');
         const ret = wasm.__wbg_get_stereosample_r(this.__wbg_ptr);
         return ret;
     }
@@ -702,14 +643,12 @@ export class StereoSample {
      * @param {number} arg0
      */
     set l(arg0) {
-        if (this.__wbg_ptr === 0) throw new Error('StereoSample has been freed');
         wasm.__wbg_set_stereosample_l(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set r(arg0) {
-        if (this.__wbg_ptr === 0) throw new Error('StereoSample has been freed');
         wasm.__wbg_set_stereosample_r(this.__wbg_ptr, arg0);
     }
     /**
@@ -740,13 +679,10 @@ export class WasmPacketPool {
         wasm.__wbg_wasmpacketpool_free(ptr, 0);
     }
     /**
-     * Allocate next sequential slot from the ring automatically.
-     * Returns the Wasm linear memory pointer to the slot's 1,500-byte memory block.
-     * FIX(Bug 11): Corrected docstring — this returns a single pointer (u32), not a (slot_id, ptr) tuple.
+     * Allocate next sequential slot from the ring automatically. Returns `(slot_id, ptr)`.
      * @returns {number}
      */
     acquire_next_slot() {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_acquire_next_slot(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -757,7 +693,6 @@ export class WasmPacketPool {
      * @returns {number}
      */
     acquire_slot(slot_id) {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_acquire_slot(this.__wbg_ptr, slot_id);
         return ret >>> 0;
     }
@@ -766,7 +701,6 @@ export class WasmPacketPool {
      * @returns {number}
      */
     get_pool_base_ptr() {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_get_pool_base_ptr(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -775,7 +709,6 @@ export class WasmPacketPool {
      * @returns {number}
      */
     get_slab_size() {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_get_slab_size(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -784,7 +717,6 @@ export class WasmPacketPool {
      * @returns {number}
      */
     get_slot_count() {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_get_slot_count(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -794,7 +726,6 @@ export class WasmPacketPool {
      * @returns {boolean}
      */
     is_slot_active(slot_id) {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         const ret = wasm.wasmpacketpool_is_slot_active(this.__wbg_ptr, slot_id);
         return ret !== 0;
     }
@@ -809,11 +740,91 @@ export class WasmPacketPool {
      * @param {number} slot_id
      */
     release_slot(slot_id) {
-        if (this.__wbg_ptr === 0) throw new Error('WasmPacketPool has been freed');
         wasm.wasmpacketpool_release_slot(this.__wbg_ptr, slot_id);
     }
 }
 if (Symbol.dispose) WasmPacketPool.prototype[Symbol.dispose] = WasmPacketPool.prototype.free;
+
+/**
+ * **OPT-3: Batch 16-bit TPDF + 2nd-order E-weighted noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved signed 16-bit LE PCM into `dst` (u8).
+ *
+ * Returns the updated PRNG seed.
+ * @param {number} frames
+ * @param {number} src_l_ptr
+ * @param {number} src_r_ptr
+ * @param {number} dst_ptr
+ * @param {number} seed_lo
+ * @param {number} seed_hi
+ * @returns {bigint}
+ */
+export function batch_dither_int16(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi) {
+    const ret = wasm.batch_dither_int16(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi);
+    return BigInt.asUintN(64, ret);
+}
+
+/**
+ * **OPT-3: Batch 24-bit TPDF + 2nd-order noise-shaped dithering**
+ * Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+ * writing interleaved 24-bit little-endian PCM into `dst` (u8).
+ *
+ * Called from JavaScript AudioWorklet via WASM memory:
+ * ```js
+ * kernel.batch_dither_int24(frames, srcLPtr, srcRPtr, dstPtr, seed)
+ * ```
+ *
+ * Returns the updated PRNG seed (u64 packed as two u32s via the i64 ABI).
+ * @param {number} frames
+ * @param {number} src_l_ptr
+ * @param {number} src_r_ptr
+ * @param {number} dst_ptr
+ * @param {number} seed_lo
+ * @param {number} seed_hi
+ * @returns {bigint}
+ */
+export function batch_dither_int24(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi) {
+    const ret = wasm.batch_dither_int24(frames, src_l_ptr, src_r_ptr, dst_ptr, seed_lo, seed_hi);
+    return BigInt.asUintN(64, ret);
+}
+
+/**
+ * @param {Uint8Array} shared_secret
+ * @param {Uint8Array} ciphertext
+ * @returns {Uint8Array}
+ */
+export function decrypt_master_key(shared_secret, ciphertext) {
+    const ptr0 = passArray8ToWasm0(shared_secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.decrypt_master_key(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * @param {Uint8Array} shared_secret
+ * @param {Uint8Array} master_key
+ * @returns {Uint8Array}
+ */
+export function encrypt_master_key(shared_secret, master_key) {
+    const ptr0 = passArray8ToWasm0(shared_secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(master_key, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.encrypt_master_key(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
 
 /**
  * SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
@@ -824,23 +835,14 @@ if (Symbol.dispose) WasmPacketPool.prototype[Symbol.dispose] = WasmPacketPool.pr
  */
 export function simd_xor_recover_batch(primary, parity, out) {
     const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_malloc);
-    const len0 = primary.length;
+    const len0 = WASM_VECTOR_LEN;
     const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_malloc);
-    const len1 = parity.length;
-    // FIX(Bug 5): `out` is a pure output buffer — allocate only, do NOT copy JS content in.
-    const len2 = out.length;
-    const ptr2 = (wasm.__wbindgen_malloc(len2 * 1, 1)) >>> 0;
-    const ret = wasm.simd_xor_recover_batch(ptr0, len0, ptr1, len1, ptr2, len2);
-    // FIX(Bug 3): Free borrowed input slices immediately after the call.
-    wasm.__wbindgen_free(ptr0, len0 * 1, 1);
-    wasm.__wbindgen_free(ptr1, len1 * 1, 1);
-    const count = ret >>> 0;
-    out.set(getUint8ArrayMemory0().subarray(ptr2, ptr2 + count));
-    // FIX(Bug 3): Free output buffer after copying results back to JS.
-    wasm.__wbindgen_free(ptr2, len2 * 1, 1);
-    return count;
+    const len1 = WASM_VECTOR_LEN;
+    var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_malloc);
+    var len2 = WASM_VECTOR_LEN;
+    const ret = wasm.simd_xor_recover_batch(ptr0, len0, ptr1, len1, ptr2, len2, out);
+    return ret >>> 0;
 }
-
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -850,10 +852,17 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
+        __wbg_getRandomValues_cc7f052a444bb2ce: function() { return handleError(function (arg0, arg1) {
+            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        }, arguments); },
+        __wbindgen_cast_0000000000000001: function(arg0, arg1) {
+            // Cast intrinsic for `Ref(String) -> Externref`.
+            const ret = getStringFromWasm0(arg0, arg1);
+            return ret;
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             const offset = table.grow(4);
-            // Slot 0 is the canonical wasm-bindgen null/undefined sentinel — always undefined.
             table.set(0, undefined);
             table.set(offset + 0, undefined);
             table.set(offset + 1, null);
@@ -882,6 +891,9 @@ const DspWorkerOrchestratorFinalization = (typeof FinalizationRegistry === 'unde
 const EbuR128LoudnessMeterFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_ebur128loudnessmeter_free(ptr, 1));
+const EcdhKeypairFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_ecdhkeypair_free(ptr, 1));
 const HrtfBinauralEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hrtfbinauralengine_free(ptr, 1));
@@ -898,10 +910,15 @@ const WasmPacketPoolFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmpacketpool_free(ptr, 1));
 
+function addToExternrefTable0(obj) {
+    const idx = wasm.__externref_table_alloc();
+    wasm.__wbindgen_externrefs.set(idx, obj);
+    return idx;
+}
+
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
-    // FIX(Bug 12): Removed dead `ptr / 1` division (no-op). Use ptr directly.
-    return getUint8ArrayMemory0().subarray(ptr, ptr + len);
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
 }
 
 let cachedFloat32ArrayMemory0 = null;
@@ -924,37 +941,50 @@ function getUint8ArrayMemory0() {
     return cachedUint8ArrayMemory0;
 }
 
+function handleError(f, args) {
+    try {
+        return f.apply(this, args);
+    } catch (e) {
+        const idx = addToExternrefTable0(e);
+        wasm.__wbindgen_exn_store(idx);
+    }
+}
+
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
     return ptr;
 }
 
 function passArrayF32ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 4, 4) >>> 0;
     getFloat32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
     return ptr;
 }
 
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
+}
+
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
-// Warm up the decoder so it eagerly allocates its internal state before first use.
 cachedTextDecoder.decode();
-// FIX(Bug 6): Safari has a TextDecoder memory bug that accumulates retained memory proportional
-// to cumulative decoded bytes. The original threshold (2,146,435,072 ≈ 2 GB) was unreachable in
-// practice because this path only decodes short Wasm error strings, meaning the counter grew
-// forever and the reset never fired.  Lowered to 100 MB so the workaround actually triggers if
-// this path is ever exercised beyond trivial error reporting.
-const MAX_SAFARI_DECODE_BYTES = 100_000_000;
+const MAX_SAFARI_DECODE_BYTES = 2146435072;
 let numBytesDecoded = 0;
 function decodeText(ptr, len) {
     numBytesDecoded += len;
     if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
         cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
         cachedTextDecoder.decode();
-        numBytesDecoded = 0;
+        numBytesDecoded = len;
     }
     return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
+
+let WASM_VECTOR_LEN = 0;
 
 let wasmModule, wasmInstance, wasm;
 function __wbg_finalize_init(instance, module) {
@@ -971,7 +1001,7 @@ async function __wbg_load(module, imports) {
     if (typeof Response === 'function' && module instanceof Response) {
         if (typeof WebAssembly.instantiateStreaming === 'function') {
             try {
-                return await WebAssembly.instantiateStreaming(module.clone(), imports);
+                return await WebAssembly.instantiateStreaming(module, imports);
             } catch (e) {
                 const validResponse = module.ok && expectedResponseType(module.type);
 
@@ -1043,14 +1073,7 @@ async function __wbg_init(module_or_path) {
         module_or_path = fetch(module_or_path);
     }
 
-    const resolved = await module_or_path;
-    // FIX(Bug 7): Check response.ok before handing to WebAssembly.instantiate.  Without this,
-    // a 404 or 503 response surfaces as a cryptic "invalid magic number" WebAssembly compile
-    // error with no URL information, making it very hard to diagnose missing .wasm files.
-    if (resolved instanceof Response && !resolved.ok) {
-        throw new Error(`Failed to fetch WebAssembly module: HTTP ${resolved.status} ${resolved.statusText} (${resolved.url})`);
-    }
-    const { instance, module } = await __wbg_load(resolved, imports);
+    const { instance, module } = await __wbg_load(await module_or_path, imports);
 
     return __wbg_finalize_init(instance, module);
 }

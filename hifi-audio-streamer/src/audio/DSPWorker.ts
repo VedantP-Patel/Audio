@@ -102,6 +102,8 @@ function processInit(data, DspWorkerOrchestratorClass) {
         if (RingBufferClass) {
             ringBuffer = new RingBufferClass(data.sharedBuffer, isHeader64);
             ringCapacity = ringBuffer.ringCapacity;
+            sharedPointers = ringBuffer.sharedPointers;
+            sharedPayload = ringBuffer.sharedPayload;
         }
     } else {
         sharedPointers = data.sharedPointers;

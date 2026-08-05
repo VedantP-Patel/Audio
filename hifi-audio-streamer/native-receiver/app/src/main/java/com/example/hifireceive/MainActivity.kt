@@ -56,11 +56,7 @@ object DS {
     val AccentAmber = Color(0xFFF59E0B)
 }
 
-enum class AudioQ(val title: String, val bitDepth: String, val desc: String) {
-    HighRes("Hi-Res Master", "32-Bit Float", "Studio original uncompressed data"),
-    Lossless("Lossless CD", "16-Bit PCM", "Bit-perfect CD quality (1411 kbps)"),
-    Ultimate("Direct Stream", "64-Bit Float", "Max precision engine direct to DAC")
-}
+
 
 val EQ_FREQS = listOf("31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz")
 
@@ -162,8 +158,9 @@ fun MainUI(
     var engineHandle     by remember { mutableStateOf(initialHandle) }
     var selectedTab      by remember { mutableStateOf(0) }
     var ipAddress        by remember { mutableStateOf(prefs.getString("lastIp", "192.168.1.50")!!) }
+    var e2eeKey          by remember { mutableStateOf(prefs.getString("lastKey", "")!!) }
     var masterVolume     by remember { mutableStateOf(1.0f) }
-    var selectedQ        by remember { mutableStateOf(AudioQ.Ultimate) }
+
     
     // Level 2/3 DSP states
     var eqEnabled        by remember { mutableStateOf(true) }
@@ -176,6 +173,7 @@ fun MainUI(
     // Polling states
     var connState        by remember { mutableStateOf(0) }
     var visualizerData   by remember { mutableStateOf(0f) }
+    var jitterBufferFrames by remember { mutableStateOf(prefs.getInt("jitterFrames", 96)) }
     // H5 FIX: Use pre-allocated arrays instead of generating new FloatArray every frame
     val fftSpectrum      = remember { FloatArray(16) }
     val streamStats      = remember { FloatArray(4) }
@@ -311,14 +309,15 @@ fun MainUI(
                         if (connectionLost) {
                             TextButton(onClick = {
                                 connectionLost = false
-                                val h = audioEngine.startEngine(ipAddress, selectedQ.bitDepth)
+                                val h = audioEngine.startEngine(ipAddress)
                                 if (h != 0L) {
                                     engineHandle = h; onEngineHandleChange(h)
+                                    audioEngine.setEncryptionKey(h, e2eeKey)
                                     audioEngine.setVolume(h, masterVolume)
                                     audioEngine.setEqGains(h, eqGains, eqEnabled)
                                     audioEngine.setSpatializerEnabled(h, spatializerOn)
                                     audioEngine.setLoudnessNormalizerEnabled(h, normalizerOn)
-                                    onStartService(ipAddress, selectedQ.bitDepth)
+                                    onStartService(ipAddress, "Dynamic")
                                 }
                             }) {
                                 Icon(Icons.Default.Refresh, "Retry", tint = DS.AccentAmber, modifier = Modifier.size(16.dp))
@@ -367,19 +366,22 @@ fun MainUI(
                                             fftSpectrum = fftSpectrum,
                                             ipAddress = ipAddress,
                                             onIpChange = { ipAddress = it; connectError = false; prefs.edit().putString("lastIp", it).apply() },
+                                            e2eeKey = e2eeKey,
+                                            onKeyChange = { e2eeKey = it; prefs.edit().putString("lastKey", it).apply(); if (engineHandle != 0L) audioEngine.setEncryptionKey(engineHandle, it) },
                                             onToggleConnection = {
                                                 if (!isConnected) {
                                                     val ipValid = ipAddress.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))
                                                     if (!ipValid) { connectError = true; return@ListenNowTab }
                                                     connectError = false
-                                                    val h = audioEngine.startEngine(ipAddress, selectedQ.bitDepth)
+                                                    val h = audioEngine.startEngine(ipAddress)
                                                     if (h != 0L) {
                                                         engineHandle = h; onEngineHandleChange(h)
+                                                        audioEngine.setEncryptionKey(h, e2eeKey)
                                                         audioEngine.setVolume(h, masterVolume)
                                                         audioEngine.setEqGains(h, eqGains, eqEnabled)
                                                         audioEngine.setSpatializerEnabled(h, spatializerOn)
                                                         audioEngine.setLoudnessNormalizerEnabled(h, normalizerOn)
-                                                        onStartService(ipAddress, selectedQ.bitDepth)
+                                                        onStartService(ipAddress, "Dynamic")
                                                     } else { connectError = true }
                                                 } else {
                                                     audioEngine.stopEngine(engineHandle)
@@ -389,8 +391,7 @@ fun MainUI(
                                             connectError = connectError,
                                             masterVolume = masterVolume,
                                             onVolChange = { masterVolume = it; if (engineHandle != 0L) audioEngine.setVolume(engineHandle, it) },
-                                            selectedQ = selectedQ,
-                                            onQChange = { selectedQ = it },
+
                                             isDiscovering = isDiscovering,
                                             onDiscover = {
                                                 isDiscovering = true
@@ -433,8 +434,12 @@ fun MainUI(
                                     2 -> SourcesTab(ipAddress, {
                                         ipAddress = it; prefs.edit().putString("lastIp", it).apply(); selectedTab = 0
                                     }, accentColor)
-                                    3 -> DiagnosticsTab(isConnected, connState, isDsdActive, selectedQ, streamStats, accentColor)
-                                    4 -> SettingsTab(accentColor)
+                                    3 -> DiagnosticsTab(isConnected, connState, isDsdActive, streamStats, accentColor, audioEngine)
+                                    4 -> SettingsTab(accentColor, jitterBufferFrames) { newFrames ->
+                                        jitterBufferFrames = newFrames
+                                        prefs.edit().putInt("jitterFrames", newFrames).apply()
+                                        if (engineHandle != 0L) audioEngine.setJitterBufferFrames(engineHandle, newFrames)
+                                    }
                                 }
                             }
                         }
@@ -449,10 +454,10 @@ fun MainUI(
 fun ListenNowTab(
     accent: Color, isConnected: Boolean, connState: Int, isDsdActive: Boolean, visualizerData: Float, fftSpectrum: FloatArray,
     ipAddress: String, onIpChange: (String) -> Unit,
+    e2eeKey: String, onKeyChange: (String) -> Unit,
     onToggleConnection: () -> Unit,
     connectError: Boolean,
     masterVolume: Float, onVolChange: (Float) -> Unit,
-    selectedQ: AudioQ, onQChange: (AudioQ) -> Unit,
     isDiscovering: Boolean, onDiscover: () -> Unit,
     onShowFullscreen: () -> Unit
 ) {
@@ -527,27 +532,21 @@ fun ListenNowTab(
         Spacer(Modifier.height(16.dp))
         
         Text("Precision Bit-Depth Quality", color=DS.TextSecondary, fontSize=14.sp, fontWeight=FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            // L1 FIX: Use enumValues() instead of AudioQ.values() to prevent deprecation in Kotlin 1.9+
-            enumValues<AudioQ>().forEach { q ->
-                val selected = selectedQ == q
-                Box(
-                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
-                        .background(if (selected) accent.copy(alpha=0.2f) else DS.Surface)
-                        .border(1.dp, if (selected) accent else DS.Divider, RoundedCornerShape(12.dp))
-                        .clickable { onQChange(q) }
-                        .padding(10.dp)
-                ) {
-                    Column {
-                        Text(q.title, color=if (selected) accent else DS.TextPrimary, fontWeight=FontWeight.Bold, fontSize=13.sp)
-                        Text(q.bitDepth, color=DS.TextSecondary, fontSize=11.sp)
-                    }
-                }
-            }
-        }
-        
-        Spacer(Modifier.height(16.dp))
+        OutlinedTextField(
+            value = e2eeKey,
+            onValueChange = onKeyChange,
+            label = { Text("E2EE Key (Optional, 64-char Hex)", color = DS.TextSecondary) },
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+                focusedTextColor = DS.TextPrimary,
+                unfocusedTextColor = DS.TextPrimary,
+                errorContainerColor = Color.Transparent
+            )
+        )
+
+        Spacer(Modifier.height(24.dp))
         Text("Master Output Level (De-zippering 64-Bit Ramping & Soft Limiter)", color=DS.TextSecondary, fontSize=12.sp)
         Slider(value = masterVolume, onValueChange = onVolChange, colors = SliderDefaults.colors(thumbColor=accent, activeTrackColor=accent))
 
@@ -726,7 +725,7 @@ fun SourcesTab(ipAddress: String, onSelectIp: (String)->Unit, accent: Color) {
 }
 
 @Composable
-fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, quality: AudioQ, stats: FloatArray, accent: Color) {
+fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, stats: FloatArray, accentColor: Color, audioEngine: AudioEngine) {
     val jitter = stats.getOrElse(0) { 0f }
     val pkts = stats.getOrElse(1) { 0f }
     val drops = stats.getOrElse(2) { 0f }
@@ -737,7 +736,7 @@ fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, q
         Spacer(Modifier.height(12.dp))
         
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricCard("Latency", String.format("%.1f ms", latencyMs), accent, Modifier.weight(1f))
+            MetricCard("Latency", String.format("%.1f ms", latencyMs), accentColor, Modifier.weight(1f))
             MetricCard("Buffer Depth", String.format("%.0f frames", jitter), DS.AccentCyan, Modifier.weight(1f))
         }
         
@@ -761,7 +760,10 @@ fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, q
                 DiagRow("Output Channels", "2 Channel Bit-Perfect Stereo")
                 DiagRow("Sampling Rate", "48,000 Hz Studio Standard")
                 DiagRow("DSD Native Mode", if (isDsdActive) "Active (DoP 1-Bit Stream)" else "Inactive (PCM / Float)")
-                DiagRow("Selected Format", "${quality.title} (${quality.bitDepth})")
+                val bitDepth = if (isConnected) audioEngine.getStreamBitDepth() else "Waiting for stream..."
+                val sampleRate = if (isConnected) "${audioEngine.getStreamSampleRate()} Hz" else "Waiting for stream..."
+                DiagRow("Bit-Depth Engine", bitDepth)
+                DiagRow("Hardware Sample Rate", sampleRate)
                 DiagRow("Engine State", if (connState==2) "Receiving Active UDP Stream" else if(connState==1) "Connecting / Waiting" else "Idle")
             }
         }
@@ -790,7 +792,7 @@ fun DiagRow(label: String, value: String) {
 }
 
 @Composable
-fun SettingsTab(accent: Color) {
+fun SettingsTab(accent: Color, jitterFrames: Int, onJitterChanged: (Int) -> Unit) {
     // M3 FIX: Removed duplicate EQ controls that were present on the main EQ tab.
     Column {
         Text("Audio Engine Configuration", color=DS.TextSecondary, fontSize=13.sp)
@@ -805,6 +807,19 @@ fun SettingsTab(accent: Color) {
                 Text("System & Connection", color = DS.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(10.dp))
                 Text("Version: 1.0 (Build 2)\nAudio API: Oboe AAudio\nFormat: Floating Point 64-bit Core", color = DS.TextSecondary, fontSize = 13.sp)
+                
+                Spacer(Modifier.height(20.dp))
+                Text("Jitter Buffer Latency", color = DS.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(4.dp))
+                Text("Controls the minimum internal buffering (in frames). Lower is faster, higher is more stable.", color = DS.TextSecondary, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("${jitterFrames} frames (${String.format("%.1f", jitterFrames / 48.0)} ms)", color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Slider(
+                    value = jitterFrames.toFloat(),
+                    onValueChange = { onJitterChanged(it.toInt()) },
+                    valueRange = 10f..2400f,
+                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                )
             }
         }
     }

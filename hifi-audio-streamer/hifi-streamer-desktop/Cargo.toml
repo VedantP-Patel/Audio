@@ -19,9 +19,21 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"
 env_logger = "0.11"
+bytemuck = "1"
+chacha20poly1305 = "0.11.0"
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading", "Win32_Media_Audio", "Win32_Foundation"] }
+libc = "0.2.189"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
+# OPT-4: WASAPI Exclusive Mode bypass — captures bit-perfect PCM from the
+# hardware loopback device, bypassing the Windows Audio Mixer entirely.
+# Note: cpal uses WASAPI automatically on Windows; no feature flag needed.
+cpal = "0.15"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = ["Win32_System_Threading", "Win32_Foundation"] }
 
 [profile.release]
 lto = "fat"

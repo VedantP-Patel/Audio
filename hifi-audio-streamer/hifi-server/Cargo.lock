@@ -586,6 +586,7 @@ dependencies = [
  "http",
  "image",
  "log",
+ "parking_lot",
  "qrcode",
  "rand 0.8.7",
  "serde",

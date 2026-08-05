@@ -2,6 +2,7 @@
 import extractorUrl from './audio/PCMExtractorWorklet.ts?worker&url';
 import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
+import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
          * Both bundles share the same JS glue — only the internal DSP hot loops differ
@@ -52,8 +53,10 @@ import { io } from 'socket.io-client';
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#039;');
         }
-
-        let isStreaming = false; // P8: declared first Ã¢â‚¬â€ socket.on('connect') references it immediately
+        let isStreaming = false; // P8: declared first Ã¢â‚¬â€  socket.on('connect') references it immediately
+        let sessionMasterKey = null;
+        let sessionMasterKeyHex = null;
+        let dspKernelInited = false;
         var _allNetworkUrls = window._allNetworkUrls || []; // Hoisted global array to prevent Temporal Dead Zone when fetchNetworkInfo() is called early
         // Note on PIN security: PINs passed via ?pin= in query strings or to /api/qr are convenient for local home Wi-Fi pairing.
         // For untrusted LANs or public internet deployments, use TLS (HTTPS/WSS) and consider requiring manual PIN entry to avoid URL leakage in browser history or reverse proxy logs.
@@ -351,8 +354,8 @@ import { io } from 'socket.io-client';
             }
         }
 
-        socket.on('viewer-joined', async ({ viewerId, sessionId, viewerIp, connType }) => {
-            listenerRegistry.set(viewerId, { sessionId, ip: viewerIp, connType, joinedAt: Date.now() });
+        socket.on('viewer-joined', async ({ viewerId, sessionId, viewerIp, connType, clientPubKey }) => {
+            listenerRegistry.set(viewerId, { sessionId, ip: viewerIp, connType, joinedAt: Date.now(), clientPubKey });
             renderListenerMap();
             if (!isStreaming) return;
             // A fresh viewer-joined for a viewerId we already have means the receiver tore down
@@ -368,14 +371,15 @@ import { io } from 'socket.io-client';
             await setupPeerForViewer(viewerId);
         });
 
-        socket.on('viewer-reconnected', async ({ oldViewerId, newViewerId, sessionId, viewerIp, connType }) => {
+        socket.on('viewer-reconnected', async ({ oldViewerId, newViewerId, sessionId, viewerIp, connType, clientPubKey }) => {
             const oldData = listenerRegistry.get(oldViewerId) || {};
             listenerRegistry.delete(oldViewerId);
             listenerRegistry.set(newViewerId, {
                 sessionId,
                 ip: viewerIp || oldData.ip,
                 connType: connType || oldData.connType,
-                joinedAt: oldData.joinedAt || Date.now()
+                joinedAt: oldData.joinedAt || Date.now(),
+                clientPubKey: clientPubKey || oldData.clientPubKey
             });
             cleanupPeerRTC(oldViewerId);
             renderListenerMap();
@@ -486,7 +490,25 @@ import { io } from 'socket.io-client';
             let offer = await pc.createOffer();
             offer.sdp = forceAudiophileOpus(offer.sdp);
             await pc.setLocalDescription(offer);
-            socket.emit('broadcaster-offer', { target: viewerId, offer, token: broadcasterToken });
+            
+            let encryptedMasterKey = null;
+            let broadcasterPubKey = null;
+            if (info && info.clientPubKey && typeof dspKernelInited !== 'undefined' && dspKernelInited) {
+                try {
+                    const clientPubBytes = new Uint8Array(atob(info.clientPubKey).split('').map(c => c.charCodeAt(0)));
+                    const ecdh = new EcdhKeypair();
+                    const sharedSecret = ecdh.derive_shared_secret(clientPubBytes);
+                    
+                    const encKey = encrypt_master_key(sharedSecret, sessionMasterKey);
+                    encryptedMasterKey = btoa(String.fromCharCode(...encKey));
+                    broadcasterPubKey = btoa(String.fromCharCode(...ecdh.get_public_key()));
+                    ecdh.free();
+                } catch(e) {
+                    console.error("ECDH derivation failed for viewer", viewerId, e);
+                }
+            }
+            
+            socket.emit('broadcaster-offer', { target: viewerId, offer, token: broadcasterToken, encryptedMasterKey, broadcasterPubKey });
         }
 
         async function setupWebTransportForViewer(viewerId, sessionId) {
@@ -632,7 +654,43 @@ import { io } from 'socket.io-client';
 
         async function startBroadcast() {
             if (isStreaming) return;
-            const b = document.getElementById('startBtn');
+
+            if (!dspKernelInited) {
+                try {
+                    await dspInit(dspKernelUrl() + '?v=21');
+                    dspKernelInited = true;
+                } catch(e) {
+                    console.error("Failed to init dsp-kernel on main thread for ECDH", e);
+                }
+            }
+
+            // Generate a fresh session master key for ChaCha20Poly1305 E2EE
+            sessionMasterKey = new Uint8Array(32);
+            crypto.getRandomValues(sessionMasterKey);
+            sessionMasterKeyHex = Array.from(sessionMasterKey).map(b => b.toString(16).padStart(2, '0')).join('');
+
+            const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
+            if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
+                const b = document.getElementById('startBtn') as HTMLButtonElement;
+                if (b) { b.disabled = true; b.textContent = 'STARTING NATIVE...'; }
+                try {
+                    const pin = (document.getElementById('roomPin') as HTMLInputElement).value;
+                    const format = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'float32';
+                    const activeKey = sessionMasterKeyHex;
+                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { pin: pin, format: format, keyHex: activeKey });
+                    console.log("[Native] Started:", result);
+                    isStreaming = true;
+                    if (b) { b.textContent = 'NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
+                    const st = document.getElementById('statusText');
+                    if (st) st.textContent = 'Native Desktop Bypass Active';
+                } catch (e) {
+                    console.error("[Native] Failed to start native audio:", e);
+                    if (b) { b.textContent = 'START'; b.disabled = false; }
+                }
+                return;
+            }
+
+            const b = document.getElementById('startBtn') as HTMLButtonElement;
             if (b) { b.disabled = true; b.textContent = 'STARTING...'; }
             
             if (socket && socket.connected) {
@@ -770,6 +828,7 @@ import { io } from 'socket.io-client';
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
+                        extractorNode.port.postMessage({ command: 'set-e2ee-key', key: sessionMasterKeyHex });
                     }
                 }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
                 
@@ -793,9 +852,6 @@ import { io } from 'socket.io-client';
                     }
                     
                     packetCount++;
-                    if (packetCount % 500 === 0 && socket) {
-                        socket.emit('client-debug', { msg: "Sending 500th packet", size: packet.byteLength });
-                    }
                     
                     // Force emit directly!
                     socket.emit('audio-stream-chunk', { chunk: packet });
@@ -884,7 +940,7 @@ import { io } from 'socket.io-client';
 
                 // Surface a non-blocking notice when the achieved rate differs from what the user
                 // requested (browser/OS rejected or clamped the high-res rate). Without this the
-                // downgrade was silent â the real rate only showed up buried in the format label.
+                // downgrade was silent â the real rate only showed up buried in the format label.
                 if (requestedSampleRate && audioCtx.sampleRate !== requestedSampleRate) {
                     showSampleRateNotice(requestedSampleRate, audioCtx.sampleRate);
                 }
@@ -910,6 +966,23 @@ import { io } from 'socket.io-client';
         document.getElementById('stopBtn').onclick = () => stopBroadcast();
 
         function stopBroadcast() {
+            if (!isStreaming) return;
+
+            const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
+            if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
+                try { (window as any).__TAURI__.invoke('stop_native_audio'); } catch(e) {}
+                isStreaming = false;
+                document.getElementById('startBtn')!.style.display = 'flex';
+                document.getElementById('stopBtn')!.style.display = 'none';
+                const b = document.getElementById('startBtn') as HTMLButtonElement;
+                if (b) { b.textContent = 'START'; b.style.background = ''; b.disabled = false; }
+                const st = document.getElementById('statusText');
+                if (st) st.textContent = 'Ready';
+                document.getElementById('statusRing')!.classList.remove('live');
+                ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id) as HTMLSelectElement; if (el) el.disabled = false; });
+                return;
+            }
+
             isStreaming = false;
             if (listenerInterval) { clearInterval(listenerInterval); listenerInterval = null; } // P12: clear render loop
             if (sharedInterval) { clearInterval(sharedInterval); sharedInterval = null; }
@@ -921,8 +994,14 @@ import { io } from 'socket.io-client';
             listenerRegistry.clear();
             renderListenerMap();
 
-            document.getElementById('startBtn').style.display = 'flex';
-            document.getElementById('stopBtn').style.display = 'none';
+            const startBtn = document.getElementById('startBtn') as HTMLButtonElement;
+            if (startBtn) {
+                startBtn.style.display = 'flex';
+                startBtn.textContent = 'START';
+                startBtn.disabled = false;
+            }
+            const stopBtn = document.getElementById('stopBtn');
+            if (stopBtn) stopBtn.style.display = 'none';
             ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id); if (el) el.disabled = false; });
 
             document.getElementById('statusRing').classList.remove('live');
@@ -1100,7 +1179,7 @@ import { io } from 'socket.io-client';
                     window._visWorker.onerror = (err) => {
                         console.warn('Visualizer worker error, falling back to main thread canvas:', err);
                         window._visWorker = null;
-                        // Canvas control was already transferred Ã¢â‚¬â€ replace with a fresh element
+                        // Canvas control was already transferred Ã¢â‚¬â€ replace with a fresh element
                         if (!window._visOffscreenTransferred && canvas && canvas.parentNode) {
                             const fresh = document.createElement('canvas');
                             fresh.id = canvas.id; fresh.width = canvas.width; fresh.height = canvas.height;
@@ -1412,10 +1491,10 @@ import { io } from 'socket.io-client';
             });
         }
         fetchNetworkInfo();
-        // P3: Throttle to 10s Ã¢â‚¬â€ adapters rarely change
+        // P3: Throttle to 10s Ã¢â‚¬â€ adapters rarely change
         setInterval(fetchNetworkInfo, 10000);
 
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Theme Ã¢â€â‚¬Ã¢â€â‚¬
+        // Ã¢â€â‚¬Ã¢â€â‚¬ Theme Ã¢â€â‚¬Ã¢â€â‚¬
         function toggleTheme() {
             const cur = document.documentElement.getAttribute('data-theme') || 'dark';
             const next = cur === 'dark' ? 'light' : 'dark';
@@ -1424,7 +1503,7 @@ import { io } from 'socket.io-client';
             updateThemeUI(next);
         }
         function updateThemeUI(t) {
-            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? 'Ã¢Ëœâ‚¬Ã¯Â¸Â' : 'Ã°Å¸Å’â„¢'; });
+            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? 'Ã¢Ëœâ‚¬Ã¯Â¸Â' : 'Ã°Å¸Å’â„¢'; });
             const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = t === 'light' ? 'Light Mode' : 'Dark Mode';
             const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = t === 'light' ? 'Light' : 'Dark';
         }
@@ -1436,7 +1515,7 @@ import { io } from 'socket.io-client';
                 daemonWs.close();
                 daemonWs = null;
                 if (badge) { badge.textContent = 'Native Daemon: Off'; badge.style.color = 'var(--text2)'; }
-                if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
+                if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
                 logEvent('INFO', 'Disconnected from Native WASAPI Audio Daemon.');
                 return;
             }
@@ -1446,7 +1525,7 @@ import { io } from 'socket.io-client';
                 daemonWs.binaryType = 'arraybuffer';
                 daemonWs.onopen = () => {
                     if (badge) { badge.textContent = 'Ã¢Å¡Â¡ WASAPI Native Daemon Connected'; badge.style.color = 'var(--green)'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Disconnect Daemon';
+                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Disconnect Daemon';
                     logEvent('INFO', 'Connected to Native WASAPI Companion Daemon (ws://127.0.0.1:3001). Zero-latency system audio active.');
                     daemonWs.send(JSON.stringify({ command: 'start_capture' }));
                 };
@@ -1457,19 +1536,19 @@ import { io } from 'socket.io-client';
                 };
                 daemonWs.onerror = () => {
                     if (badge) { badge.textContent = 'Daemon Error / Not Running'; badge.style.color = '#ef4444'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Retry WASAPI Daemon';
+                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Retry WASAPI Daemon';
                     logEvent('WARN', 'Native Daemon connection error. Ensure hifi-streamer-daemon is running.');
                 };
                 daemonWs.onclose = () => {
                     if (badge) { badge.textContent = 'Native Daemon: Offline'; badge.style.color = 'var(--text2)'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
+                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
                 };
             } catch (e) {
                 if (badge) { badge.textContent = 'Daemon Failed'; badge.style.color = '#ef4444'; }
             }
         }
 
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Mobile sidebar Ã¢â€â‚¬Ã¢â€â‚¬
+        // Ã¢â€â‚¬Ã¢â€â‚¬ Mobile sidebar Ã¢â€â‚¬Ã¢â€â‚¬
         function openSidebar() { document.getElementById('sidebar').classList.add('open'); document.getElementById('sidebarOverlay').classList.add('show'); }
         function closeSidebar() { document.getElementById('sidebar').classList.remove('open'); document.getElementById('sidebarOverlay').classList.remove('show'); }
 

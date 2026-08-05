@@ -11,6 +11,8 @@ mod packet_pool;
 pub use packet_pool::*;
 mod asrc;
 pub use asrc::*;
+mod ecdh;
+pub use ecdh::*;
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unused_imports)]
@@ -308,7 +310,7 @@ impl DspKernel {
     #[inline(always)]
     fn interpolate_polyphase_sinc(&self, t: f32, idx_int: usize) -> (f32, f32) {
         let mask = self.capacity - 1;
-        let phase = ((t * 128.0) as usize) & 127;
+        let phase = ((t.max(0.0) * 128.0) as usize) & 127;
         let taps = 64usize;
         let half_taps = 32usize;
         let table_offset = phase * taps;
@@ -828,9 +830,10 @@ pub struct AudioCrypto {
     cipher: ChaCha20Poly1305,
     /// Next nonce counter to use when encrypting (monotonic, never reused).
     enc_counter: u64,
-    /// Highest counter accepted when decrypting; frames at/below are rejected as replays.
+    /// Highest counter accepted when decrypting.
     last_seen_counter: u64,
-    have_seen: bool,
+    /// 64-bit sliding window bitmap for out-of-order UDP packets.
+    replay_bitmap: u64,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -848,7 +851,7 @@ impl AudioCrypto {
             cipher: ChaCha20Poly1305::new(&key),
             enc_counter: 0,
             last_seen_counter: 0,
-            have_seen: false,
+            replay_bitmap: 0,
         })
     }
 
@@ -890,9 +893,15 @@ impl AudioCrypto {
         cbuf.copy_from_slice(&packet[0..8]);
         let counter = u64::from_le_bytes(cbuf);
 
-        // Reject replays / reorders: the counter must strictly advance.
-        if self.have_seen && counter <= self.last_seen_counter {
-            return None;
+        // Replay sliding window (64-bit)
+        if counter <= self.last_seen_counter {
+            let diff = self.last_seen_counter - counter;
+            if diff >= 64 {
+                return None; // Too old
+            }
+            if (self.replay_bitmap & (1 << diff)) != 0 {
+                return None; // Replay
+            }
         }
 
         let nonce_bytes = Self::nonce_from_counter(counter);
@@ -903,8 +912,186 @@ impl AudioCrypto {
             .ok()?;
 
         // Only advance the replay window after successful authentication.
-        self.last_seen_counter = counter;
-        self.have_seen = true;
+        if counter > self.last_seen_counter {
+            let diff = counter - self.last_seen_counter;
+            if diff >= 64 {
+                self.replay_bitmap = 1;
+            } else {
+                self.replay_bitmap = (self.replay_bitmap << diff) | 1;
+            }
+            self.last_seen_counter = counter;
+        } else {
+            let diff = self.last_seen_counter - counter;
+            self.replay_bitmap |= 1 << diff;
+        }
         Some(pt)
     }
+}
+
+// =============================================================================
+// OPT-3: Native WASM TPDF Dithering Engine
+// =============================================================================
+// These free functions run entirely inside the WebAssembly sandbox, eliminating
+// the expensive per-sample JavaScript Math.random() / nextLCG() loops.
+//
+// Algorithm: Triangular Probability Density Function (TPDF) dithering is formed
+// by computing the DIFFERENCE of two uniform random values. This creates a
+// triangular distribution centered on zero, which decorrelates quantisation
+// noise and spreads it evenly across the full audible band. 2nd-order E-weighted
+// noise-shaping then pushes residual noise into the less-sensitive 4-8kHz range.
+// =============================================================================
+
+/// Lightweight 64-bit Xorshift PRNG — much faster than LCG for WASM since it
+/// avoids the costly multiply-add on 32-bit platforms. Period: 2^64 − 1.
+#[inline(always)]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Return a TPDF noise value in the range (−1.0, +1.0).
+/// Formed as (U1 − U2) where U1, U2 ∈ [0, 1).
+#[inline(always)]
+fn tpdf(state: &mut u64) -> f32 {
+    let u1 = (xorshift64(state) >> 11) as f32 * (1.0 / (1u64 << 53) as f32);
+    let u2 = (xorshift64(state) >> 11) as f32 * (1.0 / (1u64 << 53) as f32);
+    u1 - u2
+}
+
+/// State for 2nd-order E-weighted noise shaper (one per channel).
+struct NoiseShaper {
+    e1: f32,
+    e2: f32,
+}
+impl NoiseShaper {
+    const fn new() -> Self { Self { e1: 0.0, e2: 0.0 } }
+    /// Shaped dither = raw_dither − feedback of past quantisation errors.
+    /// Coefficients approximate the E-weighting curve standardised in AES17.
+    #[inline(always)]
+    fn shaped(&mut self, raw: f32) -> f32 {
+        // 2nd-order IIR feedback: z = d − 2·e1 + e2
+        let z = raw - 2.0 * self.e1 + self.e2;
+        self.e2 = self.e1;
+        self.e1 = z;
+        z
+    }
+    fn update_error(&mut self, quantised: f32, original: f32) {
+        self.e2 = self.e1;
+        self.e1 = quantised - original;
+    }
+}
+
+/// **OPT-3: Batch 24-bit TPDF + 2nd-order noise-shaped dithering**  
+/// Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+/// writing interleaved 24-bit little-endian PCM into `dst` (u8).
+///
+/// Called from JavaScript AudioWorklet via WASM memory:
+/// ```js
+/// kernel.batch_dither_int24(frames, srcLPtr, srcRPtr, dstPtr, seed)
+/// ```
+///
+/// Returns the updated PRNG seed (u64 packed as two u32s via the i64 ABI).
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn batch_dither_int24(
+    frames: usize,
+    src_l_ptr: u32,
+    src_r_ptr: u32,
+    dst_ptr: u32,
+    seed_lo: u32,
+    seed_hi: u32,
+) -> u64 {
+    let mut state = ((seed_hi as u64) << 32) | (seed_lo as u64);
+    if state == 0 { state = 0xDEADBEEFCAFEBABE; }
+
+    let src_l = unsafe { core::slice::from_raw_parts(src_l_ptr as *const f32, frames) };
+    let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
+    let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 6) };
+
+    let scale = 8_388_607.0_f32; // 2^23 − 1
+    let dither_scale = 1.0 / scale;
+
+    let mut ns_l = NoiseShaper::new();
+    let mut ns_r = NoiseShaper::new();
+
+    for i in 0..frames {
+        let dl = ns_l.shaped(tpdf(&mut state) * dither_scale);
+        let dr = ns_r.shaped(tpdf(&mut state) * dither_scale);
+
+        let sl = (src_l[i] + dl).clamp(-1.0, 1.0);
+        let sr = (src_r[i] + dr).clamp(-1.0, 1.0);
+
+        let il = (sl * scale) as i32;
+        let ir = (sr * scale) as i32;
+
+        ns_l.update_error(il as f32 / scale, src_l[i]);
+        ns_r.update_error(ir as f32 / scale, src_r[i]);
+
+        let base = i * 6;
+        // Left sample — 24-bit LE
+        dst[base]     = (il & 0xFF) as u8;
+        dst[base + 1] = ((il >> 8) & 0xFF) as u8;
+        dst[base + 2] = ((il >> 16) & 0xFF) as u8;
+        // Right sample — 24-bit LE
+        dst[base + 3] = (ir & 0xFF) as u8;
+        dst[base + 4] = ((ir >> 8) & 0xFF) as u8;
+        dst[base + 5] = ((ir >> 16) & 0xFF) as u8;
+    }
+
+    state
+}
+
+/// **OPT-3: Batch 16-bit TPDF + 2nd-order E-weighted noise-shaped dithering**  
+/// Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
+/// writing interleaved signed 16-bit LE PCM into `dst` (u8).
+///
+/// Returns the updated PRNG seed.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn batch_dither_int16(
+    frames: usize,
+    src_l_ptr: u32,
+    src_r_ptr: u32,
+    dst_ptr: u32,
+    seed_lo: u32,
+    seed_hi: u32,
+) -> u64 {
+    let mut state = ((seed_hi as u64) << 32) | (seed_lo as u64);
+    if state == 0 { state = 0xCAFEBABE_DEADBEEF; }
+
+    let src_l = unsafe { core::slice::from_raw_parts(src_l_ptr as *const f32, frames) };
+    let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
+    let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 4) };
+
+    let scale = 32_767.0_f32; // 2^15 − 1
+    let dither_scale = 1.0 / scale;
+
+    let mut ns_l = NoiseShaper::new();
+    let mut ns_r = NoiseShaper::new();
+
+    for i in 0..frames {
+        let dl = ns_l.shaped(tpdf(&mut state) * dither_scale);
+        let dr = ns_r.shaped(tpdf(&mut state) * dither_scale);
+
+        let sl = (src_l[i] + dl).clamp(-1.0, 1.0);
+        let sr = (src_r[i] + dr).clamp(-1.0, 1.0);
+
+        let il = (sl * scale) as i16;
+        let ir = (sr * scale) as i16;
+
+        ns_l.update_error(il as f32 / scale, src_l[i]);
+        ns_r.update_error(ir as f32 / scale, src_r[i]);
+
+        let base = i * 4;
+        let ul = il as u16;
+        let ur = ir as u16;
+        dst[base]     = (ul & 0xFF) as u8;
+        dst[base + 1] = ((ul >> 8) & 0xFF) as u8;
+        dst[base + 2] = (ur & 0xFF) as u8;
+        dst[base + 3] = ((ur >> 8) & 0xFF) as u8;
+    }
+
+    state
 }

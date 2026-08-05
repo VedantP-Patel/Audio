@@ -23,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 governor = { version = "0.10.4", features = ["std"] }
 axum-extra = { version = "0.12.6", features = ["typed-header"] }
 headers = "0.4.1"
+parking_lot = "0.12"
 
 [profile.release]
 lto = "fat"

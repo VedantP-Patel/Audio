@@ -18,11 +18,15 @@ class AudioService : Service() {
     private var mediaSession: MediaSession? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    // OPT-1: Wi-Fi High-Performance lock. Forces Android Wi-Fi radio into FULL active mode,
+    // preventing DTIM power-saving sleep that causes 200-300ms latency spikes during UDP streaming.
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         mediaSession = MediaSession(this, "HiFi_Streamer_Session")
-        
+
         // M5 FIX: Multicast lock is only acquired if the connected IP is multicast.
         // Moved acquisition to onStartCommand where the IP is known.
     }
@@ -37,13 +41,31 @@ class AudioService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+
         if (multicastLock == null) {
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifiManager.createMulticastLock("HiFiMulticastLock")
             multicastLock?.setReferenceCounted(true)
         }
         if (multicastLock?.isHeld == false) {
             multicastLock?.acquire()
+        }
+
+        // OPT-1: Acquire Wi-Fi Low Latency lock (or High Perf on older devices).
+        // WIFI_MODE_FULL_LOW_LATENCY (API 29+) disables background scanning and keeps the
+        // radio in RX active mode at all times, eliminating DTIM sleep latency spikes.
+        if (wifiLock == null) {
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager.createWifiLock(lockMode, "HiFiLowLatencyLock")
+            wifiLock?.setReferenceCounted(false)
+        }
+        if (wifiLock?.isHeld == false) {
+            wifiLock?.acquire()
         }
 
         val notification = Notification.Builder(this, CHANNEL_ID)
@@ -63,7 +85,7 @@ class AudioService : Service() {
         } else {
             startForeground(1, notification)
         }
-        
+
         // START_NOT_STICKY: if the OS kills this service, do NOT restart it automatically.
         // START_STICKY would restart with intent=null, causing a bogus reconnect to "Unknown IP".
         return START_NOT_STICKY
@@ -73,15 +95,15 @@ class AudioService : Service() {
         super.onDestroy()
         mediaSession?.release()
         multicastLock?.let {
-            if (it.isHeld) {
-                it.release()
-            }
+            if (it.isHeld) it.release()
+        }
+        // OPT-1: Release Wi-Fi lock to restore power management when not streaming.
+        wifiLock?.let {
+            if (it.isHeld) it.release()
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        return null
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

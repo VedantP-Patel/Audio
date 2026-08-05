@@ -236,12 +236,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let bin = datagram.payload();
                                             if bin.len() >= 8 && bin.len() % 4 == 0 {
                                                 let sample_count = bin.len() / 4 / 2;
-                                                let floats: &[f32] = unsafe {
-                                                    std::slice::from_raw_parts(
-                                                        bin.as_ptr() as *const f32,
-                                                        bin.len() / 4,
-                                                    )
-                                                };
+                                                let floats: Vec<f32> = bin.chunks_exact(4)
+                                                    .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                                                    .collect();
                                                 let (left, right) = floats.split_at(sample_count);
                                                 _ring.push_stereo(left, right);
                                             }
@@ -427,12 +424,9 @@ async fn handle_client(
                     Message::Binary(bin) => {
                         if bin.len() >= 8 && bin.len() % 4 == 0 {
                             let sample_count = bin.len() / 4 / 2;
-                            let floats: &[f32] = unsafe {
-                                std::slice::from_raw_parts(
-                                    bin.as_ptr() as *const f32,
-                                    bin.len() / 4,
-                                )
-                            };
+                            let floats: Vec<f32> = bin.chunks_exact(4)
+                                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                                .collect();
                             let (left, right) = floats.split_at(sample_count);
                             ring.push_stereo(left, right);
                         }

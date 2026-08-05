@@ -19,6 +19,7 @@ pub const ASRC_TAPS: usize = 8;
 /// Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct AsrcPllEngine {
+    #[allow(dead_code)]
     sample_rate: f32,
     ppm_offset: f32,
     phase_increment: f64,

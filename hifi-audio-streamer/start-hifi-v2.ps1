@@ -1,39 +1,49 @@
-# start-hifi-v2.ps1  (v3 - Ultimate Orchestrator)
-# Professional Process Multiplexer & Orchestrator
+# start-hifi-v2.ps1 (v4 - Studio Edition)
+# Native Desktop Bypass Orchestrator
+# Boots: Rust Server + Vite Frontend + Caddy HTTPS + Tauri Desktop App
 
 $ProjectRoot = $PSScriptRoot
 $CaddyConfigDir = $PSScriptRoot
 
 function Kill-Tree($procName) {
-    $existing = Get-Process -Name $procName -ErrorAction SilentlyContinue
-    if ($existing) {
-        Write-Host "==> Found existing $procName, stopping it..." -ForegroundColor Yellow
-        foreach ($p in $existing) {
-            taskkill /F /T /PID $p.Id > $null 2>&1
+    $procs = Get-CimInstance Win32_Process -Filter "Name like '$procName%'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        if ($null -ne $p.CommandLine -and $p.CommandLine -match "hifi") {
+            Write-Host "==> Stopping $($p.Name) ($($p.ProcessId))..." -ForegroundColor Yellow
+            taskkill /F /T /PID $p.ProcessId 2>$null | Out-Null
         }
     }
 }
 
+Write-Host ""
+Write-Host "=================================================" -ForegroundColor Cyan
+Write-Host "  HiFi Audio Streamer v9.0.0 - Studio Edition   " -ForegroundColor Cyan
+Write-Host "  Native Desktop Bypass Orchestrator             " -ForegroundColor Cyan
+Write-Host "=================================================" -ForegroundColor Cyan
+Write-Host ""
+
+Write-Host "==> Stopping previous services..." -ForegroundColor Yellow
 Kill-Tree "caddy"
 Kill-Tree "node"
 Kill-Tree "hifi-server"
 Kill-Tree "cargo"
+Start-Sleep -Seconds 1
 
 $env:PORT = "3001"
 $env:PUBLIC_PORT = "3000"
 $env:PUBLIC_SCHEME = "https"
 $global:startTime = Get-Date
-
-Write-Host "=============================================" -ForegroundColor Cyan
-Write-Host "  HiFi Audio Streamer - Ultimate Orchestrator" -ForegroundColor Cyan
-Write-Host "=============================================" -ForegroundColor Cyan
-Write-Host ""
-
 $global:processes = @()
 
 function Start-MultiplexedProcess {
-    param([string]$Name, [string]$Command, [string]$ArgList, [string]$WorkDir, [ConsoleColor]$Color)
-    
+    param(
+        [string]$Name,
+        [string]$Command,
+        [string]$ArgList,
+        [string]$WorkDir,
+        [ConsoleColor]$Color
+    )
+
     $pinfo = New-Object System.Diagnostics.ProcessStartInfo
     $pinfo.FileName = $Command
     $pinfo.Arguments = $ArgList
@@ -46,25 +56,26 @@ function Start-MultiplexedProcess {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $pinfo
 
+    $scriptName = $Name
+    $scriptColor = $Color
+
     $outHandler = {
         $line = $EventArgs.Data
-        if ($null -ne $line) {
-            Add-Content -Path "$env:TEMP\orchestrator.log" -Value "[$Name] $line"
-        }
+        if ($null -eq $line) { return }
+        Add-Content -Path "$env:TEMP\orchestrator.log" -Value "[$scriptName] $line"
         $uptime = (Get-Date) - $global:startTime
-        if ($Name -eq "Caddy" -and $uptime.TotalSeconds -lt 3 -and $line -match "connection refused") {
-            return
-        }
-        if ($line) {
+        if ($scriptName -eq "Caddy" -and $uptime.TotalSeconds -lt 3 -and $line -match "connection refused") { return }
+        if ($line -match "^\s*warning:" -or $line -match "^\s+-->" -or ($line -match "^\s+\|" -and $line -notmatch "INFO")) { return }
+        if ($line.Trim() -ne "") {
             [Console]::ForegroundColor = $Event.MessageData
-            [Console]::Write("[$($Name)] ")
+            [Console]::Write("[$scriptName] ")
             [Console]::ResetColor()
             [Console]::WriteLine($line)
         }
-    }
+    }.GetNewClosure()
 
-    Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $outHandler -MessageData $Color > $null
-    Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $outHandler -MessageData "Red" > $null
+    Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $outHandler -MessageData $scriptColor | Out-Null
+    Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived  -Action $outHandler -MessageData "DarkGray"   | Out-Null
 
     $proc.Start() | Out-Null
     $proc.BeginOutputReadLine()
@@ -74,21 +85,47 @@ function Start-MultiplexedProcess {
     return $proc
 }
 
-$rustProc = Start-MultiplexedProcess -Name "Rust" -Command "cargo" -ArgList "run --release --manifest-path hifi-server\Cargo.toml" -WorkDir $ProjectRoot -Color "Green"
+# Step 1: Build frontend
+Write-Host ""
+Write-Host "==> [1/5] Building frontend (npm run build:vite)..." -ForegroundColor Cyan
+$buildOutput = & cmd.exe /c "cd `"$ProjectRoot`" && npm run build:vite 2>&1"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "    WARNING: Vite build had errors. Continuing with existing build." -ForegroundColor Yellow
+} else {
+    Write-Host "    Frontend built OK." -ForegroundColor Green
+}
+
+# Step 2: Rust backend
+Write-Host "==> [2/5] Starting Rust signaling server..." -ForegroundColor Cyan
+$rustProc = Start-MultiplexedProcess -Name "Rust" -Command "cargo" -ArgList "run --release --manifest-path hifi-server\Cargo.toml" -WorkDir $ProjectRoot -Color Green
 Start-Sleep -Seconds 3
 
-# Use cmd.exe /c to run npx to avoid node resolution issues on raw ProcessStartInfo
-$viteProc = Start-MultiplexedProcess -Name "Vite" -Command "cmd.exe" -ArgList "/c npx vite --host 127.0.0.1" -WorkDir $ProjectRoot -Color "Magenta"
+# Step 3: Vite dev server
+Write-Host "==> [3/5] Starting Vite dev server..." -ForegroundColor Cyan
+$viteProc = Start-MultiplexedProcess -Name "Vite" -Command "cmd.exe" -ArgList "/c npx vite --host 127.0.0.1" -WorkDir $ProjectRoot -Color Magenta
 Start-Sleep -Seconds 2
 
-$caddyProc = Start-MultiplexedProcess -Name "Caddy" -Command "caddy" -ArgList "run --config Caddyfile" -WorkDir $CaddyConfigDir -Color "Yellow"
+# Step 4: Caddy HTTPS proxy
+Write-Host "==> [4/5] Starting Caddy HTTPS proxy..." -ForegroundColor Cyan
+$caddyProc = Start-MultiplexedProcess -Name "Caddy" -Command "caddy" -ArgList "run --config Caddyfile" -WorkDir $CaddyConfigDir -Color Yellow
+Start-Sleep -Seconds 2
 
-Write-Host "==> Services booting. Waiting for Caddy & Server health check..." -ForegroundColor Cyan
+# Step 5: Tauri Desktop App (Native Bypass)
+Write-Host "==> [5/5] Launching Native Desktop Bypass App (Tauri)..." -ForegroundColor Cyan
+$tauriDir = Join-Path $ProjectRoot "hifi-streamer-desktop"
+if (Test-Path $tauriDir) {
+    $tauriProc = Start-MultiplexedProcess -Name "Desktop" -Command "cmd.exe" -ArgList "/c npx @tauri-apps/cli dev" -WorkDir $tauriDir -Color Blue
+} else {
+    Write-Host "    hifi-streamer-desktop not found, skipping." -ForegroundColor Yellow
+}
+
+Write-Host ""
+Write-Host "==> All services booting. Waiting for health check..." -ForegroundColor Cyan
 
 $broadcasterUrl = "https://localhost:$($env:PUBLIC_PORT)/broadcaster.html"
 $ready = $false
 for ($i = 0; $i -lt 120; $i++) {
-    $res = curl.exe -k -s "https://localhost:$($env:PUBLIC_PORT)/"
+    $res    = curl.exe -k -s "https://localhost:$($env:PUBLIC_PORT)/"
     $resApi = curl.exe -k -s "http://127.0.0.1:3001/socket.io/socket.io.js"
     if (($res -match "ok" -or $res -match "Vite" -or $res -match "broadcaster") -and ($resApi -match "function")) {
         $ready = $true
@@ -97,28 +134,38 @@ for ($i = 0; $i -lt 120; $i++) {
     Start-Sleep -Seconds 1
 }
 
+Write-Host ""
 if ($ready) {
-    Write-Host "==> READY! Opening Broadcaster (100% Bit-Perfect) in browser..." -ForegroundColor Cyan
+    Write-Host "=================================================" -ForegroundColor Green
+    Write-Host "  READY! Lossless Stream Server Online           " -ForegroundColor Green
+    Write-Host "  Broadcaster : $broadcasterUrl" -ForegroundColor Green
+    Write-Host "  Desktop App : Check Native Desktop Bypass box  " -ForegroundColor Green
+    Write-Host "=================================================" -ForegroundColor Green
     Start-Process $broadcasterUrl
 } else {
-    Write-Host "==> Server did not answer in time; open manually: $broadcasterUrl" -ForegroundColor Yellow
+    Write-Host "==> Server did not answer in time." -ForegroundColor Yellow
+    Write-Host "==> Open manually: $broadcasterUrl" -ForegroundColor Yellow
 }
 
+Write-Host ""
 Write-Host "Press Ctrl+C to gracefully shutdown all services." -ForegroundColor White
+Write-Host ""
 
 try {
     while ($true) { Start-Sleep -Seconds 1 }
 }
 finally {
-    Write-Host "`n==> Shutting down orchestrator gracefully..." -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "==> Shutting down all services gracefully..." -ForegroundColor Cyan
     foreach ($p in $global:processes) {
         if (-not $p.HasExited) {
-            taskkill /F /T /PID $p.Id > $null 2>&1
+            taskkill /F /T /PID $p.Id 2>$null | Out-Null
         }
     }
     Kill-Tree "hifi-server"
+    Kill-Tree "hifi-streamer-desktop"
     Kill-Tree "node"
     Kill-Tree "caddy"
+    Kill-Tree "cargo"
+    Write-Host "==> All services stopped." -ForegroundColor Cyan
 }
-
-

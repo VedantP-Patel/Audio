@@ -111,6 +111,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.roomZL = new Float32Array(24);
         this.roomZR = new Float32Array(24);
         
+        this._scratchBuffer = new ArrayBuffer(65536 * 4); // 256KB
+        this._scratchView = new Uint8Array(this._scratchBuffer);
+        
         // Default passthrough init: b0=1, b1=b2=a1=a2=0 for each band
         for (let b = 0; b < 6; b++) {
             this.roomCalibrationCoeffs[b * 5] = 1.0;
@@ -543,8 +546,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 if (((writeHead - readTail) >>> 0) < len + 4) break;
                 
-                let ab = new ArrayBuffer(len);
-                let dest = new Uint8Array(ab);
+                if (len > this._scratchView.length) {
+                    this._scratchBuffer = new ArrayBuffer(len * 2);
+                    this._scratchView = new Uint8Array(this._scratchBuffer);
+                }
+                let dest = this._scratchView.subarray(0, len);
+                let ab = this._scratchBuffer;
                 const payloadOffset = ((readTail + 4) >>> 0) % ringCapacity;
                 if (payloadOffset + len <= ringCapacity) {
                     dest.set(this.sharedPayload.subarray(payloadOffset, payloadOffset + len));

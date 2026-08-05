@@ -3,10 +3,6 @@ use tokio::net::UdpSocket;
 #[allow(unused_imports)]
 use crate::config::DSCP_VOICE_QOS;
 
-#[cfg(target_os = "windows")]
-pub fn enable_windows_qwave_qos() {
-    log::info!("✔ Windows qWAVE QoS Priority Subsystem initialized for Voice Priority (DSCP 0xB8).");
-}
 
 pub async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Error>> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
@@ -25,15 +21,15 @@ pub async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Erro
     let bind_addr: std::net::SocketAddr = "0.0.0.0:41234".parse()?;
     socket.bind(&bind_addr.into())?;
     
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = socket.set_tos(DSCP_VOICE_QOS);
+    // Apply DSCP Expedited Forwarding (QoS) to prioritize audio over standard Wi-Fi traffic.
+    if let Err(e) = socket.set_tos(DSCP_VOICE_QOS) {
+        log::warn!("Could not set TOS/DSCP QoS (requires Admin/Root on some OSs): {}", e);
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        enable_windows_qwave_qos();
-    }
+    // Reverted OPT-8: Pinning OS send buffer to 4KB caused WSAEWOULDBLOCK on Windows,
+    // which forced the async send_to to yield, blocking the server broadcast loop and
+    // causing massive latency build-up. We now use the OS default buffer size.
+    let _ = socket.set_recv_buffer_size(64 * 1024);
 
     let udp = UdpSocket::from_std(socket.into())?;
     Ok(udp)

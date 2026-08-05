@@ -178,12 +178,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                         let sL = floats[i];
                         let sR = floats[sampleCount + i];
                         
-                        if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                            if (this.bufferL.buffer !== this.dspMemory.buffer || this.bufferL.length !== this.BATCH_SIZE) {
-                                this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                                this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                            }
-                        }
+                        this.refreshRingViews();
                         
                         this.bufferL[this.bufferIndex] = sL;
                         this.bufferR[this.bufferIndex] = sR;
@@ -203,6 +198,19 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         };
     }
 
+    refreshRingViews(force = false) {
+        if (!this.useDspKernel && !force) return false;
+        if (!this.dspKernel || !this.dspMemory) return false;
+        const buffer = this.dspMemory.buffer;
+        const stale = force
+            || !this.bufferL || this.bufferL.buffer !== buffer || this.bufferL.buffer.byteLength === 0
+            || this.bufferL.length !== this.BATCH_SIZE;
+        if (!stale) return false;
+        this.bufferL = new Float32Array(buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
+        this.bufferR = new Float32Array(buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
+        return true;
+    }
+
     nextLCG() {
         this.lcgState = (Math.imul(this.lcgState, 1664525) + 1013904223) | 0;
         return (this.lcgState >>> 9) * 1.1920928955078125e-7; // [0, 1) float
@@ -218,10 +226,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             const isFloatMode = (this.mode === 'float32' || this.mode === 'float64');
 
             if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                if (this.bufferL.buffer !== this.dspMemory.buffer || this.bufferL.length !== this.BATCH_SIZE) {
-                    this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                    this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                }
+                this.refreshRingViews();
                 for (let i = 0; i < frameCount; i++) {
                     let sL = leftChannel[i];
                     let sR = rightChannel[i];
@@ -379,7 +384,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 const prefixBytes = new Uint8Array(4);
                 new DataView(prefixBytes.buffer).setUint32(0, len, true);
                 
-                const offset = writeHead % ringCapacity;
+                const offset = (writeHead >>> 0) % ringCapacity;
                 if (offset + 4 <= ringCapacity) {
                     this.sharedPayload.set(prefixBytes, offset);
                 } else {
@@ -388,7 +393,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     this.sharedPayload.set(prefixBytes.subarray(firstPart), 0);
                 }
                 
-                const payloadOffset = (writeHead + 4) % ringCapacity;
+                const payloadOffset = ((writeHead + 4) >>> 0) % ringCapacity;
                 if (payloadOffset + len <= ringCapacity) {
                     this.sharedPayload.set(pktBytes, payloadOffset);
                 } else {
@@ -406,6 +411,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
     }
 
     flushBuffer() {
+        this.refreshRingViews();
         if (this.mode === 'float64') {
             // IEEE 754 64-Bit Double Precision Float
             const payloadBytes = this.BATCH_SIZE * 2 * 8;
@@ -417,44 +423,47 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 }
             });
         } else if (this.mode === 'int24') {
-            // 24-Bit Studio PCM with SQ2: TPDF Dithering & SQ3: 2nd-Order Psychoacoustic Noise Shaping
+            // OPT-3: 24-Bit with WASM TPDF + 2nd-order noise-shaped dithering.
+            // batch_dither_int24 processes the entire frame in compiled WebAssembly,
+            // eliminating per-sample JS overhead and GC pressure at high sample rates.
             const payloadBytes = this.BATCH_SIZE * 2 * 3;
             this.sendAudioPacket(4, payloadBytes, (packetBuffer, headerSize) => {
-                const payloadView = new Uint8Array(packetBuffer, headerSize);
-                const ditherScale = 1.0 / 8388608.0;
-                let byteOffset = 0;
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
-                    const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
-
-                    // 4th-Order Lipshitz-Vanderkooy-Wannamaker (F-Weighted)
-                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
-                    let sL = this.bufferL[i] + shapeL;
-                    sL = Math.max(-1, Math.min(1, sL + tpdfL));
-                    let valL = sL < 0 ? sL * 0x800000 : sL * 0x7FFFFF;
-                    let intL = Math.round(valL);
-                    const qFloatL = intL / (intL < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
-                    this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - qFloatL));
-                    intL = intL & 0xFFFFFF;
-                    payloadView[byteOffset] = intL & 0xFF;
-                    payloadView[byteOffset + 1] = (intL >> 8) & 0xFF;
-                    payloadView[byteOffset + 2] = (intL >> 16) & 0xFF;
-                    byteOffset += 3;
-
-                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
-                    let sR = this.bufferR[i] + shapeR;
-                    sR = Math.max(-1, Math.min(1, sR + tpdfR));
-                    let valR = sR < 0 ? sR * 0x800000 : sR * 0x7FFFFF;
-                    let intR = Math.round(valR);
-                    const qFloatR = intR / (intR < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
-                    this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - qFloatR));
-                    intR = intR & 0xFFFFFF;
-                    payloadView[byteOffset] = intR & 0xFF;
-                    payloadView[byteOffset + 1] = (intR >> 8) & 0xFF;
-                    payloadView[byteOffset + 2] = (intR >> 16) & 0xFF;
-                    byteOffset += 3;
+                if (this.useDspKernel && this.dspMemory && typeof batch_dither_int24 === 'function') {
+                    // Allocate a scratch output region in WASM linear memory.
+                    // We write the 24-bit bytes directly into packetBuffer via a DataView.
+                    const dstBuf = new Uint8Array(this.BATCH_SIZE * 6);
+                    const dstPtr = this.dspKernel.get_ring_l_ptr() + this.BATCH_SIZE * 4 * 2; // scratch after ring
+                    const seedLo = this.lcgState >>> 0;
+                    const seedHi = (this.lcgState / 0x100000000) >>> 0;
+                    const newSeed = batch_dither_int24(
+                        this.BATCH_SIZE,
+                        this.dspKernel.get_ring_l_ptr(),
+                        this.dspKernel.get_ring_r_ptr(),
+                        dstPtr, seedLo, seedHi
+                    );
+                    this.lcgState = Number(newSeed & 0xFFFFFFFFn) | 0;
+                    const out = new Uint8Array(this.dspMemory.buffer, dstPtr, this.BATCH_SIZE * 6);
+                    new Uint8Array(packetBuffer, headerSize).set(out);
+                } else {
+                    // JS fallback — keeps working if WASM kernel not yet loaded
+                    const payloadView = new Uint8Array(packetBuffer, headerSize);
+                    const ditherScale = 1.0 / 8388608.0;
+                    let byteOffset = 0;
+                    for (let i = 0; i < this.BATCH_SIZE; i++) {
+                        const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
+                        const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
+                        let sL = Math.max(-1, Math.min(1, this.bufferL[i] + tpdfL));
+                        let sR = Math.max(-1, Math.min(1, this.bufferR[i] + tpdfR));
+                        let intL = Math.round(sL * 0x7FFFFF) & 0xFFFFFF;
+                        let intR = Math.round(sR * 0x7FFFFF) & 0xFFFFFF;
+                        payloadView[byteOffset]     = intL & 0xFF;
+                        payloadView[byteOffset + 1] = (intL >> 8) & 0xFF;
+                        payloadView[byteOffset + 2] = (intL >> 16) & 0xFF;
+                        payloadView[byteOffset + 3] = intR & 0xFF;
+                        payloadView[byteOffset + 4] = (intR >> 8) & 0xFF;
+                        payloadView[byteOffset + 5] = (intR >> 16) & 0xFF;
+                        byteOffset += 6;
+                    }
                 }
             });
         } else if (this.mode === 'float32') {
@@ -490,28 +499,34 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 }
             });
         } else {
-            // 16-Bit PCM with SQ2: True TPDF Dithering & SQ3: 2nd-Order E-Weighted Noise Shaping
+            // OPT-3: 16-Bit with WASM TPDF + 2nd-order E-weighted noise-shaped dithering.
             const payloadBytes = this.BATCH_SIZE * 2 * 2;
             this.sendAudioPacket(0, payloadBytes, (packetBuffer, headerSize) => {
-                const int16View = new Int16Array(packetBuffer, headerSize);
-                const ditherScale = 1.0 / 32768.0;
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
-                    const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
-
-                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
-                    let sL = Math.max(-1, Math.min(1, this.bufferL[i] + shapeL + tpdfL));
-                    const intL = Math.max(-32768, Math.min(32767, Math.round(sL * 32767.5 - 0.5)));
-                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
-                    this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - (intL / 32767.5)));
-                    int16View[i * 2] = intL;
-
-                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
-                    let sR = Math.max(-1, Math.min(1, this.bufferR[i] + shapeR + tpdfR));
-                    const intR = Math.max(-32768, Math.min(32767, Math.round(sR * 32767.5 - 0.5)));
-                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
-                    this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - (intR / 32767.5)));
-                    int16View[i * 2 + 1] = intR;
+                if (this.useDspKernel && this.dspMemory && typeof batch_dither_int16 === 'function') {
+                    const dstPtr = this.dspKernel.get_ring_l_ptr() + this.BATCH_SIZE * 4 * 2;
+                    const seedLo = this.lcgState >>> 0;
+                    const seedHi = (this.lcgState / 0x100000000) >>> 0;
+                    const newSeed = batch_dither_int16(
+                        this.BATCH_SIZE,
+                        this.dspKernel.get_ring_l_ptr(),
+                        this.dspKernel.get_ring_r_ptr(),
+                        dstPtr, seedLo, seedHi
+                    );
+                    this.lcgState = Number(newSeed & 0xFFFFFFFFn) | 0;
+                    const out = new Uint8Array(this.dspMemory.buffer, dstPtr, this.BATCH_SIZE * 4);
+                    new Uint8Array(packetBuffer, headerSize).set(out);
+                } else {
+                    // JS fallback
+                    const int16View = new Int16Array(packetBuffer, headerSize);
+                    const ditherScale = 1.0 / 32768.0;
+                    for (let i = 0; i < this.BATCH_SIZE; i++) {
+                        const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
+                        const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
+                        const intL = Math.max(-32768, Math.min(32767, Math.round((this.bufferL[i] + tpdfL) * 32767)));
+                        const intR = Math.max(-32768, Math.min(32767, Math.round((this.bufferR[i] + tpdfR) * 32767)));
+                        int16View[i * 2]     = intL;
+                        int16View[i * 2 + 1] = intR;
+                    }
                 }
             });
         }

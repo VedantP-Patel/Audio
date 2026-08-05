@@ -33,7 +33,7 @@ export class RingBuffer {
         new DataView(prefixBytes.buffer).setUint32(0, len, true);
         
         // Write Prefix
-        const offset = writeHead % this.ringCapacity;
+        const offset = (writeHead >>> 0) % this.ringCapacity;
         if (offset + 4 <= this.ringCapacity) {
             this.sharedPayload.set(prefixBytes, offset);
         } else {
@@ -43,7 +43,7 @@ export class RingBuffer {
         }
         
         // Write Payload
-        const payloadOffset = (writeHead + 4) % this.ringCapacity;
+        const payloadOffset = ((writeHead + 4) >>> 0) % this.ringCapacity;
         if (payloadOffset + len <= this.ringCapacity) {
             this.sharedPayload.set(pktBytes, payloadOffset);
         } else {
@@ -71,7 +71,7 @@ export class RingBuffer {
 
         // Read Prefix
         const prefixBytes = new Uint8Array(4);
-        const prefixOffset = readTail % this.ringCapacity;
+        const prefixOffset = (readTail >>> 0) % this.ringCapacity;
         if (prefixOffset + 4 <= this.ringCapacity) {
             prefixBytes.set(this.sharedPayload.subarray(prefixOffset, prefixOffset + 4));
         } else {
@@ -95,7 +95,7 @@ export class RingBuffer {
         
         // Read Payload
         const dest = new Uint8Array(len);
-        const payloadOffset = (readTail + 4) % this.ringCapacity;
+        const payloadOffset = ((readTail + 4) >>> 0) % this.ringCapacity;
         if (payloadOffset + len <= this.ringCapacity) {
             dest.set(this.sharedPayload.subarray(payloadOffset, payloadOffset + len));
         } else {

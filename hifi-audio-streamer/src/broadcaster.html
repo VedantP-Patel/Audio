@@ -178,7 +178,7 @@
             }
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ App Shell Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .app-shell {
             display: grid;
             grid-template-columns: var(--sidebar-w) 1fr var(--right-w);
@@ -187,7 +187,7 @@
             width: 100vw;
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Sidebar (Console Settings) Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .sidebar {
             grid-column: 1;
             grid-row: 1;
@@ -479,7 +479,7 @@
             }
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Main Workspace Content Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .main-content {
             grid-column: 2;
             grid-row: 1;
@@ -703,7 +703,7 @@
             grid-column: 1 / -1;
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Right Panel (Network Hub & Setup Tips) Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .right-panel {
             grid-column: 3;
             grid-row: 1;
@@ -920,7 +920,7 @@
             border: 1px solid var(--border);
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Bottom Bar (Studio Dock Controls) Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .bottom-bar {
             grid-column: 1 / -1;
             grid-row: 2;
@@ -1092,7 +1092,7 @@
             transform: translateY(1px);
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Responsive Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         .sidebar-overlay {
             display: none;
         }
@@ -1240,7 +1240,7 @@
             }
         }
 
-        /* Ã¢â€â‚¬Ã¢â€â‚¬ Entrance & Interaction Animations Ã¢â€â‚¬Ã¢â€â‚¬ */
+        /* Section */
         @keyframes fadeInUp {
             from {
                 opacity: 0;
@@ -1385,7 +1385,7 @@
 
     <div class="app-shell">
 
-        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Sidebar Ã¢â€â‚¬Ã¢â€â‚¬ -->
+        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Sidebar Ã¢â€â‚¬Ã¢â€â‚¬ -->
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-top">
                 <a href="index.html" class="back-link">
@@ -1394,7 +1394,7 @@
                     </svg>
                     Portal
                 </a>
-                <span class="sidebar-title">Ã°Å¸Å½â„¢Ã¯Â¸Â Studio</span>
+                <span class="sidebar-title">Ã°Å¸Å½â„¢Ã¯Â¸Â Studio</span>
             </div>
 
             <div class="sidebar-inner">
@@ -1403,7 +1403,7 @@
                     <div class="sb-section-label">Configuration Presets</div>
                     <div class="sb-presets">
                         <div class="sb-preset-card active" onclick="applyPreset('float32','native',this)">
-                            <div class="sb-preset-tier">Ã¢Â­Â Native Bit-Perfect</div>
+                            <div class="sb-preset-tier">Ã¢Â­Â Native Bit-Perfect</div>
                             <div class="sb-preset-name">32-Bit Float (Zero Quantization Loss)</div>
                         </div>
                         <div class="sb-preset-card" onclick="applyPreset('float64','auto-max',this)">
@@ -1437,16 +1437,20 @@
                             <option value="default">System Default Input</option>
                         </select>
                     </div>
+                    <div class="form-group" style="margin-top:0.8rem; display:flex; align-items:center; gap:0.5rem;" id="nativeDesktopBypassGroup">
+                        <input type="checkbox" id="nativeDesktopBypass" style="width:1.1rem; height:1.1rem; accent-color:#f59e0b; cursor:pointer;" checked>
+                        <label class="form-label" for="nativeDesktopBypass" style="margin-bottom:0; cursor:pointer;" title="If using the Desktop app, bypass the browser entirely and capture WASAPI audio directly for absolute zero-latency">🚀 Native Desktop Bypass (WASAPI)</label>
+                    </div>
                     <details class="advanced-settings-accordion"
                         style="margin-top:0.8rem; background:rgba(255,255,255,0.02); border:1px solid var(--border); border-radius:8px; padding:0.6rem 0.8rem;">
                         <summary
                             style="cursor:pointer; font-size:0.78rem; font-weight:700; color:var(--text2); user-select:none;">
-                            Ã¢Å¡â„¢Ã¯Â¸Â Advanced Format &amp; Clock Overrides</summary>
+                            Ã¢Å¡â„¢Ã¯Â¸Â Advanced Format &amp; Clock Overrides</summary>
                         <div style="margin-top:0.7rem;">
                             <div class="form-group">
                                 <label class="form-label" for="audioFormat">Bit-Depth / Format</label>
                                 <select id="audioFormat" class="sb-select">
-                                    <option value="float32" selected>Ã¢Â­Â 32-Bit Float (Native Bit-Perfect & Zero Loss)
+                                    <option value="float32" selected>Ã¢Â­Â 32-Bit Float (Native Bit-Perfect & Zero Loss)
                                     </option>
                                     <option value="float64">Ã°Å¸Â§Âª 64-Bit Float (Oversampled / 2x Bandwidth)</option>
                                     <option value="int24">Ã°Å¸â€™Å½ 24-Bit Studio PCM</option>
@@ -1457,10 +1461,10 @@
                                 <label class="form-label" for="sampleRateMode">Sample Rate Clock</label>
                                 <select id="sampleRateMode" class="sb-select">
                                     <option value="auto-max">Ã°Å¸Å¡â‚¬ Auto-Max (up to 768kHz)</option>
-                                    <option value="native" selected>Ã¢Å¡â„¢Ã¯Â¸Â Auto-Match OS Rate</option>
+                                    <option value="native" selected>Ã¢Å¡â„¢Ã¯Â¸Â Auto-Match OS Rate</option>
                                     <option value="esports">Ã¢Å¡Â¡ Esports Ultra-Fast (2.5ms Batching)</option>
                                     <option value="768000">Ã¢Å¡Â¡ 768,000 Hz</option>
-                                    <option value="384000">Ã°Å¸â€Â¥ 384,000 Hz</option>
+                                    <option value="384000">Ã°Å¸â€Â¥ 384,000 Hz</option>
                                     <option value="192000">Ã°Å¸â€™Å½ 192,000 Hz</option>
                                     <option value="96000">Ã°Å¸Å¡â‚¬ 96,000 Hz</option>
                                     <option value="48000">Ã°Å¸Å½Âµ 48,000 Hz</option>
@@ -1478,7 +1482,7 @@
 
                 <!-- Info -->
                 <div class="sb-info">
-                    <div class="sb-info-title">Ã¢Â­Â Native 32-Bit Float Pipeline</div>
+                    <div class="sb-info-title">Ã¢Â­Â Native 32-Bit Float Pipeline</div>
                     <p>Web Audio natively processes in 32-bit float end-to-end. 32-Bit Float mode delivers exact
                         bit-perfect precision with zero conversion loss. Echo cancellation, noise suppression &amp; AGC
                         are bypassed.</p>
@@ -1513,7 +1517,7 @@
             <div class="mob-tabs"
                 style="display:flex;align-items:center;gap:0.4rem;margin-left:0.3rem;background:rgba(0,0,0,0.35);padding:0.25rem;border-radius:8px;border:1px solid var(--border);">
                 <button class="mob-tab-btn" id="mobTabStudio" onclick="switchMobView('studio', this)"
-                    style="padding:0.35rem 0.75rem;border-radius:6px;border:none;background:var(--indigo);color:#fff;font-weight:700;font-size:0.78rem;cursor:pointer;">Ã°Å¸Å½â„¢Ã¯Â¸Â
+                    style="padding:0.35rem 0.75rem;border-radius:6px;border:none;background:var(--indigo);color:#fff;font-weight:700;font-size:0.78rem;cursor:pointer;">Ã°Å¸Å½â„¢Ã¯Â¸Â
                     Studio</button>
                 <button class="mob-tab-btn" id="mobTabHub" onclick="switchMobView('hub', this)"
                     style="padding:0.35rem 0.75rem;border-radius:6px;border:none;background:transparent;color:var(--text2);font-weight:700;font-size:0.78rem;cursor:pointer;">Ã°Å¸â€ºÅ“
@@ -1521,7 +1525,7 @@
             </div>
         </div>
 
-        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Main Content Ã¢â€â‚¬Ã¢â€â‚¬ -->
+        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Main Content Ã¢â€â‚¬Ã¢â€â‚¬ -->
         <main class="main-content" style="display:flex;flex-direction:column;">
             <div class="main-inner-pad" style="padding:1.5rem;flex:1;">
 
@@ -1609,7 +1613,7 @@
             </div>
         </main>
 
-        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Right Panel Ã¢â€â‚¬Ã¢â€â‚¬ -->
+        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Right Panel Ã¢â€â‚¬Ã¢â€â‚¬ -->
         <aside class="right-panel">
 
             <!-- Network Hub -->
@@ -1628,7 +1632,7 @@
                 <div class="rp-section-label">Ã°Å¸â€œâ€“ Setup Tips <span></span></div>
 
                 <div class="tip-card" style="border-color:rgba(245,158,11,0.2);">
-                    <div class="tip-title">Ã°Å¸â€Å’ USB Tethering</div>
+                    <div class="tip-title">Ã°Å¸â€Å’ USB Tethering</div>
                     <div class="tip-sub" style="color:var(--amber);">Lowest Latency</div>
                     <ol>
                         <li>Plug phone via USB</li>
@@ -1651,7 +1655,7 @@
 
         </aside>
 
-        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Bottom Bar Ã¢â€â‚¬Ã¢â€â‚¬ -->
+        <!-- Ã¢â€â‚¬Ã¢â€â‚¬ Bottom Bar Ã¢â€â‚¬Ã¢â€â‚¬ -->
         <footer class="bottom-bar">
             <button id="startBtn" class="bar-btn bar-start">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -1674,13 +1678,13 @@
                 <span id="statusText">Studio Offline</span>
                 <span id="qosBadge" style="display:none;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--teal);font-weight:700;">AUTO-QOS</span>
                 <span id="hitlessBadge" style="display:none;background:rgba(59,130,246,0.15);border:1px solid rgba(59,130,246,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--cyan);font-weight:700;">HITLESS 2022-7</span>
-                <span id="e2eeBadge" style="display:none;background:rgba(217,70,239,0.15);border:1px solid rgba(217,70,239,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--fuchsia);font-weight:700;">Ã°Å¸â€â€™ E2EE SECURED</span>
+                <span id="e2eeBadge" style="display:none;background:rgba(217,70,239,0.15);border:1px solid rgba(217,70,239,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--fuchsia);font-weight:700;">Ã°Å¸â€â€™ E2EE SECURED</span>
             </div>
 
             <div id="pinBadgeWrap"
                 style="display:none;align-items:center;gap:0.4rem;background:rgba(34,211,238,0.15);border:1px solid rgba(34,211,238,0.4);padding:0.35rem 0.8rem;border-radius:20px;font-family:monospace;color:var(--teal);font-weight:700;font-size:0.95rem;cursor:pointer;"
                 onclick="copyPin(this)" title="Click to copy PIN">
-                <span>Ã°Å¸â€â€˜ PIN:</span>
+                <span>Ã°Å¸â€â€˜ PIN:</span>
                 <span id="activePinText">-----</span>
             </div>
 

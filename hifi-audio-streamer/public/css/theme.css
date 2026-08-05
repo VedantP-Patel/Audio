@@ -219,3 +219,60 @@ body {
     }
 }
 
+/* ==========================================================================
+   WCAG 2.1 AA Accessibility & Enterprise UI Enhancements
+   ========================================================================== */
+
+/* Focus Ring for Keyboard Navigation */
+:focus-visible {
+    outline: 2px solid var(--accent-cyan) !important;
+    outline-offset: 3px !important;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.5) !important;
+}
+
+button:focus:not(:focus-visible),
+input:focus:not(:focus-visible),
+select:focus:not(:focus-visible) {
+    outline: none !important;
+}
+
+/* Scrollbar Customization */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.5);
+}
+::-webkit-scrollbar-thumb {
+    background: rgba(56, 189, 248, 0.25);
+    border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(56, 189, 248, 0.5);
+}
+
+/* High Contrast Mode Adjustments */
+@media (prefers-contrast: more) {
+    :root {
+        --border-glass: rgba(255, 255, 255, 0.3);
+        --text-muted: #cbd5e1;
+    }
+    .glass-card {
+        border-width: 2px;
+    }
+}
+
+/* Reduced Motion Mode Adjustments */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+}
+
+

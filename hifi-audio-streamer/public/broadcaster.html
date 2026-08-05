@@ -2430,9 +2430,6 @@
                     }
                     
                     packetCount++;
-                    if (packetCount % 500 === 0 && socket) {
-                        socket.emit('client-debug', { msg: "Sending 500th packet", size: packet.byteLength });
-                    }
                     
                     // Force emit directly!
                     socket.emit('audio-stream-chunk', { chunk: packet });

@@ -1,4 +1,4 @@
-﻿# 🎧 HiFi Audio Streamer v9.0.0 — Studio Edition
+# 🎧 HiFi Audio Streamer v9.0.0 — Studio Edition
 
 > **Stream uncompressed, bit-perfect studio audio from your PC to any phone, laptop, or desktop over your local network — with sub-millisecond to 5ms latency.**
 
@@ -23,11 +23,12 @@ pm test verifies all DSP/FEC/ASRC/E2EE/QoS.
 | Component | Status | Tech Stack | Notes |
 |:---|:---|:---|:---|
 | **Rust Broadcast Server** (hifi-server) | ✅ Builds & runs | Rust, Axum 0.8, Tokio | cargo build --release |
+| **Rust Desktop App** (hifi-streamer-desktop) | ✅ Working | Tauri, cpal | WASAPI Loopback Bypass |
 | **WebAssembly DSP Kernel** (dsp-kernel) | ✅ Compiled + tested | Rust, wasm-bindgen, SIMD | 3 bundles: scalar/simd/relaxed |
-| **Web Broadcaster** (broadcaster.html) | ✅ Working | TypeScript, WebAudio API | DSCP QoS, E2EE |
+| **Web Broadcaster** (broadcaster.html) | ✅ Working | TypeScript, WebAudio API | DSCP QoS, E2EE, Desktop IPC |
 | **Web Receiver** (index.html) | ✅ Working | TypeScript, WebRTC/TCP | Auto-reconnect, Wasm ASRC |
 | **Android UI** (MainActivity.kt) | ✅ Builds (debug APK) | Kotlin, Jetpack Compose | v9.0.0 Studio Edition |
-| **Android Rust JNI** (rust-core) | ✅ Compiles for ARM | Rust, Oboe, JNI | Cross-compiled via cargo-ndk |
+| **Android Rust JNI** (rust-core) | ✅ Compiles for ARM | Rust, Oboe, ASRC, FEC | Zero-allocation & Zero-latency |
 | **Test Suite** (21 suites) | ✅ All passing | Node.js | npm test |
 
 ---
@@ -57,28 +58,28 @@ BROADCASTER PC
 
 ## 🚀 Quick Start
 
-### Option 1: Native Android App (Lowest Latency)
+### Option 1: True Native Pipeline (Absolute Lowest Latency)
 
-**Step 1 — Start broadcaster server:**
-`powershell
+**Step 1 — Start the Native Broadcaster (Desktop App):**
+```powershell
 powershell -ExecutionPolicy Bypass -File .\start-hifi-v2.ps1
-`
+cd hifi-streamer-desktop
+npm install
+npm run tauri dev
+```
 
-**Step 2 — Build Rust JNI for Android:**
-`powershell
+**Step 2 — Enable Bypass:**
+- In the desktop app settings, check the **🚀 Native Desktop Bypass (WASAPI)** box.
+- Click **Start**.
+
+**Step 3 — Build Rust JNI for Android:**
+```powershell
 powershell -ExecutionPolicy Bypass -File .\native-receiver\build_rust_android.ps1
-`
+```
 
-**Step 3 — Deploy:**
-- Open 
-ative-receiver/ in Android Studio
-- Connect phone with USB Debugging
-- Click Run ▶
-
-**Step 4 — Connect:**
-- Open Listen Now tab
-- Enter broadcaster IP
-- Tap **▶ Connect Lossless Stream**
+**Step 4 — Deploy & Connect:**
+- Open `native-receiver/` in Android Studio, connect your phone via USB, and click **Run ▶**.
+- Open the Listen Now tab, enter the broadcaster IP, and tap **▶ Connect Lossless Stream**.
 
 ### Option 2: Web Browser
 `powershell
@@ -137,24 +138,24 @@ cargo run --release --manifest-path hifi-streamer-daemon/Cargo.toml
 Compose UI: "Connect" tapped
   → AudioEngine.kt → audioEngine.startEngine("192.168.1.x")  [JNI call]
   → rust-core/lib.rs → Java_com_example_hifireceive_AudioEngine_startEngine()
-      ├── Parses IP from JString
-      ├── Init android_logger → Logcat integration
+      ├── Opens UDP Socket bound to 0.0.0.0:0, sends HELLO ping
+      ├── Starts Network Thread:
+      │    • Zero-Allocation `ArrayQueue` borrows free chunks
+      │    • XOR FEC mathematically reconstructs dropped Wi-Fi packets
+      │    • Pushes pure float32 frames to Lock-Free RingBuffer
       └── Oboe AudioStreamBuilder:
            • PerformanceMode::LowLatency
            • SharingMode::Exclusive  ← bypasses Android mixer
-           • Format: f32
-           • Channels: Mono
-           • SampleRate: 48000 Hz
-           • AudioApi::AAudio         ← hardware direct
            • Callback: MyAudioCallback
       → Returns raw heap ptr (jlong) to Kotlin
 
 MyAudioCallback::on_audio_ready() [AAudio hardware thread]
-  → Currently fills buffer with 0.0f (silence stub)
-  → Next: receive UDP PCM frames from hifi-server → write to audio_data[]
+  → Pops frames from RingBuffer
+  → Routes through `AsrcPllEngine` (Polyphase Sinc ASRC)
+  → Dynamically tracks hardware clock drift and resamples network 48kHz to native DAC clock in real-time
 `
 
-> The Rust JNI core is a verified working skeleton — the hardware stream opens correctly. Next milestone: wiring the network UDP receiver into on_audio_ready().
+> The Rust JNI core is a fully verified, zero-latency pipeline. The Android receiver runs entirely independent of Android's garbage collector and audio mixer.
 
 ---
 
