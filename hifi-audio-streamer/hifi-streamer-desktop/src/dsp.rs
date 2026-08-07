@@ -254,7 +254,6 @@ impl LoudnessNormalizer {
 pub struct AudioRingBuffer {
     pub free_pool: crossbeam_queue::ArrayQueue<Vec<f64>>,
     pub queue: crossbeam_queue::ArrayQueue<Vec<f64>>,
-    pub current_chunk: Mutex<Option<(Vec<f64>, usize)>>,
     pub jitter_level: AtomicUsize,
     pub packets_recv: AtomicUsize,
     pub dropped_frames: AtomicUsize,
@@ -282,7 +281,6 @@ impl AudioRingBuffer {
         Self {
             free_pool,
             queue: crossbeam_queue::ArrayQueue::new(capacity),
-            current_chunk: Mutex::new(None),
             jitter_level: AtomicUsize::new(0),
             packets_recv: AtomicUsize::new(0),
             dropped_frames: AtomicUsize::new(0),
@@ -341,8 +339,8 @@ impl AudioRingBuffer {
     /// Drains the current chunk cursor; fetches next chunk when exhausted.
     /// OPT-3: Adaptive PI jitter controller adjusts the minimum fill threshold.
 
-    /// Pulls a stereo frame using an already acquired MutexGuard to avoid locking per sample.
-    pub fn pop_stereo_with_guard(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
+    /// Pulls a stereo frame using the caller's locally stored chunk to avoid locking per sample.
+    pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
         // Task 4: Hard Latency Clamp
         // If a massive network spike causes the buffer to exceed 100ms, drop chunks instantly.
         if self.buffered_frames.load(Ordering::Relaxed) > 4800 {

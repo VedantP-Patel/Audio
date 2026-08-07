@@ -702,7 +702,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.dspKernel.set_read_idx(this.readIdxFloat);
                 
                 this.readStep = this.dspKernel.process_batch_playback_pll(
-                    outL, outR, frameCount, this.smoothedCount, effectiveTarget, this.profile === 'studio'
+                    outL, outR, frameCount, this.smoothedCount, effectiveTarget, this.ratio, this.profile === 'studio'
                 );
                 
                 this.readIdxFloat += frameCount * this.readStep;

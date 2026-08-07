@@ -49,15 +49,15 @@ pub struct DspKernel {
     limiter_gain: f32,
     /// Sinc window table (64 taps across 128 phases)
     sinc_table: Vec<f32>,
-    /// Kalman DLL Jitter tracking
-    sigma_rtt_ms: f32,
-    dynamic_headroom_ms: f32,
     ppm_estimate: f32,
     /// 4x true-peak oversampler: polyphase FIR coeffs (4 phases x TP_TAPS), history, and write idx.
     tp_coeffs: Vec<f32>,
     tp_hist_l: [f32; TP_TAPS],
     tp_hist_r: [f32; TP_TAPS],
     tp_hist_idx: usize,
+    lookahead_l: [f32; LOOKAHEAD_SAMPLES],
+    lookahead_r: [f32; LOOKAHEAD_SAMPLES],
+    lookahead_idx: usize,
     /// 4096-Tap Phase-Linear Room Correction (FIR Convolution)
     fir_taps_l_rev: Vec<f32>,
     fir_taps_r_rev: Vec<f32>,
@@ -69,6 +69,8 @@ pub struct DspKernel {
 
 /// Taps per polyphase branch of the 4x true-peak oversampler.
 const TP_TAPS: usize = 12;
+/// Micro-delay to align main audio path with the group delay of the True-Peak FIR filter.
+const LOOKAHEAD_SAMPLES: usize = 6;
 /// Oversampling factor for inter-sample peak detection (ITU-R BS.1770-4 uses >= 4x).
 const TP_PHASES: usize = 4;
 
@@ -91,13 +93,14 @@ impl DspKernel {
             true_peak_r: 0.0,
             limiter_gain: 1.0,
             sinc_table: Vec::new(),
-            sigma_rtt_ms: 0.5,
-            dynamic_headroom_ms: 5.0,
             ppm_estimate: 0.0,
             tp_coeffs: Vec::new(),
             tp_hist_l: [0.0; TP_TAPS],
             tp_hist_r: [0.0; TP_TAPS],
             tp_hist_idx: 0,
+            lookahead_l: [0.0; LOOKAHEAD_SAMPLES],
+            lookahead_r: [0.0; LOOKAHEAD_SAMPLES],
+            lookahead_idx: 0,
             fir_taps_l_rev: vec![0.0; 4096],
             fir_taps_r_rev: vec![0.0; 4096],
             fir_hist_l: vec![0.0; 8192],
@@ -431,7 +434,14 @@ impl DspKernel {
             self.limiter_gain += (1.0 - self.limiter_gain) * release_coeff;
         }
 
-        (l * self.limiter_gain, r * self.limiter_gain)
+        let delayed_l = self.lookahead_l[self.lookahead_idx];
+        let delayed_r = self.lookahead_r[self.lookahead_idx];
+        
+        self.lookahead_l[self.lookahead_idx] = l;
+        self.lookahead_r[self.lookahead_idx] = r;
+        self.lookahead_idx = (self.lookahead_idx + 1) % LOOKAHEAD_SAMPLES;
+
+        (delayed_l * self.limiter_gain, delayed_r * self.limiter_gain)
     }
 
     pub fn get_true_peak_db(&self) -> f32 {
@@ -441,32 +451,6 @@ impl DspKernel {
 
     pub fn get_limiter_gain_db(&self) -> f32 {
         20.0 * self.limiter_gain.max(1e-6).log10()
-    }
-
-    /// Kalman Filter / Delay-Locked Loop (DLL) adaptive jitter tracking inside Wasm.
-    pub fn update_kalman_dll(&mut self, jitter_error_ms: f32, base_block_ms: f32) -> f32 {
-        self.sigma_rtt_ms = 0.95 * self.sigma_rtt_ms + 0.05 * jitter_error_ms;
-        self.dynamic_headroom_ms = (base_block_ms + 3.0 * self.sigma_rtt_ms).clamp(0.33, 5.0);
-        
-        // Map jitter error directly to PPM correction (proportional controller)
-        // e.g. if we are behind by 1ms, speed up. 1ms over 1s is 1000 PPM.
-        // Using a gentle proportional gain of 10.0 to avoid overshoot.
-        let target_ppm = (jitter_error_ms * 10.0).clamp(-500.0, 500.0);
-        self.ppm_estimate = self.ppm_estimate * 0.9 + target_ppm * 0.1;
-        
-        self.dynamic_headroom_ms
-    }
-
-    pub fn get_dynamic_headroom_ms(&self) -> f32 {
-        self.dynamic_headroom_ms
-    }
-
-    pub fn get_ppm_estimate(&self) -> f32 {
-        self.ppm_estimate
-    }
-
-    pub fn get_sigma_rtt_ms(&self) -> f32 {
-        self.sigma_rtt_ms
     }
 
     /// Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
@@ -533,6 +517,7 @@ impl DspKernel {
         frames: usize,
         buffered_frames: f64,
         target_headroom: f64,
+        base_rate_ratio: f64,
         use_sinc: bool,
     ) -> f64 {
         let drift_error = buffered_frames - target_headroom;
@@ -550,11 +535,11 @@ impl DspKernel {
         }
         
         let p_gain = 0.000006;
-        let mut read_step = 1.0 + active_drift * p_gain + (self.ppm_estimate as f64);
-        read_step = read_step.clamp(0.9992, 1.0008);
+        let mut read_step = base_rate_ratio + active_drift * p_gain + (self.ppm_estimate as f64);
+        read_step = read_step.clamp(base_rate_ratio * 0.9992, base_rate_ratio * 1.0008);
         
         if active_drift == 0.0 && self.ppm_estimate.abs() < 0.00004 {
-            read_step = 1.0;
+            read_step = base_rate_ratio;
         }
 
         self.process_batch_playback(out_l, out_r, frames, read_step, use_sinc);

@@ -106,8 +106,8 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
         let playerNode = null;
         let trimGainNode = null;
         let analyserLeft = null;
-        let analyserRight = null;
         let isReceiving = false;
+        window.isReceiving = false;
         
         let clientEcdhKeypair = null;
         let clientPubKeyB64 = null;
@@ -531,8 +531,8 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
                         clientPubKeyB64 = btoa(String.fromCharCode(...clientEcdhKeypair.get_public_key()));
                     }
                     if (!socket.connected) socket.connect();
-                    socket.emit('join-receiver', { pin: activePin, sessionId: receiverSessionId, clientPubKey: clientPubKeyB64 });
                     isReceiving = true;
+                    window.isReceiving = true;
                     return; // Bypass Web Audio Engine setup
                 }
 
@@ -560,6 +560,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
                     setupPeerConnection();
 
                     isReceiving = true;
+                    window.isReceiving = true;
                     handshakeRetryCount = 0;
                     updateUIConnectedState(true);
                     logEvent('INFO', 'Initiated WebRTC and Socket.IO handshake with Broadcaster...');
@@ -1424,7 +1425,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
                     window.__TAURI__.core.invoke('stop_native_receiver').catch(() => {});
                 } catch (e) {}
             }
-            isReceiving = false; remotePeerId = null; pendingIceCandidates.length = 0;
+            isReceiving = false; window.isReceiving = false; remotePeerId = null; pendingIceCandidates.length = 0;
             _statusUpdatedOnce = false; _cachedTopStatus = null; _cachedPillText = null; _fallbackLoggedOnce = false;
             lastUdpPacketTime = 0; // P9: reset so TCP fallback isn't blocked on rapid reconnect
             stopKeepAlive(); stopSwPing(); stopAudioHealthCheck();

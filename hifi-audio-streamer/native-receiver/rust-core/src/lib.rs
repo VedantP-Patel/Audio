@@ -262,7 +262,6 @@ impl LoudnessNormalizer {
 struct AudioRingBuffer {
     free_pool: crossbeam_queue::ArrayQueue<Vec<f64>>,
     queue: crossbeam_queue::ArrayQueue<Vec<f64>>,
-    current_chunk: Mutex<Option<(Vec<f64>, usize)>>,
     jitter_level: AtomicUsize,
     packets_recv: AtomicUsize,
     dropped_frames: AtomicUsize,
@@ -290,7 +289,6 @@ impl AudioRingBuffer {
         Self {
             free_pool,
             queue: crossbeam_queue::ArrayQueue::new(capacity),
-            current_chunk: Mutex::new(None),
             jitter_level: AtomicUsize::new(0),
             packets_recv: AtomicUsize::new(0),
             dropped_frames: AtomicUsize::new(0),
@@ -350,8 +348,8 @@ impl AudioRingBuffer {
     /// OPT-3: Adaptive PI jitter controller adjusts the minimum fill threshold.
     }
 
-    /// Pulls a stereo frame using an already acquired MutexGuard to avoid locking per sample.
-    fn pop_stereo_with_guard(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
+    /// Pulls a stereo frame using the caller's locally stored chunk to avoid locking per sample.
+    fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
         // Task 4: Hard Latency Clamp
         // If a massive network spike causes the buffer to exceed 100ms, drop chunks instantly.
         if self.buffered_frames.load(Ordering::Relaxed) > 4800 {
@@ -631,6 +629,8 @@ struct MyAudioCallback {
     visualizer_data: Arc<AtomicU32>,
     asrc: Option<asrc::AsrcPllEngine>,
     smoothed_buffered_frames: f32,
+    sigma_jitter_frames: f32,
+    current_chunk: Option<(Vec<f64>, usize)>,
 }
 
 impl AudioOutputCallback for MyAudioCallback {
@@ -663,11 +663,17 @@ impl AudioOutputCallback for MyAudioCallback {
             let asrc_engine = self.asrc.as_mut().unwrap();
             let raw_buffered = self.ring.buffered_frames.load(Ordering::Relaxed) as f32;
             
+            // Jitter estimation (absolute deviation from smoothed average)
+            let diff = (raw_buffered - self.smoothed_buffered_frames).abs();
+            self.sigma_jitter_frames += (diff - self.sigma_jitter_frames) * 0.01;
+            
             // EMA smoothing: filter out the sawtooth pattern of packet arrivals
-            // Alpha = 0.05 gives heavy smoothing so the PLL chases the true average, not the packet jitter.
             self.smoothed_buffered_frames += (raw_buffered - self.smoothed_buffered_frames) * 0.05;
             
-            let target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
+            let base_target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
+            let dynamic_headroom = self.sigma_jitter_frames * 2.5; // Scale jitter variance to headroom
+            let target = base_target + dynamic_headroom;
+            
             let error = self.smoothed_buffered_frames - target;
             
             // Task 3: Linear ASRC Drainage (Studio Quality)
@@ -692,16 +698,9 @@ impl AudioOutputCallback for MyAudioCallback {
             let mut max_amp: f32 = 0.0;
             let asrc_engine = self.asrc.as_mut().unwrap();
             
-            // Acquire the chunk Mutex EXACTLY ONCE per block instead of per sample!
-            let mut guard = self.ring.current_chunk.try_lock().ok();
-            
             for frame in audio_data.iter_mut() {
                 let (l_f64, r_f64) = asrc_engine.process_sample(|| {
-                    if let Some(ref mut g) = guard {
-                        self.ring.pop_stereo_with_guard(g)
-                    } else {
-                        (0.0, 0.0) // Safe fallback if mutex is contested
-                    }
+                    self.ring.pop_stereo(&mut self.current_chunk)
                 });
                 
                 let (proc_l, proc_r) = dsp.process_64bit(l_f64, r_f64);
@@ -718,14 +717,9 @@ impl AudioOutputCallback for MyAudioCallback {
             self.visualizer_data.store(new_val.to_bits(), Ordering::Relaxed);
         } else {
             let asrc_engine = self.asrc.as_mut().unwrap();
-            let mut guard = self.ring.current_chunk.try_lock().ok();
             for frame in audio_data.iter_mut() {
                 let (l, r) = asrc_engine.process_sample(|| {
-                    if let Some(ref mut g) = guard {
-                        self.ring.pop_stereo_with_guard(g)
-                    } else {
-                        (0.0, 0.0)
-                    }
+                    self.ring.pop_stereo(&mut self.current_chunk)
                 });
                 frame.0 = l as f32;
                 frame.1 = r as f32;
@@ -1060,6 +1054,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
         visualizer_data: Arc::clone(&visualizer_data),
         asrc: None,
         smoothed_buffered_frames: 2880.0,
+        sigma_jitter_frames: 0.0,
+        current_chunk: None,
     };
 
     // M2 FIX: Let Oboe select native hardware sample rate, then update DSP engine

@@ -500,10 +500,9 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
 
                             let recs_info: Vec<(String, String, serde_json::Value)> = {
                                 let mut recs = state.receivers.write().await;
-                                let is_only_room = state.broadcasters.read().await.len() <= 1;
                                 let mut items = Vec::new();
                                 for (rec_id, info) in recs.iter_mut() {
-                                    if is_only_room || info.pin == pin || info.broadcaster_id == client_id || info.pin.is_empty() {
+                                    if info.pin == pin || info.broadcaster_id == client_id || info.pin.is_empty() {
                                         info.broadcaster_id = client_id.clone();
                                         info.pin = pin.clone();
                                         items.push((rec_id.clone(), info.ip.clone(), classify_receiver_ip(&info.ip)));

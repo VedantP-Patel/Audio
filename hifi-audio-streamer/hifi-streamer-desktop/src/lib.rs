@@ -155,7 +155,7 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 let channels    = default_config.channels() as usize;
                 
                 let mut config: cpal::StreamConfig = default_config.into();
-                config.buffer_size = cpal::BufferSize::Fixed(128); // Ultra-low latency
+                config.buffer_size = cpal::BufferSize::Default;
 
                 // Sequence number for our UDP packet header (Atomic for zero-lock audio thread execution).
                 let seq = Arc::new(AtomicU32::new(0));
@@ -572,7 +572,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
             
             let config = device.default_output_config().unwrap();
             let mut conf: cpal::StreamConfig = config.into();
-            conf.buffer_size = cpal::BufferSize::Fixed(128);
+            conf.buffer_size = cpal::BufferSize::Default;
             
             #[cfg(target_os = "windows")]
             unsafe {
@@ -597,7 +597,8 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             let mut asrc: Option<asrc::AsrcPllEngine> = None;
             let mut smoothed_buffered_frames = 0.0_f32;
-
+            let mut sigma_jitter_frames = 0.0_f32;
+            let mut current_chunk: Option<(Vec<f64>, usize)> = None;
             let stream = device.build_output_stream(
                 &conf,
                 move |data: &mut [f32], _| {
@@ -619,8 +620,16 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     {
                         let engine = asrc.as_mut().unwrap();
                         let raw_buffered = ring_clone2.buffered_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                        
+                        let diff = (raw_buffered - smoothed_buffered_frames).abs();
+                        sigma_jitter_frames += (diff - sigma_jitter_frames) * 0.01;
+                        
                         smoothed_buffered_frames += (raw_buffered - smoothed_buffered_frames) * 0.05;
-                        let target = ring_clone2.min_buffer_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                        
+                        let base_target = ring_clone2.min_buffer_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                        let dynamic_headroom = sigma_jitter_frames * 2.5;
+                        let target = base_target + dynamic_headroom;
+                        
                         let error = smoothed_buffered_frames - target;
                         let ppm = error * 1.5; 
                         let clamped_ppm = ppm.clamp(-500.0, 500.0);
@@ -639,18 +648,13 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         }
 
                         let engine = asrc.as_mut().unwrap();
-                        let mut guard = ring_clone2.current_chunk.try_lock().ok();
                         
                         let channels = conf.channels as usize;
                         let frames = data.len() / channels;
 
                         for i in 0..frames {
                             let (l_f64, r_f64) = engine.process_sample(|| {
-                                if let Some(ref mut g) = guard {
-                                    ring_clone2.pop_stereo_with_guard(g)
-                                } else {
-                                    (0.0, 0.0)
-                                }
+                                ring_clone2.pop_stereo(&mut current_chunk)
                             });
                             
                             let (proc_l, proc_r) = dsp_engine.process_64bit(l_f64, r_f64);
@@ -662,16 +666,11 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         }
                     } else {
                         let engine = asrc.as_mut().unwrap();
-                        let mut guard = ring_clone2.current_chunk.try_lock().ok();
                         let channels = conf.channels as usize;
                         let frames = data.len() / channels;
                         for i in 0..frames {
                             let (l, r) = engine.process_sample(|| {
-                                if let Some(ref mut g) = guard {
-                                    ring_clone2.pop_stereo_with_guard(g)
-                                } else {
-                                    (0.0, 0.0)
-                                }
+                                ring_clone2.pop_stereo(&mut current_chunk)
                             });
                             data[i * channels] = l as f32;
                             if channels > 1 {
