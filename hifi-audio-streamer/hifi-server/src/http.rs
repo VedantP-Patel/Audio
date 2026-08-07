@@ -119,7 +119,7 @@ pub async fn discover_handler() -> impl IntoResponse {
 #[derive(serde::Deserialize)]
 pub struct RegisterParams {
     port: u16,
-    ip: Option<String>,
+    _ip: Option<String>,
 }
 
 /// Allows Android to register its UDP listener port via HTTP, bypassing
@@ -211,6 +211,21 @@ pub async fn receivers_handler(
     axum::Json(serde_json::json!({
         "count": list.len(),
         "receivers": list
+    })).into_response()
+}
+
+pub async fn listeners_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let mut addrs = Vec::new();
+    {
+        let mut l = state.native_listeners.write().await;
+        // Purge dead listeners (older than 60s)
+        l.retain(|_, time| time.elapsed().as_secs() < 60);
+        for (addr, _) in l.iter() {
+            addrs.push(addr.to_string());
+        }
+    }
+    axum::Json(serde_json::json!({
+        "listeners": addrs
     })).into_response()
 }
 

@@ -1,4 +1,4 @@
-mod config;
+﻿mod config;
 mod http;
 mod qos;
 mod relay;
@@ -23,7 +23,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::config::MULTICAST_ADDR;
 use crate::qos::setup_udp_multicast;
 use crate::signaling::{ws_handler, AppState};
-use crate::http::{discover_handler, ice_servers_handler, metrics_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler};
+use crate::http::{discover_handler, ice_servers_handler, metrics_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler, listeners_handler};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,11 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
     let prometheus_handle = builder.install_recorder().expect("Failed to install Prometheus recorder");
-    info!("── Starting HiFi Rust Async Server v7.0.0 ──");
+    info!("â”€â”€ Starting HiFi Rust Async Server v7.0.0 â”€â”€");
 
     let udp_socket = match setup_udp_multicast().await {
         Ok(s) => {
-            info!("✔ UDP Multicast broadcast engine running on {} (DSCP 0xB8 Voice QoS)", MULTICAST_ADDR);
+            info!("âœ” UDP Multicast broadcast engine running on {} (DSCP 0xB8 Voice QoS)", MULTICAST_ADDR);
             Some(Arc::new(s))
         }
         Err(e) => {
@@ -60,19 +60,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
     if let Some(udp) = &state.udp_socket {
         let udp_clone = udp.clone();
+        let udp_send_clone = udp.clone();
         let listeners_clone = state.native_listeners.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                let thread_handle = GetCurrentThread();
+                let _ = SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 99;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 63;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+            let mut buf = [0u8; 65536]; // Increased from 1024 to 65536 to hold audio packets
             let mut last_cleanup = std::time::Instant::now();
             loop {
-                match udp_clone.recv_from(&mut buf).await {
+                match udp_clone.recv_from(&mut buf) {
                     Ok((size, src)) => {
                         if size >= 9 && &buf[0..9] == b"HIFI_PING" {
-                            let mut l = listeners_clone.write().await;
+                            let mut l = listeners_clone.blocking_write();
                             l.insert(src, std::time::Instant::now());
                             if last_cleanup.elapsed().as_secs() > 60 {
                                 l.retain(|_, time| time.elapsed().as_secs() < 60);
                                 last_cleanup = std::time::Instant::now();
+                            }
+                        } else if size >= 16 {
+                            // Relay audio UDP packets from the Native WASAPI orchestrator to all listeners
+                            // Forward via Multicast
+                            let _ = udp_send_clone.send_to(&buf[..size], MULTICAST_ADDR);
+                            
+                            // Forward to known Unicast listeners
+                            let targets: Vec<std::net::SocketAddr> = {
+                                let l = listeners_clone.blocking_read();
+                                l.iter()
+                                    .filter(|(_, time)| time.elapsed().as_secs() < 60)
+                                    .map(|(addr, _)| *addr)
+                                    .collect()
+                            };
+                            
+                            for target in targets {
+                                // Do not echo back to the desktop streamer itself
+                                if target.ip() != src.ip() || target.port() != src.port() {
+                                    let _ = udp_send_clone.send_to(&buf[..size], target);
+                                }
                             }
                         }
                     }
@@ -82,9 +121,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
-        info!("✔ UDP Ping Listener spawned on port 41234 for automatic Android discovery.");
+        info!("✔ UDP Ping & Audio Relay Listener spawned on port 41234 on REAL-TIME Thread.");
     }
-
     let coop_header = HeaderName::from_static("cross-origin-opener-policy");
     let coop_val = HeaderValue::from_static("same-origin");
     let coep_header = HeaderName::from_static("cross-origin-embedder-policy");
@@ -103,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/receivers", get(receivers_handler))
         .route("/api/discover", get(discover_handler))
         .route("/api/register_receiver", get(register_receiver_handler))
+        .route("/api/listeners", get(listeners_handler))
         .route("/ws", get(ws_handler))
         .route("/socket.io", get(ws_handler))
         .route("/socket.io/", get(ws_handler))
@@ -144,8 +183,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     socket.listen(1024)?;
 
     let listener = TcpListener::from_std(socket.into())?;
-    info!("✔ HiFi Rust Async Server listening on http://0.0.0.0:{}", port);
-    info!("✔ TCP_NODELAY enabled, 1MB Socket Buffers tuned, COOP/COEP headers injected.");
+    info!("âœ” HiFi Rust Async Server listening on http://0.0.0.0:{}", port);
+    info!("âœ” TCP_NODELAY enabled, 1MB Socket Buffers tuned, COOP/COEP headers injected.");
 
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())

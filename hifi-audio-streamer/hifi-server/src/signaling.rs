@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::net::UdpSocket;
+use std::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
@@ -336,18 +336,12 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             (state.udp_socket.clone(), targets)
                         };
 
-                        if let Some(udp) = udp_opt {
-                            // Multicast send — no lock held
-                            let _ = udp.send_to(&bin, MULTICAST_ADDR).await;
-                            // Unicast sends — no lock held
-                            let futures = native_targets.into_iter().map(|addr| {
-                                let udp = udp.clone();
-                                let bin = bin.clone();
-                                async move {
-                                    let _ = udp.send_to(&bin, addr).await;
-                                }
-                            });
-                            futures_util::future::join_all(futures).await;
+                        if let Some(udp) = &udp_opt {
+                            let _ = udp.send_to(&bin, MULTICAST_ADDR);
+                            
+                            for addr in &native_targets {
+                                let _ = udp.send_to(&bin, addr);
+                            }
                         }
 
                         let targets: Vec<mpsc::Sender<Vec<Message>>> = {

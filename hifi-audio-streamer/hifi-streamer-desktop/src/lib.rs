@@ -1,3 +1,6 @@
+pub mod asrc;
+pub mod dsp;
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{Manager, Emitter};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -44,7 +47,7 @@ static WASAPI_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLoc
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
+    ChaCha20Poly1305, Nonce,
 };
 
 /// Volume is controlled via the Android app or physical amplifier — Windows volume slider has no
@@ -118,8 +121,33 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     default_config.sample_rate().0,
                     default_config.channels());
 
+                let mut target_ip = "127.0.0.1:41234".to_string();
+                if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:3000") {
+                    use std::io::{Write, Read};
+                    let _ = stream.write_all(b"GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+                    let mut resp = String::new();
+                    if stream.read_to_string(&mut resp).is_ok() {
+                        if let Some(json_start) = resp.find("\r\n\r\n") {
+                            let json_str = &resp[json_start + 4..];
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
+                                    if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
+                                        // Bug 6 Fix: Extract IP and force port 41234
+                                        if let Some(ip_only) = first.split(':').next() {
+                                            target_ip = format!("{}:41234", ip_only);
+                                        } else {
+                                            target_ip = first.to_string();
+                                        }
+                                        log::info!("Discovered direct Android listener: {}", target_ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let udp = match UdpSocket::bind("0.0.0.0:0") {
-                    Ok(s) => { let _ = s.connect("127.0.0.1:41234"); s }
+                    Ok(s) => { let _ = s.connect(&target_ip); s }
                     Err(e) => { log::error!("OPT-4: UDP bind failed: {}", e); return; }
                 };
 
@@ -163,7 +191,12 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 move |data: &[f32], _| {
                     if !stop.load(Ordering::Relaxed) { return; }
 
-                    let frames = data.len() / channels.max(1);
+                    let total_frames = data.len() / channels.max(1);
+                    // CRITICAL FIX: To fit BOTH the audio AND the FEC recovery layer inside 
+                    // a single 1400-byte MTU packet (to prevent fragmentation), the maximum 
+                    // chunk size for Float32 stereo is 64 frames (512 bytes payload).
+                    // 512 (primary) + 512 (FEC) + 16 (header) = 1040 bytes! Perfect!
+                    let chunk_size = 64; 
                     
                     let (bytes_per_sample, format_flag) = match format_str.as_str() {
                         "float64" => (8, 3u8),
@@ -172,14 +205,29 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         _         => (4, 1u8), // default float32
                     };
                     
-                    let payload_bytes = frames * 2 * bytes_per_sample; // stereo
                     let header_size = 16;
-                    let has_fec1 = prev_payload1.len() == payload_bytes;
-                    let has_fec2 = prev_payload2.len() == payload_bytes;
                     
-                    let mut packet_size = header_size + payload_bytes;
-                    if has_fec1 { packet_size += payload_bytes; }
-                    if has_fec2 { packet_size += payload_bytes; }
+                    for chunk_idx in 0..(total_frames + chunk_size - 1) / chunk_size {
+                        let start_frame = chunk_idx * chunk_size;
+                        let frames = (total_frames - start_frame).min(chunk_size);
+                        let process_data = &data[start_frame * channels..(start_frame + frames) * channels];
+                        
+                        let payload_bytes = frames * 2 * bytes_per_sample; // stereo
+                        let mut has_fec1 = prev_payload1.len() == payload_bytes;
+                        let mut has_fec2 = prev_payload2.len() == payload_bytes;
+
+                        // Task 2: Dynamic MTU Enforcement
+                        // Ensure UDP packet does not exceed 1400 bytes to prevent Wi-Fi fragmentation.
+                        if header_size + payload_bytes * 3 > 1400 {
+                            has_fec2 = false; // Drop FEC2 if too big
+                        }
+                        if header_size + payload_bytes * 2 > 1400 {
+                            has_fec1 = false; // Drop FEC1 if still too big
+                        }
+                        
+                        let mut packet_size = header_size + payload_bytes;
+                        if has_fec1 { packet_size += payload_bytes; }
+                        if has_fec2 { packet_size += payload_bytes; }
                     
                     if packet_buf.len() < packet_size + 16 { // +16 for potential MAC
                         packet_buf.resize(packet_size + 16, 0);
@@ -212,8 +260,8 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     
                     // Convert and pack data
                     for i in 0..frames {
-                        let l = data[i * channels];
-                        let r = if channels > 1 { data[i * channels + 1] } else { l };
+                        let l = process_data[i * channels];
+                        let r = if channels > 1 { process_data[i * channels + 1] } else { l };
                         
                         match format_flag {
                             3 => { // Float64
@@ -344,6 +392,7 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     }
 
                     let _ = udp_clone.send(&packet_buf[..packet_size]);
+                    } // end chunk loop
                 },
                 move |e| {
                     log::error!("OPT-4: WASAPI stream error: {} (device might have changed, triggering restart)", e);
@@ -418,8 +467,8 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
     {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use std::net::UdpSocket;
-        use std::sync::mpsc;
-        use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Key, Nonce};
+        use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
         if let Some(flag) = RECEIVER_RUNNING.get() {
             if flag.load(Ordering::Relaxed) {
@@ -431,7 +480,9 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
         let _ = RECEIVER_RUNNING.set(stop_flag.clone());
         stop_flag.store(true, Ordering::Relaxed);
 
-        let (tx, rx) = mpsc::sync_channel::<f32>(96000); 
+        let ring = Arc::new(dsp::AudioRingBuffer::new(200));
+        let dsp_mutex = Arc::new(std::sync::Mutex::new(dsp::DspEngine::new(48000.0)));
+        let pending_params = Arc::new(dsp::PendingDspParams::new());
 
         let udp = match UdpSocket::bind("0.0.0.0:0") {
             Ok(s) => s,
@@ -444,6 +495,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
         
         let udp_recv = udp.try_clone().unwrap();
         let stop_clone = stop_flag.clone();
+        let ring_clone = ring.clone();
         
         std::thread::spawn(move || {
             let key_bytes = if let Some(hex) = key_hex.as_ref() {
@@ -487,55 +539,23 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     }
 
                     let flags = buf[0];
-                    let format_tag = flags & 0x1F;
                     let has_ptp = (flags & 0x20) != 0;
                     let header_len = if has_ptp { 16 } else { 8 };
                     
                     if packet_size <= header_len { continue; }
                     let payload_bytes = &buf[header_len..packet_size];
                     
-                    if format_tag == 1 {
-                        let frame_count = payload_bytes.len() / 8;
-                        for i in 0..frame_count {
-                            let lb = u32::from_le_bytes([payload_bytes[i*8], payload_bytes[i*8+1], payload_bytes[i*8+2], payload_bytes[i*8+3]]);
-                            let rb = u32::from_le_bytes([payload_bytes[i*8+4], payload_bytes[i*8+5], payload_bytes[i*8+6], payload_bytes[i*8+7]]);
-                            let _ = tx.try_send(f32::from_bits(lb));
-                            let _ = tx.try_send(f32::from_bits(rb));
-                        }
-                    } else if format_tag == 4 {
-                        let frame_count = payload_bytes.len() / 6;
-                        for i in 0..frame_count {
-                            let l_raw = (payload_bytes[i * 6] as i32)
-                                | ((payload_bytes[i * 6 + 1] as i32) << 8)
-                                | ((payload_bytes[i * 6 + 2] as i8 as i32) << 16);
-                            let r_raw = (payload_bytes[i * 6 + 3] as i32)
-                                | ((payload_bytes[i * 6 + 4] as i32) << 8)
-                                | ((payload_bytes[i * 6 + 5] as i8 as i32) << 16);
-                            let _ = tx.try_send((l_raw as f32) / 8388608.0);
-                            let _ = tx.try_send((r_raw as f32) / 8388608.0);
-                        }
-                    } else if format_tag == 0 {
-                        let frame_count = payload_bytes.len() / 4;
-                        for i in 0..frame_count {
-                            let l_raw = i16::from_le_bytes([payload_bytes[i * 4], payload_bytes[i * 4 + 1]]);
-                            let r_raw = i16::from_le_bytes([payload_bytes[i * 4 + 2], payload_bytes[i * 4 + 3]]);
-                            let _ = tx.try_send((l_raw as f32) / 32768.0);
-                            let _ = tx.try_send((r_raw as f32) / 32768.0);
-                        }
-                    } else if format_tag == 3 {
-                        let frame_count = payload_bytes.len() / 16;
-                        for i in 0..frame_count {
-                            let l_b = [payload_bytes[i*16], payload_bytes[i*16+1], payload_bytes[i*16+2], payload_bytes[i*16+3], payload_bytes[i*16+4], payload_bytes[i*16+5], payload_bytes[i*16+6], payload_bytes[i*16+7]];
-                            let r_b = [payload_bytes[i*16+8], payload_bytes[i*16+9], payload_bytes[i*16+10], payload_bytes[i*16+11], payload_bytes[i*16+12], payload_bytes[i*16+13], payload_bytes[i*16+14], payload_bytes[i*16+15]];
-                            let _ = tx.try_send(f64::from_le_bytes(l_b) as f32);
-                            let _ = tx.try_send(f64::from_le_bytes(r_b) as f32);
-                        }
-                    }
+                    let format = dsp::AudioFormat::from_tag(flags);
+                    dsp::decode_and_push(payload_bytes, format, &ring_clone);
                 }
             }
         });
 
         let stop_clone2 = stop_flag.clone();
+        let ring_clone2 = ring.clone();
+        let dsp_clone = dsp_mutex.clone();
+        let params_clone = pending_params.clone();
+
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             let host = cpal::host_from_id(cpal::HostId::Wasapi).unwrap_or_else(|_| cpal::default_host());
@@ -575,11 +595,89 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             log::info!("OPT-4 Receiver: Started Native Audio output on {:?}", device.name().unwrap_or_default());
 
+            let mut asrc: Option<asrc::AsrcPllEngine> = None;
+            let mut smoothed_buffered_frames = 0.0_f32;
+
             let stream = device.build_output_stream(
                 &conf,
                 move |data: &mut [f32], _| {
-                    for sample in data.iter_mut() {
-                        *sample = rx.try_recv().unwrap_or(0.0);
+                    let out_rate = conf.sample_rate.0 as f32;
+                    let stream_rate = ring_clone2.stream_sample_rate.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                    let in_rate = if stream_rate > 0.0 { stream_rate } else { 48000.0 };
+
+                    if asrc.is_none() {
+                        let mut engine = asrc::AsrcPllEngine::new(out_rate);
+                        engine.set_ratio(in_rate, out_rate);
+                        asrc = Some(engine);
+                    } else {
+                        let engine = asrc.as_mut().unwrap();
+                        if (engine.in_rate - in_rate).abs() > 1.0 {
+                            engine.set_ratio(in_rate, out_rate);
+                        }
+                    }
+
+                    {
+                        let engine = asrc.as_mut().unwrap();
+                        let raw_buffered = ring_clone2.buffered_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                        smoothed_buffered_frames += (raw_buffered - smoothed_buffered_frames) * 0.05;
+                        let target = ring_clone2.min_buffer_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
+                        let error = smoothed_buffered_frames - target;
+                        let ppm = error * 1.5; 
+                        let clamped_ppm = ppm.clamp(-500.0, 500.0);
+                        engine.set_ppm_offset(clamped_ppm);
+                    }
+
+                    if let Ok(mut dsp_engine) = dsp_clone.try_lock() {
+                        let new_vol = params_clone.get_volume();
+                        dsp_engine.set_target_volume(new_vol);
+
+                        if let Some(update) = params_clone.take_pending_update() {
+                            dsp_engine.set_eq_enabled(update.eq_enabled);
+                            dsp_engine.set_eq_gains(&update.gains);
+                            dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
+                            dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
+                        }
+
+                        let engine = asrc.as_mut().unwrap();
+                        let mut guard = ring_clone2.current_chunk.try_lock().ok();
+                        
+                        let channels = conf.channels as usize;
+                        let frames = data.len() / channels;
+
+                        for i in 0..frames {
+                            let (l_f64, r_f64) = engine.process_sample(|| {
+                                if let Some(ref mut g) = guard {
+                                    ring_clone2.pop_stereo_with_guard(g)
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            });
+                            
+                            let (proc_l, proc_r) = dsp_engine.process_64bit(l_f64, r_f64);
+                            
+                            data[i * channels] = proc_l as f32;
+                            if channels > 1 {
+                                data[i * channels + 1] = proc_r as f32;
+                            }
+                        }
+                    } else {
+                        let engine = asrc.as_mut().unwrap();
+                        let mut guard = ring_clone2.current_chunk.try_lock().ok();
+                        let channels = conf.channels as usize;
+                        let frames = data.len() / channels;
+                        for i in 0..frames {
+                            let (l, r) = engine.process_sample(|| {
+                                if let Some(ref mut g) = guard {
+                                    ring_clone2.pop_stereo_with_guard(g)
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            });
+                            data[i * channels] = l as f32;
+                            if channels > 1 {
+                                data[i * channels + 1] = r as f32;
+                            }
+                        }
                     }
                 },
                 |e| { log::error!("Stream error: {}", e); },
@@ -587,7 +685,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
             ).unwrap();
             
             let _ = stream.play();
-            while stop_clone2.load(Ordering::Relaxed) {
+            while stop_clone2.load(std::sync::atomic::Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         });
@@ -599,7 +697,6 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
         Ok("Not supported".to_string())
     }
 }
-
 #[tauri::command]
 async fn stop_native_receiver() -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

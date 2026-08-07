@@ -58,6 +58,7 @@ export class DspKernel {
     [Symbol.dispose](): void;
     get_dynamic_headroom_ms(): number;
     get_limiter_gain_db(): number;
+    get_ppm_estimate(): number;
     get_read_idx(): number;
     /**
      * Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
@@ -80,6 +81,10 @@ export class DspKernel {
      * Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
      */
     process_batch_playback(out_l: Float32Array, out_r: Float32Array, frames: number, rate_ratio: number, use_sinc: boolean): number;
+    /**
+     * Proportional-Integral (PI) Clock Drift Recovery Loop
+     */
+    process_batch_playback_pll(out_l: Float32Array, out_r: Float32Array, frames: number, buffered_frames: number, target_headroom: number, use_sinc: boolean): number;
     /**
      * Enable or disable the 4096-tap FIR room correction.
      */
@@ -307,6 +312,7 @@ export interface InitOutput {
     readonly decrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly dspkernel_get_dynamic_headroom_ms: (a: number) => number;
     readonly dspkernel_get_limiter_gain_db: (a: number) => number;
+    readonly dspkernel_get_ppm_estimate: (a: number) => number;
     readonly dspkernel_get_read_idx: (a: number) => number;
     readonly dspkernel_get_ring_l_ptr: (a: number) => number;
     readonly dspkernel_get_ring_r_ptr: (a: number) => number;
@@ -316,6 +322,7 @@ export interface InitOutput {
     readonly dspkernel_new: (a: number) => number;
     readonly dspkernel_process_batch_capture: (a: number, b: number, c: number) => number;
     readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
+    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number, k: number) => number;
     readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
     readonly dspkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;

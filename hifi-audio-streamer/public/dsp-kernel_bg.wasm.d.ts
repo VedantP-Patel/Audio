@@ -29,6 +29,7 @@ export const batch_dither_int24: (a: number, b: number, c: number, d: number, e:
 export const decrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const dspkernel_get_dynamic_headroom_ms: (a: number) => number;
 export const dspkernel_get_limiter_gain_db: (a: number) => number;
+export const dspkernel_get_ppm_estimate: (a: number) => number;
 export const dspkernel_get_read_idx: (a: number) => number;
 export const dspkernel_get_ring_l_ptr: (a: number) => number;
 export const dspkernel_get_ring_r_ptr: (a: number) => number;
@@ -38,6 +39,7 @@ export const dspkernel_get_write_idx: (a: number) => number;
 export const dspkernel_new: (a: number) => number;
 export const dspkernel_process_batch_capture: (a: number, b: number, c: number) => number;
 export const dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
+export const dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number, k: number) => number;
 export const dspkernel_set_fir_enabled: (a: number, b: number) => void;
 export const dspkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
 export const dspkernel_set_read_idx: (a: number, b: number) => void;

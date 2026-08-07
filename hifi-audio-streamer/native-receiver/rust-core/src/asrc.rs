@@ -28,6 +28,7 @@ pub struct AsrcPllEngine {
     history_pos: usize,
     poly_table: Vec<f64>,
     pub in_rate: f32,
+    is_1_to_1: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -44,6 +45,7 @@ impl AsrcPllEngine {
             history_pos: 0,
             poly_table: vec![0.0; ASRC_PHASES * ASRC_TAPS],
             in_rate: 48000.0,
+            is_1_to_1: false,
         };
         engine.init_sinc_table();
         engine
@@ -80,10 +82,10 @@ impl AsrcPllEngine {
 
     /// Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
     pub fn set_ppm_offset(&mut self, ppm: f32) {
-        // Clamp PPM to ±500 PPM for safety
-        let clamped = if ppm > 500.0 { 500.0 } else if ppm < -500.0 { -500.0 } else { ppm };
-        self.ppm_offset = clamped;
-        self.phase_increment = 1.0 + (clamped as f64) * 1e-6;
+        // Clamp the PPM strictly to ±500 PPM to prevent audible pitch shifts (wow and flutter).
+        // 500 PPM = 0.05% pitch change, which is completely inaudible, ensuring studio-grade audio quality.
+        self.ppm_offset = ppm.clamp(-500.0, 500.0);
+        self.phase_increment = (self.in_rate as f64) / (self.sample_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
     }
 
     /// Get current active PPM drift compensation offset.
@@ -100,9 +102,11 @@ impl AsrcPllEngine {
     pub fn set_ratio(&mut self, input_rate: f32, output_rate: f32) {
         self.in_rate = input_rate;
         self.phase_increment = (input_rate as f64) / (output_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
+        self.is_1_to_1 = (input_rate - output_rate).abs() < 1.0;
     }
 
     /// Process a single output sample by dynamically pulling input samples from a closure.
+    #[inline(always)]
     pub fn process_sample<F: FnMut() -> (f64, f64)>(&mut self, mut fetch_input: F) -> (f64, f64) {
         while self.current_phase >= 1.0 {
             let (l, r) = fetch_input();
@@ -114,17 +118,25 @@ impl AsrcPllEngine {
             self.current_phase -= 1.0;
         }
 
+        let sum_l;
+        let sum_r;
+
+        // Force high-quality 64-phase 32-tap Windowed Sinc interpolation for ALL signals.
+        // Bypassing the 1:1 Hermite fast-path eliminates high-frequency phasing and comb filtering,
+        // delivering true studio-grade fidelity even during micro-drifts.
         let phase_index = ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
         let table_offset = phase_index * ASRC_TAPS;
 
-        let mut sum_l = 0.0f64;
-        let mut sum_r = 0.0f64;
+        let mut sl = 0.0f64;
+        let mut sr = 0.0f64;
         for t in 0..ASRC_TAPS {
             let hist_idx = self.history_pos + t;
             let coeff = self.poly_table[table_offset + t];
-            sum_l += self.history_l[hist_idx] * coeff;
-            sum_r += self.history_r[hist_idx] * coeff;
+            sl += self.history_l[hist_idx] * coeff;
+            sr += self.history_r[hist_idx] * coeff;
         }
+        sum_l = sl;
+        sum_r = sr;
 
         self.current_phase += self.phase_increment;
         (sum_l, sum_r)

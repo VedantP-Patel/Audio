@@ -1,4 +1,4 @@
-#![cfg_attr(target_arch = "wasm32", no_std)]
+﻿#![cfg_attr(target_arch = "wasm32", no_std)]
 
 extern crate alloc;
 use alloc::vec;
@@ -305,8 +305,8 @@ impl DspKernel {
     ///
     /// The 64-tap inner product is the single hottest loop in playback. Samples are read from a
     /// masked ring buffer (wrap via `& mask`) while coefficients are contiguous. When the tap
-    /// window `[base, base+64)` does not straddle the ring wrap boundary — the overwhelmingly
-    /// common case on a >= 65536-sample buffer — both sides are contiguous slices and can be
+    /// window `[base, base+64)` does not straddle the ring wrap boundary â€” the overwhelmingly
+    /// common case on a >= 65536-sample buffer â€” both sides are contiguous slices and can be
     /// multiplied 4 lanes at a time with Wasm `f32x4` SIMD. The rare wrap case falls back to the
     /// scalar path, which is also the only path compiled for non-simd128 / native targets.
     #[inline(always)]
@@ -340,7 +340,7 @@ impl DspKernel {
                         let l = v128_load(sl.as_ptr().add(i) as *const v128);
                         let r = v128_load(sr.as_ptr().add(i) as *const v128);
                         // When built with +relaxed-simd, fuse multiply-add into a single
-                        // hardware FMA (f32x4_relaxed_madd) — one rounding step instead of
+                        // hardware FMA (f32x4_relaxed_madd) â€” one rounding step instead of
                         // two, and fewer instructions. The strict +simd128 bundle keeps the
                         // IEEE mul-then-add so its output is bit-reproducible across engines.
                         #[cfg(target_feature = "relaxed-simd")]
@@ -403,7 +403,7 @@ impl DspKernel {
 
     /// 4x Oversampling True-Peak / Inter-Sample Peak (ISP) Detector and Lookahead Limiter.
     /// Reports genuine dBTP (ITU-R BS.1770-4 style) and limits against the reconstructed ISP so
-    /// inter-sample overshoots that exceed the ceiling on a real DAC are caught — while signals
+    /// inter-sample overshoots that exceed the ceiling on a real DAC are caught â€” while signals
     /// whose ISP stays under the ceiling pass through at unity gain (bit-perfect).
     fn process_true_peak_and_limiter(&mut self, l: f32, r: f32) -> (f32, f32) {
         self.tp_hist_idx = (self.tp_hist_idx + 1) % TP_TAPS;
@@ -525,6 +525,45 @@ impl DspKernel {
         self.read_idx
     }
 
+    /// Proportional-Integral (PI) Clock Drift Recovery Loop
+    pub fn process_batch_playback_pll(
+        &mut self,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        buffered_frames: f64,
+        target_headroom: f64,
+        use_sinc: bool,
+    ) -> f64 {
+        let drift_error = buffered_frames - target_headroom;
+        let deadband = (target_headroom * 0.08).max(6.0);
+        
+        let mut active_drift = 0.0;
+        if drift_error.abs() > deadband {
+            active_drift = drift_error;
+            if drift_error.abs() < target_headroom * 0.6 {
+                self.ppm_estimate += (drift_error * 0.0000003) as f32;
+                self.ppm_estimate = self.ppm_estimate.clamp(-0.0008, 0.0008);
+            }
+        } else {
+            self.ppm_estimate *= 0.995;
+        }
+        
+        let p_gain = 0.000006;
+        let mut read_step = 1.0 + active_drift * p_gain + (self.ppm_estimate as f64);
+        read_step = read_step.clamp(0.9992, 1.0008);
+        
+        if active_drift == 0.0 && self.ppm_estimate.abs() < 0.00004 {
+            read_step = 1.0;
+            let dist = (self.read_idx - self.read_idx.round()).abs();
+            if dist < 0.08 {
+                self.read_idx = self.read_idx.round();
+            }
+        }
+
+        self.process_batch_playback(out_l, out_r, frames, read_step, use_sinc);
+        read_step
+    }
     pub fn xor_recover_batch(&mut self, primary: &[u8], parity: &[u8], out: &mut [u8]) -> usize {
         simd_xor_recover_batch(primary, parity, out)
     }
@@ -687,7 +726,7 @@ impl HrtfBinauralEngine {
         self.delay_l[self.idx] = l;
         self.delay_r[self.idx] = r;
 
-        // Acoustic interaural time difference (ITD ~210 µs or ~5 samples at 48kHz) and head shadow damping
+        // Acoustic interaural time difference (ITD ~210 Âµs or ~5 samples at 48kHz) and head shadow damping
         let itd_idx = (self.idx + 1) % 6;
         let cross_to_l = self.delay_r[itd_idx] * 0.32 * self.width;
         let cross_to_r = self.delay_l[itd_idx] * 0.32 * self.width;
@@ -828,7 +867,7 @@ impl SpectralDenoiser {
 /// receivers (e.g. carried in a `#key=` URL fragment, which browsers never send to the
 /// server). Audio frames are encrypted inside the Wasm kernel before packetization and
 /// decrypted inside the receiver's kernel, so the relay/multicast path only ever sees
-/// ciphertext — the server cannot read or forge audio even though it forwards every packet.
+/// ciphertext â€” the server cannot read or forge audio even though it forwards every packet.
 ///
 /// Nonce discipline: ChaCha20-Poly1305 requires a unique 96-bit nonce per (key, message).
 /// We derive the nonce as `[0u8;4] || counter_le64`, where `counter` is a strictly
@@ -958,8 +997,8 @@ impl AudioCrypto {
 // noise-shaping then pushes residual noise into the less-sensitive 4-8kHz range.
 // =============================================================================
 
-/// Lightweight 64-bit Xorshift PRNG — much faster than LCG for WASM since it
-/// avoids the costly multiply-add on 32-bit platforms. Period: 2^64 − 1.
+/// Lightweight 64-bit Xorshift PRNG â€” much faster than LCG for WASM since it
+/// avoids the costly multiply-add on 32-bit platforms. Period: 2^64 âˆ’ 1.
 #[inline(always)]
 fn xorshift64(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -970,8 +1009,8 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-/// Return a TPDF noise value in the range (−1.0, +1.0).
-/// Formed as (U1 − U2) where U1, U2 ∈ [0, 1).
+/// Return a TPDF noise value in the range (âˆ’1.0, +1.0).
+/// Formed as (U1 âˆ’ U2) where U1, U2 âˆˆ [0, 1).
 #[inline(always)]
 fn tpdf(state: &mut u64) -> f32 {
     let u1 = (xorshift64(state) >> 11) as f32 * (1.0 / (1u64 << 53) as f32);
@@ -986,11 +1025,11 @@ struct NoiseShaper {
 }
 impl NoiseShaper {
     const fn new() -> Self { Self { e1: 0.0, e2: 0.0 } }
-    /// Shaped dither = raw_dither − feedback of past quantisation errors.
+    /// Shaped dither = raw_dither âˆ’ feedback of past quantisation errors.
     /// Coefficients approximate the E-weighting curve standardised in AES17.
     #[inline(always)]
     fn shaped(&mut self, raw: f32) -> f32 {
-        // 2nd-order IIR feedback: z = d − 2·e1 + e2
+        // 2nd-order IIR feedback: z = d âˆ’ 2Â·e1 + e2
         let z = raw - 2.0 * self.e1 + self.e2;
         self.e2 = self.e1;
         self.e1 = z;
@@ -1028,7 +1067,7 @@ pub fn batch_dither_int24(
     let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
     let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 6) };
 
-    let scale = 8_388_607.0_f32; // 2^23 − 1
+    let scale = 8_388_607.0_f32; // 2^23 âˆ’ 1
     let dither_scale = 1.0 / scale;
 
     let mut ns_l = NoiseShaper::new();
@@ -1048,11 +1087,11 @@ pub fn batch_dither_int24(
         ns_r.update_error(ir as f32 / scale, src_r[i]);
 
         let base = i * 6;
-        // Left sample — 24-bit LE
+        // Left sample â€” 24-bit LE
         dst[base]     = (il & 0xFF) as u8;
         dst[base + 1] = ((il >> 8) & 0xFF) as u8;
         dst[base + 2] = ((il >> 16) & 0xFF) as u8;
-        // Right sample — 24-bit LE
+        // Right sample â€” 24-bit LE
         dst[base + 3] = (ir & 0xFF) as u8;
         dst[base + 4] = ((ir >> 8) & 0xFF) as u8;
         dst[base + 5] = ((ir >> 16) & 0xFF) as u8;
@@ -1082,7 +1121,7 @@ pub fn batch_dither_int16(
     let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
     let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 4) };
 
-    let scale = 32_767.0_f32; // 2^15 − 1
+    let scale = 32_767.0_f32; // 2^15 âˆ’ 1
     let dither_scale = 1.0 / scale;
 
     let mut ns_l = NoiseShaper::new();

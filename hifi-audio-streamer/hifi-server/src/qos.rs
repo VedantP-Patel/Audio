@@ -1,5 +1,5 @@
 use socket2::{Domain, Socket, Type};
-use tokio::net::UdpSocket;
+use std::net::UdpSocket;
 #[allow(unused_imports)]
 use crate::config::DSCP_VOICE_QOS;
 
@@ -31,6 +31,8 @@ pub async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Erro
     // causing massive latency build-up. We now use the OS default buffer size.
     let _ = socket.set_recv_buffer_size(64 * 1024);
 
-    let udp = UdpSocket::from_std(socket.into())?;
+    let udp: UdpSocket = socket.into();
+    // Revert socket back to blocking mode for dedicated thread
+    udp.set_nonblocking(false)?;
     Ok(udp)
 }

@@ -1,0 +1,67 @@
+﻿    // Spawn a background task to listen for UDP HIFI_PING from Android clients.
+    // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
+    if let Some(udp) = &state.udp_socket {
+        let udp_clone = udp.clone();
+        let udp_send_clone = udp.clone();
+        let listeners_clone = state.native_listeners.clone();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                let thread_handle = GetCurrentThread();
+                let _ = SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 99;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 63;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+            let mut buf = [0u8; 65536]; // Increased from 1024 to 65536 to hold audio packets
+            let mut last_cleanup = std::time::Instant::now();
+            loop {
+                match udp_clone.recv_from(&mut buf) {
+                    Ok((size, src)) => {
+                        if size >= 9 && &buf[0..9] == b"HIFI_PING" {
+                            let mut l = listeners_clone.blocking_write();
+                            l.insert(src, std::time::Instant::now());
+                            if last_cleanup.elapsed().as_secs() > 60 {
+                                l.retain(|_, time| time.elapsed().as_secs() < 60);
+                                last_cleanup = std::time::Instant::now();
+                            }
+                        } else if size >= 16 {
+                            // Relay audio UDP packets from the Native WASAPI orchestrator to all listeners
+                            // Forward via Multicast
+                            let _ = udp_send_clone.send_to(&buf[..size], MULTICAST_ADDR);
+                            
+                            // Forward to known Unicast listeners
+                            let targets: Vec<std::net::SocketAddr> = {
+                                let l = listeners_clone.blocking_read();
+                                l.iter()
+                                    .filter(|(_, time)| time.elapsed().as_secs() < 60)
+                                    .map(|(addr, _)| *addr)
+                                    .collect()
+                            };
+                            
+                            for target in targets {
+                                // Do not echo back to the desktop streamer itself
+                                if target.ip() != src.ip() || target.port() != src.port() {
+                                    let _ = udp_send_clone.send_to(&buf[..size], target);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // ignore UDP recv errors
+                    }
+                }
+            }
+        });
+        info!("✔ UDP Ping & Audio Relay Listener spawned on port 41234 on REAL-TIME Thread.");
+    }

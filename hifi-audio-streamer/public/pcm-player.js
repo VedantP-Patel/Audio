@@ -1,4 +1,4 @@
-// @ts-nocheck
+﻿// @ts-nocheck
 import './worklet-polyfills.js';
 import { initSync, DspKernel, EbuR128LoudnessMeter, HrtfBinauralEngine, RoomCorrectionFilter, AudioCrypto } from './dsp-kernel.js';
 import { PathCoordinator } from './path_coordinator.js';
@@ -13,7 +13,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         // NOTE: The inline `batch_interpolate` WASM blob playback path was removed. It read
         // interpolation input from its OWN linear memory (ringL_offset/ringR_offset), but decoded
         // audio is written into this.ringL/this.ringR (a plain JS array) and was never copied into
-        // that WASM memory — so it interpolated uninitialized memory and produced harsh static/clicks
+        // that WASM memory â€” so it interpolated uninitialized memory and produced harsh static/clicks
         // on any device where the full dsp-kernel didn't initialize. Playback now uses either the
         // full dsp-kernel (when init-dsp-kernel succeeds) or the proven JS interpolation path below,
         // both of which read the same this.ringL/this.ringR the decoder writes to.
@@ -79,7 +79,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.framesSinceReport = 0;
         this.stableFrames = 0;
 
-        // Output gain trim (0.0 – 2.0, default 1.0)
+        // Output gain trim (0.0 â€“ 2.0, default 1.0)
         this.outputGain = 1.0;
 
         // True-peak tracking & lookahead limiter state
@@ -98,7 +98,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.z1L1 = 0.0; this.z2L1 = 0.0; this.z1R1 = 0.0; this.z2R1 = 0.0;
         this.z1L2 = 0.0; this.z2L2 = 0.0; this.z1R2 = 0.0; this.z2R2 = 0.0;
 
-        // HRTF binaural crossfeed is OFF by default — it narrows the stereo image and colors
+        // HRTF binaural crossfeed is OFF by default â€” it narrows the stereo image and colors
         // tone (~-13 dB opposite-channel mix). It must be an explicit opt-in, never applied to
         // bit-perfect audio just because the WASM kernel loaded. Toggled via a 'set-hrtf' message.
         this.hrtfEnabled = false;
@@ -128,7 +128,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     this.dspHrtf = new HrtfBinauralEngine();
                     this.dspRoomCorrection = new RoomCorrectionFilter();
                     this.dspMemory = wasm.memory;
-                    // NOTE: do NOT cache dspMemory.buffer — any subsequent __wbindgen_malloc
+                    // NOTE: do NOT cache dspMemory.buffer â€” any subsequent __wbindgen_malloc
                     // (FIR taps, XOR recover, E2EE decrypt) can call memory.grow(), which
                     // DETACHES the current ArrayBuffer and allocates a fresh one. The
                     // WebAssembly.Memory object itself is stable across grows; only its
@@ -359,7 +359,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     }
                 }
             } else if (data && data.command === 'set-hrtf') {
-                // Binaural headphone crossfeed is opt-in — it deliberately narrows the stereo
+                // Binaural headphone crossfeed is opt-in â€” it deliberately narrows the stereo
                 // image and colors tone, so it must never run on bit-perfect audio by default.
                 this.hrtfEnabled = !!data.enabled;
                 if (this.dspHrtf && typeof data.width === 'number') this.dspHrtf.set_spatial_width(data.width);
@@ -408,7 +408,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
      * passes a JS array into WASM (set_fir_taps, xor_recover_batch, AudioCrypto.decrypt_frame)
      * routes through __wbindgen_malloc, which may call memory.grow(). A grow() DETACHES the
      * previous ArrayBuffer (its byteLength becomes 0) and installs a new one. Any view created
-     * against the old buffer — and any *.buffer reference cached from it — is then dead, so the
+     * against the old buffer â€” and any *.buffer reference cached from it â€” is then dead, so the
      * next `new Float32Array(oldBuffer, ptr, len)` or ring access throws and the worklet is torn
      * down to ScriptProcessor.
      *
@@ -420,7 +420,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     refreshRingViews(force) {
         if (!this.useDspKernel && !force) return false;
         if (!this.dspKernel || !this.dspMemory) return false;
-        const buffer = this.dspMemory.buffer; // live buffer — do not cache across calls
+        const buffer = this.dspMemory.buffer; // live buffer â€” do not cache across calls
         const ptrL = this.dspKernel.get_ring_l_ptr();
         const ptrR = this.dspKernel.get_ring_r_ptr();
         const stale = force
@@ -450,7 +450,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             if (this.useDspKernel && typeof DspKernel !== 'undefined' && this.dspMemory) {
                 try {
                     this.dspKernel = new DspKernel(this.BUFFER_SIZE);
-                    // New kernel → new ring allocation and possibly a memory.grow(); force a rebuild.
+                    // New kernel â†’ new ring allocation and possibly a memory.grow(); force a rebuild.
                     this.refreshRingViews(true);
                 } catch (e) { }
             }
@@ -665,7 +665,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             // In dsp-kernel mode, refresh ring views ONCE before any ring read this block. This
             // covers the DoP bit-perfect branch (reads this.ringL directly), the WASM batch path,
             // and guards against a buffer detached by a malloc/grow() earlier this quantum (E2EE
-            // decrypt, FEC XOR, FIR taps). Without this, a detached view reads undefined → NaN.
+            // decrypt, FEC XOR, FIR taps). Without this, a detached view reads undefined â†’ NaN.
             if (this.useDspKernel && this.dspKernel && this.dspMemory) {
                 this.refreshRingViews(false);
                 // If the views are still dead after a refresh attempt (detached buffer that we
@@ -681,45 +681,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             // Negative offset means we drain the buffer tighter (advance audio).
             const syncOffsetSamples = ((this.roomSyncOffsetMs || 0) / 1000.0) * this.sampleRateVal;
             const effectiveTarget = this.TARGET_HEADROOM + syncOffsetSamples;
-
-            // Proportional-Integral (PI) clock drift tracking with Quartz Phase Lock & Anti-Windup
-            let driftError = this.smoothedCount - effectiveTarget;
-            if (this.ptpTransitMs > 0) {
-                // Precision PTP Phase Synchronization across multi-receiver setups
-                const ptpTargetSamples = (this.ptpTransitMs / 1000.0) * this.sampleRateVal;
-                const ptpPhaseOffset = (this.smoothedCount - ptpTargetSamples) * 0.05;
-                driftError += ptpPhaseOffset;
-            }
-            const deadband = (this.profile === 'instant' || this.profile === 'zero') ? Math.max(6 * this.scale, Math.round(this.TARGET_HEADROOM * 0.08))
-                : (this.profile === 'esports' || this.profile === 'ultra-fast') ? Math.max(12 * this.scale, Math.round(this.TARGET_HEADROOM * 0.08))
-                    : (this.profile === 'bluetooth' || this.profile === 'max') ? 720 * this.scale : Math.max(24 * this.scale, Math.round(this.TARGET_HEADROOM * 0.10));
-
-            if (Math.abs(driftError) < deadband) {
-                driftError = 0; // Inside dead-band: zero out active drift error
-                this.driftIntegral *= 0.995; // Gently relax integral offset toward absolute 0 zero-drift lock
-            } else if (this.count > 0 && Math.abs(driftError) < this.TARGET_HEADROOM * 0.6) {
-                // Integral Anti-Windup: only accumulate when stream is stable and inside normal operating range
-                this.driftIntegral += driftError * 0.0000003;
-                this.driftIntegral = Math.max(-0.0008, Math.min(0.0008, this.driftIntegral));
-            }
-
-            const pGain = (this.profile === 'instant' || this.profile === 'zero') ? 0.000018
-                : (this.profile === 'esports' || this.profile === 'ultra-fast') ? 0.000012
-                    : 0.000006;
-            this.readStep = 1.0 + driftError * pGain + this.driftIntegral;
-            // Clamp max drift compensation during normal operation to ±800 PPM (`0.9992` to `1.0008`) for 100% inaudible pitch variation
-            this.readStep = Math.max(0.9992, Math.min(1.0008, this.readStep));
-
-            // Quartz Phase Lock: When drift is nominal, snap readIdxFloat to integer for exact 1:1 bit-perfect pass-through and 0% CPU math
-            if (driftError === 0 && Math.abs(this.driftIntegral) < 0.00004) {
-                this.readStep = 1.0;
-                const distToRound = Math.abs(this.readIdxFloat - Math.round(this.readIdxFloat));
-                if (distToRound < 0.08) {
-                    this.readIdxFloat = Math.round(this.readIdxFloat);
-                }
-            }
-            this.activeDriftPpm = Math.round((this.readStep - 1.0) * 1000000);
-
+            const effectiveTarget = this.TARGET_HEADROOM + syncOffsetSamples;
+            
             if (this.dopEnabled) {
                 // DSD over PCM (DoP) strict bit-perfect pass-through.
                 // Absolutely NO interpolation, NO volume scaling, NO True Peak limiters.
@@ -735,21 +698,16 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 this.prevSampleL = this.lastSampleL; this.lastSampleL = output[0][frameCount - 1];
                 this.prevSampleR = this.lastSampleR; this.lastSampleR = output.length > 1 ? output[1][frameCount - 1] : this.lastSampleL;
                 return true; // Bypass all DSP stages entirely
-            } else if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                // Ring views were refreshed at block entry (covers any malloc/grow earlier this
-                // quantum). process_batch_playback() itself mallocs its output buffers, but the
-                // per-sample post-processing below reads only outL/outR (JS arrays), never the
-                // ring views, so no further refresh is needed here.
+            } else if (this.useDspKernel && this.dspKernel && this.dspMemory && typeof this.dspKernel.process_batch_playback_pll === 'function') {
                 const hasStereoOutput = output.length > 1;
                 this.dspKernel.set_read_idx(this.readIdxFloat);
-                // FIX(C4): process_batch_playback returns the NEW readIdxFloat (a Wasm f64
-                // returned as a JS number). The dsp-kernel.js wrapper now returns `count >>> 0`
-                // (frame count), NOT the new index. The Wasm function returns frames written;
-                // JS advances readIdxFloat by frameCount * readStep, consistent with legacy path.
-                const framesWritten = this.dspKernel.process_batch_playback(
-                    outL, outR, frameCount, this.readStep, this.profile === 'studio'
+                
+                this.readStep = this.dspKernel.process_batch_playback_pll(
+                    outL, outR, frameCount, this.smoothedCount, effectiveTarget, this.profile === 'studio'
                 );
-                this.readIdxFloat += framesWritten * this.readStep;
+                
+                this.readIdxFloat += frameCount * this.readStep;
+                if (this.readIdxFloat >= this.BUFFER_SIZE) this.readIdxFloat -= this.BUFFER_SIZE;
                 if (this.readIdxFloat >= this.BUFFER_SIZE) this.readIdxFloat -= this.BUFFER_SIZE;
                 for (let i = 0; i < frameCount; i++) {
                     // Apply output gain trim BEFORE limiting (matches the legacy fallback path
@@ -759,7 +717,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     const rawR = hasStereoOutput ? outR[i] * gain : rawL;
 
                     // 4x Oversampling True-Peak (ISP) Detection & Lookahead Limiter.
-                    // process_batch_playback() in the Rust kernel never applies a limiter —
+                    // process_batch_playback() in the Rust kernel never applies a limiter â€”
                     // process_true_peak_and_limiter() only runs inside process_batch_capture()
                     // on the broadcast side. Without this, inter-sample overshoot from the
                     // Lagrange/sinc interpolation (or already-hot source material near 0 dBFS)
@@ -827,7 +785,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             if (this.profile === 'auto' || this.profile === 'auto-max' || this.profile === 'bluetooth') {
                 this.stableFrames = 0;
                 const ceiling = this.profile === 'bluetooth' ? 14400 * this.scale : 720 * this.scale;
-                // Grow 1.33ms per underrun (was 2ms) — still climbs fast enough to stop repeated
+                // Grow 1.33ms per underrun (was 2ms) â€” still climbs fast enough to stop repeated
                 // dropouts, but overshoots less so the faster drain above can recover latency sooner.
                 this.TARGET_HEADROOM = Math.min(ceiling, Math.max(this.TARGET_HEADROOM + 64 * this.scale, 240 * this.scale));
             }
@@ -867,7 +825,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 bufferMs: Math.round(bufMs),
                 targetMs: Math.round(targMs),
                 underruns: this.underrunCount,
-                // FIX(L2): field was named 'realigns' but contained PPM drift — corrected name.
+                // FIX(L2): field was named 'realigns' but contained PPM drift â€” corrected name.
                 driftPpm: this.activeDriftPpm,
                 droppedPackets: this.droppedPacketsCount,
                 receivedPackets: this.receivedPacketsCount,
@@ -920,7 +878,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         if (!ab || ab.byteLength < offset) return;
         // In dsp-kernel mode this.ringL/ringR are Float32Array views over WASM linear memory.
         // This runs immediately after xor_recover_batch()/decrypt_frame() in the FEC path, both
-        // of which malloc and may have grown (detached) the buffer — so always refresh here.
+        // of which malloc and may have grown (detached) the buffer â€” so always refresh here.
         if (this.useDspKernel && this.dspKernel && this.dspMemory) {
             this.refreshRingViews(false);
         }
@@ -1109,7 +1067,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             this.lastPacketFrames = item.frameCount;
             this.writePayloadToRing(item.ab, hLen, item.formatTag, item.frameCount);
             // FIX(M3): lastPrimaryPayload was set here but never read anywhere in the file
-            // — it generated a fresh Uint8Array copy for every FEC packet at audio rate with
+            // â€” it generated a fresh Uint8Array copy for every FEC packet at audio rate with
             // zero benefit. Removed to eliminate GC pressure.
             if (item.originTimeMs && item.originTimeMs > 0) {
                 const nowNetworkMs = (typeof performance !== 'undefined' && performance.timeOrigin) ? (performance.timeOrigin + performance.now()) : Date.now();
