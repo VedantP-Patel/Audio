@@ -67,6 +67,27 @@ export class AsrcPllEngine {
     set_ppm_offset(ppm) {
         wasm.asrcpllengine_set_ppm_offset(this.__wbg_ptr, ppm);
     }
+    /**
+     * Set base resampling ratio (e.g., input 48000.0, output 44100.0)
+     * @param {number} input_rate
+     * @param {number} output_rate
+     */
+    set_ratio(input_rate, output_rate) {
+        wasm.asrcpllengine_set_ratio(this.__wbg_ptr, input_rate, output_rate);
+    }
+    /**
+     * @returns {number}
+     */
+    get in_rate() {
+        const ret = wasm.__wbg_get_asrcpllengine_in_rate(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {number} arg0
+     */
+    set in_rate(arg0) {
+        wasm.__wbg_set_asrcpllengine_in_rate(this.__wbg_ptr, arg0);
+    }
 }
 if (Symbol.dispose) AsrcPllEngine.prototype[Symbol.dispose] = AsrcPllEngine.prototype.free;
 

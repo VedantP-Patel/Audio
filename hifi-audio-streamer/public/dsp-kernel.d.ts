@@ -25,6 +25,11 @@ export class AsrcPllEngine {
      * Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
      */
     set_ppm_offset(ppm: number): void;
+    /**
+     * Set base resampling ratio (e.g., input 48000.0, output 44100.0)
+     */
+    set_ratio(input_rate: number, output_rate: number): void;
+    in_rate: number;
 }
 
 export class AudioCrypto {
@@ -290,10 +295,12 @@ export interface InitOutput {
     readonly __wbg_dspworkerorchestrator_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
     readonly __wbg_ecdhkeypair_free: (a: number, b: number) => void;
+    readonly __wbg_get_asrcpllengine_in_rate: (a: number) => number;
     readonly __wbg_get_stereosample_l: (a: number) => number;
     readonly __wbg_get_stereosample_r: (a: number) => number;
     readonly __wbg_hrtfbinauralengine_free: (a: number, b: number) => void;
     readonly __wbg_roomcorrectionfilter_free: (a: number, b: number) => void;
+    readonly __wbg_set_asrcpllengine_in_rate: (a: number, b: number) => void;
     readonly __wbg_set_stereosample_l: (a: number, b: number) => void;
     readonly __wbg_set_stereosample_r: (a: number, b: number) => void;
     readonly __wbg_spectraldenoiser_free: (a: number, b: number) => void;
@@ -304,6 +311,7 @@ export interface InitOutput {
     readonly asrcpllengine_new: (a: number) => number;
     readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: any) => number;
     readonly asrcpllengine_set_ppm_offset: (a: number, b: number) => void;
+    readonly asrcpllengine_set_ratio: (a: number, b: number, c: number) => void;
     readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
     readonly audiocrypto_from_key: (a: number, b: number) => number;

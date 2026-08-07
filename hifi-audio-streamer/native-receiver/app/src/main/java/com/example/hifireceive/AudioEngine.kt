@@ -126,20 +126,24 @@ class AudioEngine {
     }
 
     fun getStreamSampleRate(): Int {
-        if (engineHandle == 0L) return 0
-        return getStreamSampleRateNative(engineHandle)
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed || engineHandle == 0L) return 0
+            return getStreamSampleRateNative(engineHandle)
+        }
     }
 
     fun getStreamBitDepth(): String {
-        if (engineHandle == 0L) return "Unknown"
-        val tag = getStreamBitDepthNative(engineHandle)
-        return when (tag) {
-            0 -> "16-Bit PCM"
-            2 -> "32-Bit PCM"
-            3 -> "64-Bit Float"
-            4 -> "24-Bit PCM"
-            1 -> "32-Bit Float"
-            else -> "Waiting for stream..."
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed || engineHandle == 0L) return "Unknown"
+            val tag = getStreamBitDepthNative(engineHandle)
+            return when (tag) {
+                0 -> "16-Bit PCM"
+                2 -> "32-Bit PCM"
+                3 -> "64-Bit Float"
+                4 -> "24-Bit PCM"
+                1 -> "32-Bit Float"
+                else -> "Waiting for stream..."
+            }
         }
     }
 

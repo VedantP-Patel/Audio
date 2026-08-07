@@ -1,4 +1,4 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import './worklet-polyfills.js';
 import { initSync, DspKernel, EbuR128LoudnessMeter, HrtfBinauralEngine, RoomCorrectionFilter, AudioCrypto } from './dsp-kernel.js';
 import { PathCoordinator } from './path_coordinator.js';
@@ -680,7 +680,6 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             // Positive offset means we accumulate MORE samples (delay audio).
             // Negative offset means we drain the buffer tighter (advance audio).
             const syncOffsetSamples = ((this.roomSyncOffsetMs || 0) / 1000.0) * this.sampleRateVal;
-            const effectiveTarget = this.TARGET_HEADROOM + syncOffsetSamples;
             const effectiveTarget = this.TARGET_HEADROOM + syncOffsetSamples;
             
             if (this.dopEnabled) {

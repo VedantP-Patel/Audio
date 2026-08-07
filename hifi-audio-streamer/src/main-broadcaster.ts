@@ -72,7 +72,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {
-            if (isStreaming) socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
+            if (isStreaming) socket.emit('join-broadcaster', { pin: activeRoomPin || document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
         });
 
         socket.on('broadcaster-registered', (data) => {
@@ -92,7 +92,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         socket.on('room-expired', (data) => {
             if (isStreaming) {
                 console.warn(`Room PIN ${data ? data.pin || '' : ''} expired after 10 minutes of inactivity. Re-registering room...`);
-                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
+                socket.emit('join-broadcaster', { pin: activeRoomPin || document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
             }
         });
 
@@ -948,7 +948,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 // Unconditionally register; server will sync current active receivers via 'viewer-joined'
                 if (socket.disconnected) socket.connect();
                 console.log('Connecting signaling socket...');
-                socket.emit('join-broadcaster', { pin: document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
+                socket.emit('join-broadcaster', { pin: activeRoomPin || document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
                 for (const viewerId of listenerRegistry.keys()) {
                     setupPeerForViewer(viewerId);
                 }

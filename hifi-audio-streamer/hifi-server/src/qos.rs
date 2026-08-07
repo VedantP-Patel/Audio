@@ -6,7 +6,7 @@ use crate::config::DSCP_VOICE_QOS;
 
 pub async fn setup_udp_multicast() -> Result<UdpSocket, Box<dyn std::error::Error>> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    socket.set_nonblocking(true)?;
+    socket.set_nonblocking(false)?;
     // M3 FIX: set_reuse_address(true) fails on Windows with WSAENOPROTOOPT for UDP/DGRAM
     // sockets on some OS versions/configurations. The TCP socket in main.rs already guards
     // this with #[cfg(not(target_os = "windows"))]; apply the same guard here.

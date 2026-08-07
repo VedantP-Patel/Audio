@@ -1,4 +1,4 @@
-﻿#![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(target_arch = "wasm32", no_std)]
 
 extern crate alloc;
 use alloc::vec;
@@ -105,7 +105,7 @@ impl DspKernel {
             fir_idx: 0,
             fir_enabled: false,
         };
-        kernel.init_sinc_table(64, 128);
+        kernel.init_sinc_table(32, 64);
         kernel.init_true_peak_table();
         
         // Setup default transparent FIR (impulse at center)
@@ -135,7 +135,7 @@ impl DspKernel {
                     let pi_x = core::f32::consts::PI * x;
                     let sinc = pi_x.sin() / pi_x;
                     // Hann window over the tap span.
-                    let n = (x + half) / (TP_TAPS as f32);
+                    let n = (t as f32) / (TP_TAPS as f32 - 1.0);
                     let window = 0.5 - 0.5 * (2.0 * core::f32::consts::PI * n).cos();
                     sinc * window
                 };
@@ -169,7 +169,7 @@ impl DspKernel {
                     let pi_x = core::f32::consts::PI * x;
                     let sinc = pi_x.sin() / pi_x;
                     // 4-term Blackman-Harris Window
-                    let n = (x + half_taps) / (taps as f32);
+                    let n = (t as f32) / (taps as f32 - 1.0);
                     let window = 0.35875 
                         - 0.48829 * (2.0 * core::f32::consts::PI * n).cos() 
                         + 0.14128 * (4.0 * core::f32::consts::PI * n).cos() 
@@ -312,9 +312,9 @@ impl DspKernel {
     #[inline(always)]
     fn interpolate_polyphase_sinc(&self, t: f32, idx_int: usize) -> (f32, f32) {
         let mask = self.capacity - 1;
-        let phase = ((t.max(0.0) * 128.0) as usize) & 127;
-        let taps = 64usize;
-        let half_taps = 32usize;
+        let phase = ((t.max(0.0) * 64.0) as usize) & 63;
+        let taps = 32usize;
+        let half_taps = 16usize;
         let table_offset = phase * taps;
 
         // Base index of the first tap in the ring buffer.
@@ -555,10 +555,6 @@ impl DspKernel {
         
         if active_drift == 0.0 && self.ppm_estimate.abs() < 0.00004 {
             read_step = 1.0;
-            let dist = (self.read_idx - self.read_idx.round()).abs();
-            if dist < 0.08 {
-                self.read_idx = self.read_idx.round();
-            }
         }
 
         self.process_batch_playback(out_l, out_r, frames, read_step, use_sinc);

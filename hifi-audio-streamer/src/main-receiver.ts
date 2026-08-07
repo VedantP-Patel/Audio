@@ -160,7 +160,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
             });
 
             navigator.serviceWorker.addEventListener('controllerchange', () => {
-                if (window.isReceiving) {
+                if (isReceiving) {
                     console.warn('App updated. Reload the page after listening to apply changes.');
                 } else {
                     window.location.reload();

@@ -377,7 +377,7 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
             }
             Message::Text(text) => {
                 if text == "2" {
-                    let _ = client_tx.send(vec![Message::Text("3".into())]).await;
+                    let _ = client_tx.try_send(vec![Message::Text("3".into())]);
                     continue;
                 }
 
@@ -563,8 +563,8 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 if let Some(room) = r_guard.get(&pin) {
                                     info!("[DEBUG] Found room exactly matching pin");
                                     Some(room.broadcaster_id.clone())
-                                } else if r_guard.len() == 1 {
-                                    info!("[DEBUG] Auto-joining the only room");
+                                } else if pin.is_empty() && r_guard.len() == 1 {
+                                    info!("[DEBUG] Auto-joining the only room (empty pin provided)");
                                     if let Some((actual_pin, room)) = r_guard.iter().next() {
                                         pin = actual_pin.clone();
                                         Some(room.broadcaster_id.clone())

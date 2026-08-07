@@ -363,6 +363,10 @@ impl AudioRingBuffer {
                     break;
                 }
             }
+            if let Some((chunk, idx)) = guard.as_ref() {
+                let remaining = (chunk.len() - idx) / 2;
+                self.buffered_frames.fetch_sub(remaining, Ordering::Relaxed);
+            }
             *guard = None; // Reset the current partial chunk
         }
 

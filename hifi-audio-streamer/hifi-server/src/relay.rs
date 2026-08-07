@@ -7,14 +7,14 @@ use crate::config::{CHUNK_HEADER, CHUNK_HEADER_TARGETED};
 // uncalled after future refactors. Either wire them into signaling.rs or delete them.
 pub fn create_broadcast_chunk_messages(data: Bytes) -> Vec<Message> {
     vec![
-        Message::Text(CHUNK_HEADER.into()),
+        Message::Text("__BCAST_CHUNK__".into()),
         Message::Binary(data),
     ]
 }
 
 pub fn create_targeted_chunk_messages(data: Bytes) -> Vec<Message> {
     vec![
-        Message::Text(CHUNK_HEADER_TARGETED.into()),
+        Message::Text("__BCAST_CHUNK__".into()),
         Message::Binary(data),
     ]
 }

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
-pub const ASRC_PHASES: usize = 128;
+pub const ASRC_PHASES: usize = 64;
 pub const ASRC_TAPS: usize = 32;
 
 /// Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
@@ -28,6 +28,8 @@ pub struct AsrcPllEngine {
     history_r: Vec<f32>,
     history_pos: usize,
     poly_table: Vec<f32>,
+    pub in_rate: f32,
+    is_1_to_1: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -43,6 +45,8 @@ impl AsrcPllEngine {
             history_r: vec![0.0; ASRC_TAPS * 2],
             history_pos: 0,
             poly_table: vec![0.0; ASRC_PHASES * ASRC_TAPS],
+            in_rate: 48000.0,
+            is_1_to_1: false,
         };
         engine.init_sinc_table();
         engine
@@ -85,7 +89,14 @@ impl AsrcPllEngine {
         // Clamp PPM to ±500 PPM for safety
         let clamped = if ppm > 500.0 { 500.0 } else if ppm < -500.0 { -500.0 } else { ppm };
         self.ppm_offset = clamped;
-        self.phase_increment = 1.0 + (clamped as f64) * 1e-6;
+        self.phase_increment = (self.in_rate as f64) / (self.sample_rate as f64) * (1.0 + (clamped as f64) * 1e-6);
+    }
+
+    /// Set base resampling ratio (e.g., input 48000.0, output 44100.0)
+    pub fn set_ratio(&mut self, input_rate: f32, output_rate: f32) {
+        self.in_rate = input_rate;
+        self.phase_increment = (input_rate as f64) / (output_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
+        self.is_1_to_1 = (input_rate - output_rate).abs() < 1.0;
     }
 
     /// Get current active PPM drift compensation offset.
