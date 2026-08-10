@@ -5,7 +5,6 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jlong, jint, jfloat, jboolean};
 use oboe::{AudioStream, AudioStreamBuilder, PerformanceMode, SharingMode, AudioOutputCallback, DataCallbackResult, Stereo, AudioOutputStream, AudioStreamBase, AudioStreamSafe};
-use hifi_core::asrc;
 use hifi_core::dsp::*;
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, AtomicU64, AtomicU8, Ordering};
@@ -38,13 +37,9 @@ struct EngineContext {
 struct MyAudioCallback {
     ring: Arc<AudioRingBuffer>,
     dsp: DspEngine,
-    // C6 FIX: Read hot-path volume atomically without locking the DSP mutex
     pending_params: Arc<PendingDspParams>,
     visualizer_data: Arc<AtomicU32>,
-    asrc: Option<asrc::AsrcPllEngine>,
-    smoothed_buffered_frames: f32,
-    sigma_jitter_frames: f32,
-    current_chunk: Option<(Vec<f64>, usize)>,
+    current_chunk: Option<(Vec<f64>, u64, usize)>,
 }
 
 impl AudioOutputCallback for MyAudioCallback {
@@ -52,82 +47,36 @@ impl AudioOutputCallback for MyAudioCallback {
 
     fn on_audio_ready(
         &mut self,
-        stream: &mut dyn oboe::AudioOutputStreamSafe,
+        _stream: &mut dyn oboe::AudioOutputStreamSafe,
         audio_data: &mut [(f32, f32)],
     ) -> DataCallbackResult {
-        let stream_rate = self.ring.stream_sample_rate.load(Ordering::Relaxed) as f32;
-        let in_rate = if stream_rate > 0.0 { stream_rate } else { 48000.0 };
-        let out_rate = stream.get_sample_rate() as f32;
+        let new_vol = self.pending_params.get_volume();
+        self.dsp.set_target_volume(new_vol);
 
-        if self.asrc.is_none() {
-            let mut asrc_engine = asrc::AsrcPllEngine::new(out_rate);
-            asrc_engine.set_ratio(in_rate, out_rate);
-            self.asrc = Some(asrc_engine);
-        } else {
-            let asrc_engine = self.asrc.as_mut().unwrap();
-            if (asrc_engine.in_rate - in_rate).abs() > 1.0 {
-                asrc_engine.set_ratio(in_rate, out_rate);
-            }
+        let update = self.pending_params.take_pending_update();
+        self.dsp.set_eq_enabled(update.eq_enabled);
+        if let Some(gains) = update.gains {
+            self.dsp.set_eq_gains(&gains);
+        }
+        self.dsp.set_spatializer_enabled(update.spatializer_enabled);
+        self.dsp.set_normalizer_enabled(update.normalizer_enabled);
+
+        let mut max_amp: f32 = 0.0;
+        
+        for frame in audio_data.iter_mut() {
+            let (l_f64, r_f64) = self.ring.pop_stereo(&mut self.current_chunk);
+            let (proc_l, proc_r) = self.dsp.process_64bit(l_f64, r_f64);
+            
+            frame.0 = proc_l as f32;
+            frame.1 = proc_r as f32;
+
+            let amp = frame.0.abs().max(frame.1.abs());
+            if amp > max_amp { max_amp = amp; }
         }
 
-        // --- PLL Drift Synchronization ---
-        // Dynamically adjust playback speed (PPM) to lock the buffer exactly to the target latency,
-        // eliminating hardware clock drift between the PC and Android device.
-        {
-            let asrc_engine = self.asrc.as_mut().unwrap();
-            let raw_buffered = self.ring.buffered_frames.load(Ordering::Relaxed) as f32;
-            
-            // Jitter estimation (absolute deviation from smoothed average)
-            let diff = (raw_buffered - self.smoothed_buffered_frames).abs();
-            self.sigma_jitter_frames += (diff - self.sigma_jitter_frames) * 0.01;
-            
-            // EMA smoothing: filter out massive TCP delivery bursts by using an ultra-slow filter
-            // 0.0001 means it takes several seconds to adapt, ignoring 100ms TCP spikes completely.
-            self.smoothed_buffered_frames += (raw_buffered - self.smoothed_buffered_frames) * 0.0001;
-            
-            let target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
-            let error = self.smoothed_buffered_frames - target;
-            
-            // ASRC PLL proportional gain: ultra-low (0.01) to only correct hardware drift.
-            // This prevents audible pitch wobble ("poor sound quality") when TCP bursts arrive.
-            let ppm = error * 0.01;
-            let clamped_ppm = ppm.clamp(-500.0, 500.0);
-            asrc_engine.set_ppm_offset(clamped_ppm);
-        }
-
-        {
-            let new_vol = self.pending_params.get_volume();
-            self.dsp.set_target_volume(new_vol);
-
-            let update = self.pending_params.take_pending_update();
-            self.dsp.set_eq_enabled(update.eq_enabled);
-            if let Some(gains) = update.gains {
-                self.dsp.set_eq_gains(&gains);
-            }
-            self.dsp.set_spatializer_enabled(update.spatializer_enabled);
-            self.dsp.set_normalizer_enabled(update.normalizer_enabled);
-
-            let mut max_amp: f32 = 0.0;
-            let asrc_engine = self.asrc.as_mut().unwrap();
-            
-            for frame in audio_data.iter_mut() {
-                let (l_f64, r_f64) = asrc_engine.process_sample(|| {
-                    self.ring.pop_stereo(&mut self.current_chunk)
-                });
-                
-                let (proc_l, proc_r) = self.dsp.process_64bit(l_f64, r_f64);
-                
-                frame.0 = proc_l as f32;
-                frame.1 = proc_r as f32;
-
-                let amp = frame.0.abs().max(frame.1.abs());
-                if amp > max_amp { max_amp = amp; }
-            }
-
-            let prev = f32::from_bits(self.visualizer_data.load(Ordering::Relaxed));
-            let new_val = if max_amp > prev { max_amp } else { prev * 0.9 };
-            self.visualizer_data.store(new_val.to_bits(), Ordering::Relaxed);
-        }
+        let prev = f32::from_bits(self.visualizer_data.load(Ordering::Relaxed));
+        let new_val = if max_amp > prev { max_amp } else { prev * 0.9 };
+        self.visualizer_data.store(new_val.to_bits(), Ordering::Relaxed);
 
         DataCallbackResult::Continue
     }
@@ -154,7 +103,7 @@ impl AudioFormat {
     }
 }
 
-fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer) {
+fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer, pts: u64) {
     let mut decoded: Vec<f64> = ring.get_free_chunk(payload.len() / 4 * 2);
 
     match format {
@@ -193,7 +142,7 @@ fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer) 
     }
 
     if !decoded.is_empty() {
-        ring.push_chunk(decoded);
+        ring.push_chunk(decoded, pts);
     } else {
         let _ = ring.free_pool.push(decoded);
     }
@@ -232,11 +181,12 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
         _             => full_payload.len(),
     };
     let primary = &full_payload[..payload_bytes];
+    
+    // Extract PTS (Presentation Timestamp)
+    let pts = u64::from_le_bytes(packet[8..16].try_into().unwrap());
 
-    // With TCP, packets are guaranteed in-order and lossless. We no longer need FEC parity
-    // or out-of-order sequence rejection! We just decode and push.
     ring.last_seq.store(seq, Ordering::Relaxed);
-    decode_and_push(primary, format, ring);
+    decode_and_push(primary, format, ring, pts);
 }
 
 fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
@@ -352,6 +302,37 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     conn_state_clone.store(3, Ordering::Relaxed); // Connected
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                     let _ = stream.set_nodelay(true); // Disable Nagle's algorithm for low latency
+                    
+                    // Phase 1 (Clock Sync): Spawn PTP-Lite UDP Client
+                    let target_ip_for_ptp = addr.ip().to_string();
+                    let ring_ptp = ring_clone.clone();
+                    let is_running_ptp = is_running_clone.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                            let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                            while is_running_ptp.load(Ordering::Relaxed) {
+                                let t1 = hifi_core::dsp::get_time_us();
+                                let server_addr = format!("{}:41235", target_ip_for_ptp);
+                                if socket.send_to(&t1.to_le_bytes(), &server_addr).is_ok() {
+                                    let mut buf = [0u8; 24];
+                                    if let Ok(24) = socket.recv(&mut buf) {
+                                        let t4 = hifi_core::dsp::get_time_us();
+                                        let t2 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                                        let t3 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+                                        
+                                        // Calculate clock offset
+                                        let offset = ((t2 as i64 - t1 as i64) + (t3 as i64 - t4 as i64)) / 2;
+                                        
+                                        // Smooth with EMA
+                                        let current_offset = ring_ptp.clock_offset.load(Ordering::Relaxed);
+                                        let new_offset = if current_offset == 0 { offset } else { current_offset + (offset - current_offset) / 10 };
+                                        ring_ptp.clock_offset.store(new_offset, Ordering::Relaxed);
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            }
+                        }
+                    });
 
                     let mut len_buf = [0u8; 4];
                     while is_running_clone.load(Ordering::Relaxed) {
@@ -429,9 +410,6 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
         dsp: DspEngine::new(48000.0),
         pending_params: Arc::clone(&pending_params),
         visualizer_data: Arc::clone(&visualizer_data),
-        asrc: None,
-        smoothed_buffered_frames: 2880.0,
-        sigma_jitter_frames: 0.0,
         current_chunk: None,
     };
 

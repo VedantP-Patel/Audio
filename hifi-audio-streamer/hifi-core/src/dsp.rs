@@ -1,5 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, AtomicI64, Ordering};
 
+static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn get_time_us() -> u64 {
+    EPOCH.get_or_init(|| std::time::Instant::now()).elapsed().as_micros() as u64
+}
 
 const EQ_BAND_FREQS: [f64; 10] = [
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
@@ -242,20 +247,13 @@ impl LoudnessNormalizer {
 // Each element in the ArrayQueue is an Arc so the push is one pointer copy.
 pub struct AudioRingBuffer {
     pub free_pool: crossbeam_queue::ArrayQueue<Vec<f64>>,
-    pub queue: crossbeam_queue::ArrayQueue<Vec<f64>>,
+    pub queue: crossbeam_queue::ArrayQueue<(Vec<f64>, u64)>, // u64 is PTS
     pub jitter_level: AtomicUsize,
     pub packets_recv: AtomicUsize,
     pub dropped_frames: AtomicUsize,
     pub is_dsd_active: AtomicBool,
-    pub min_buffer_frames: AtomicUsize,
-    pub is_buffering: AtomicBool,
-    pub buffered_frames: AtomicUsize,
-    pub pi_integral_bits: AtomicU64,
-    pub stable_frames: AtomicUsize,
-    pub last_l: AtomicU64,
-    pub last_r: AtomicU64,
-    pub last_seq: AtomicU32,
-    pub fec_recovered: AtomicUsize,
+    pub clock_offset: AtomicI64,      // Difference between local time and broadcaster time
+    pub target_latency_us: AtomicU64, // E.g., 500_000 for Hi-Fi, 30_000 for Esports
     pub stream_sample_rate: AtomicU32,
     pub stream_bit_depth: AtomicU8,
 }
@@ -274,17 +272,10 @@ impl AudioRingBuffer {
             packets_recv: AtomicUsize::new(0),
             dropped_frames: AtomicUsize::new(0),
             is_dsd_active: AtomicBool::new(false),
-            min_buffer_frames: AtomicUsize::new(960), // Start with 20ms buffer target
-            is_buffering: AtomicBool::new(true),
-            buffered_frames: AtomicUsize::new(0),
-            pi_integral_bits: AtomicU64::new(0f64.to_bits()),
-            stable_frames: AtomicUsize::new(0),
-            last_l: AtomicU64::new(0f64.to_bits()),
-            last_r: AtomicU64::new(0f64.to_bits()),
-            last_seq: AtomicU32::new(0),
-            fec_recovered: AtomicUsize::new(0),
+            clock_offset: AtomicI64::new(0),
+            target_latency_us: AtomicU64::new(500_000), // Default Hi-Fi
             stream_sample_rate: AtomicU32::new(48000),
-            stream_bit_depth: AtomicU8::new(1), // Default to f32 (flag 1)
+            stream_bit_depth: AtomicU8::new(1),
         }
     }
 
@@ -304,86 +295,61 @@ impl AudioRingBuffer {
     /// Push a full decoded stereo chunk (interleaved f64 L/R pairs) into the queue.
     /// OPT-5: On overflow, pop the OLDEST chunk (instead of dropping the NEWEST),
     /// so time ordering is preserved and we minimise phase discontinuities.
-    pub fn push_chunk(&self, chunk: Vec<f64>) {
-        let frames = chunk.len() / 2;
-        if let Err(rejected) = self.queue.push(chunk) {
-            // Queue full — evict oldest to keep newest data
-            if let Some(evicted) = self.queue.pop() {
-                self.buffered_frames.fetch_sub(evicted.len() / 2, Ordering::Relaxed);
+    pub fn push_chunk(&self, chunk: Vec<f64>, pts: u64) {
+        if let Err(rejected) = self.queue.push((chunk, pts)) {
+            // Queue full — evict oldest
+            if let Some((evicted, _)) = self.queue.pop() {
                 let _ = self.free_pool.push(evicted);
             }
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             let _ = self.queue.push(rejected);
-        } else {
-            self.buffered_frames.fetch_add(frames, Ordering::Relaxed);
         }
         self.jitter_level.store(self.queue.len(), Ordering::Release);
-        
-        // Unblock buffering if we reached the min threshold
-        if self.is_buffering.load(Ordering::Acquire) {
-            if self.buffered_frames.load(Ordering::Relaxed) >= self.min_buffer_frames.load(Ordering::Relaxed) {
-                self.is_buffering.store(false, Ordering::Release);
-            }
-        }
     }
 
-    /// Backward-compat helper used by the Oboe callback to pop one stereo frame.
-    /// Drains the current chunk cursor; fetches next chunk when exhausted.
-    /// OPT-3: Adaptive PI jitter controller adjusts the minimum fill threshold.
-
-    /// Pulls a stereo frame using the caller's locally stored chunk to avoid locking per sample.
-    pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
-        // With TCP transport, we completely disable the hard latency clamp.
-        // Dropping chunks causes severe audio spikes. Instead, we let the ASRC PLL
-        // slowly eat away the latency (which prevents pitch wobble and popping).
-        if self.is_buffering.load(Ordering::Acquire) {
-            // Return silence on underrun — not the last sample. Returning the last decoded sample
-            // creates a "stuck sample" artifact (click/pop) when silence follows a loud transient.
-            return (0.0, 0.0);
-        }
-
-        // --- OPT-3: PI controller for adaptive jitter ---
-        let min = self.min_buffer_frames.load(Ordering::Relaxed);
-        let frames_left = self.buffered_frames.load(Ordering::Relaxed);
-
-
-
-        // Shrink aggressively: 480 frames (10ms) per 300ms stability window (14400 frames).
-        // This recovers latency much faster (33ms/sec) than the old 5ms/sec logic.
-        let stable = self.stable_frames.fetch_add(1, Ordering::Relaxed);
-        if stable > 14400 && min > 960 {
-            self.min_buffer_frames.store(min.saturating_sub(480).max(960), Ordering::Relaxed);
-            self.stable_frames.store(0, Ordering::Relaxed);
-        }
-
+    pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, u64, usize)>) -> (f64, f64) {
         loop {
-            if let Some((ref chunk, ref mut cursor)) = *guard {
+            // If we don't have a chunk, try to pop one
+            if guard.is_none() {
+                if let Some((next, pts)) = self.queue.pop() {
+                    self.jitter_level.store(self.queue.len(), Ordering::Release);
+                    *guard = Some((next, pts, 0));
+                } else {
+                    return (0.0, 0.0); // Underrun, wait for data
+                }
+            }
+            
+            // We have a chunk in guard
+            if let Some((ref chunk, pts, ref mut cursor)) = *guard {
+                if *cursor == 0 {
+                    let local_time = get_time_us() as i64;
+                    let offset = self.clock_offset.load(Ordering::Relaxed);
+                    let synced_time = local_time - offset; // local_time mapped to broadcaster's timeline
+                    
+                    let time_diff_us = (pts as i64) - synced_time;
+                    
+                    // If the packet is more than 2ms in the future, wait for it (play silence)
+                    if time_diff_us > 2000 {
+                        return (0.0, 0.0);
+                    }
+                    
+                    // Removed the < -20_000 chunk dropping logic! 
+                    // Dropping chunks aggressively causes loud clicks and spikes.
+                    // The hardware DAC pulls at its own rate; if we are slightly late, we just play it.
+                    // Queue bounds (max size) will naturally handle massive clock drift by evicting oldest.
+                }
+                
+                // Play it
                 if *cursor + 1 < chunk.len() {
                     let l = chunk[*cursor];
                     let r = chunk[*cursor + 1];
                     *cursor += 2;
-                    self.buffered_frames.fetch_sub(1, Ordering::Relaxed);
-                    self.last_l.store(l.to_bits(), Ordering::Relaxed);
-                    self.last_r.store(r.to_bits(), Ordering::Relaxed);
                     return (l, r);
-                }
-            }
-            // Current chunk exhausted — fetch next one
-            match self.queue.pop() {
-                Some(next) => {
-                    self.jitter_level.store(self.queue.len(), Ordering::Release);
-                    if let Some((old_chunk, _)) = guard.replace((next, 0)) {
-                        let _ = self.free_pool.push(old_chunk);
-                    }
-                }
-                None => {
-                    // Underrun: run out of chunks!
-                    // Increase target buffer by 480 frames (10ms) clamped to 4800 (100ms)
-                    let new_min = (min + 480).min(4800);
-                    self.min_buffer_frames.store(new_min, Ordering::Relaxed);
-                    self.stable_frames.store(0, Ordering::Relaxed);
-                    self.is_buffering.store(true, Ordering::Release);
-                    return (0.0, 0.0);
+                } else {
+                    // Exhausted chunk
+                    let (old_chunk, _, _) = guard.take().unwrap();
+                    let _ = self.free_pool.push(old_chunk);
+                    continue;
                 }
             }
         }
@@ -614,7 +580,7 @@ impl AudioFormat {
     }
 }
 
-pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer) {
+pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer, pts: u64) {
     let mut decoded: Vec<f64> = ring.get_free_chunk(payload.len() / 4 * 2);
 
     match format {
@@ -653,7 +619,7 @@ pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuff
     }
 
     if !decoded.is_empty() {
-        ring.push_chunk(decoded);
+        ring.push_chunk(decoded, pts);
     } else {
         let _ = ring.free_pool.push(decoded);
     }

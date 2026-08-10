@@ -57,7 +57,6 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        use std::net::UdpSocket;
 
         // Prevent double-start
         if let Some(flag) = WASAPI_RUNNING.get() {
@@ -193,6 +192,28 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     }
                 });
 
+                // Phase 1 (Clock Sync): Spawn PTP-Lite UDP Server on port 41235
+                let stop_ptp = stop_flag.clone();
+                std::thread::spawn(move || {
+                    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:41235") {
+                        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                        let mut buf = [0u8; 8];
+                        while stop_ptp.load(Ordering::Relaxed) {
+                            if let Ok((len, src)) = socket.recv_from(&mut buf) {
+                                if len == 8 {
+                                    let t2 = hifi_core::dsp::get_time_us();
+                                    let mut reply = [0u8; 24];
+                                    reply[0..8].copy_from_slice(&buf); // Client's T1
+                                    reply[8..16].copy_from_slice(&t2.to_le_bytes()); // Server's T2
+                                    let t3 = hifi_core::dsp::get_time_us();
+                                    reply[16..24].copy_from_slice(&t3.to_le_bytes()); // Server's T3
+                                    let _ = socket.send_to(&reply, src);
+                                }
+                            }
+                        }
+                    }
+                });
+
                 let format_str = format_str.clone();
 
                 let key_bytes = if let Some(hex) = key_hex.as_ref() {
@@ -209,9 +230,6 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 
                 let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
 
-                
-                let mut prev_payload1 = vec![0u8; 0];
-                let mut prev_payload2 = vec![0u8; 0];
                 let mut packet_buf = vec![0u8; 4096];
                 
                 // Pre-compute TPDF Noise Table (65536 entries) to avoid LCG inner-loop overhead
@@ -225,6 +243,9 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     tpdf_table[i] = noise1 - noise2;
                 }
                 let mut dither_idx = 0usize;
+
+                let mut total_frames_sent: u64 = 0;
+                let mut stream_start_time_us: u64 = 0;
 
                 let stream = device.build_input_stream(
                     &config,
@@ -275,7 +296,22 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
                     packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
                     
-                    // Timestamp bytes 8..15 remain 0.0
+                    // Phase 2 (Presentation Timestamps): Assign absolute playout time
+                    if stream_start_time_us == 0 {
+                        stream_start_time_us = hifi_core::dsp::get_time_us();
+                    }
+                    
+                    // Periodically re-sync to system time if hardware drift gets too large (>200ms)
+                    let expected_time = stream_start_time_us + (total_frames_sent * 1_000_000 / sample_rate as u64);
+                    let now = hifi_core::dsp::get_time_us();
+                    if (now as i64 - expected_time as i64).abs() > 200_000 {
+                        stream_start_time_us = now;
+                        total_frames_sent = 0;
+                    }
+                    
+                    let pts = stream_start_time_us + 500_000 + (total_frames_sent * 1_000_000 / sample_rate as u64);
+                    packet_buf[8..16].copy_from_slice(&pts.to_le_bytes());
+                    total_frames_sent += frames as u64;
                     
                     // Write primary payload
                     let primary_start = header_size;
@@ -427,9 +463,8 @@ static RECEIVER_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceL
 async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use std::net::UdpSocket;
-        use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
         if let Some(flag) = RECEIVER_RUNNING.get() {
@@ -508,7 +543,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     let payload_bytes = &buf[header_len..packet_size];
                     
                     let format = dsp::AudioFormat::from_tag(flags);
-                    dsp::decode_and_push(payload_bytes, format, &ring_clone);
+                    dsp::decode_and_push(payload_bytes, format, &ring_clone, 0);
                 }
             }
         });
@@ -557,47 +592,10 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             log::info!("OPT-4 Receiver: Started Native Audio output on {:?}", device.name().unwrap_or_default());
 
-            let mut asrc: Option<asrc::AsrcPllEngine> = None;
-            let mut smoothed_buffered_frames = 0.0_f32;
-            let mut sigma_jitter_frames = 0.0_f32;
-            let mut current_chunk: Option<(Vec<f64>, usize)> = None;
+            let mut current_chunk: Option<(Vec<f64>, u64, usize)> = None;
             let stream = device.build_output_stream(
                 &conf,
                 move |data: &mut [f32], _| {
-                    let out_rate = conf.sample_rate.0 as f32;
-                    let stream_rate = ring_clone2.stream_sample_rate.load(std::sync::atomic::Ordering::Relaxed) as f32;
-                    let in_rate = if stream_rate > 0.0 { stream_rate } else { 48000.0 };
-
-                    if asrc.is_none() {
-                        let mut engine = asrc::AsrcPllEngine::new(out_rate);
-                        engine.set_ratio(in_rate, out_rate);
-                        asrc = Some(engine);
-                    } else {
-                        let engine = asrc.as_mut().unwrap();
-                        if (engine.in_rate - in_rate).abs() > 1.0 {
-                            engine.set_ratio(in_rate, out_rate);
-                        }
-                    }
-
-                    {
-                        let engine = asrc.as_mut().unwrap();
-                        let raw_buffered = ring_clone2.buffered_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
-                        
-                        let diff = (raw_buffered - smoothed_buffered_frames).abs();
-                        sigma_jitter_frames += (diff - sigma_jitter_frames) * 0.01;
-                        
-                        smoothed_buffered_frames += (raw_buffered - smoothed_buffered_frames) * 0.05;
-                        
-                        let base_target = ring_clone2.min_buffer_frames.load(std::sync::atomic::Ordering::Relaxed) as f32;
-                        let dynamic_headroom = sigma_jitter_frames * 2.5;
-                        let target = base_target + dynamic_headroom;
-                        
-                        let error = smoothed_buffered_frames - target;
-                        let ppm = error * 1.5; 
-                        let clamped_ppm = ppm.clamp(-500.0, 500.0);
-                        engine.set_ppm_offset(clamped_ppm);
-                    }
-
                     if let Ok(mut dsp_engine) = dsp_clone.try_lock() {
                         let new_vol = params_clone.get_volume();
                         dsp_engine.set_target_volume(new_vol);
@@ -610,16 +608,11 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
                         dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
 
-                        let engine = asrc.as_mut().unwrap();
-                        
                         let channels = conf.channels as usize;
                         let frames = data.len() / channels;
 
                         for i in 0..frames {
-                            let (l_f64, r_f64) = engine.process_sample(|| {
-                                ring_clone2.pop_stereo(&mut current_chunk)
-                            });
-                            
+                            let (l_f64, r_f64) = ring_clone2.pop_stereo(&mut current_chunk);
                             let (proc_l, proc_r) = dsp_engine.process_64bit(l_f64, r_f64);
                             
                             data[i * channels] = proc_l as f32;
@@ -628,13 +621,10 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                             }
                         }
                     } else {
-                        let engine = asrc.as_mut().unwrap();
                         let channels = conf.channels as usize;
                         let frames = data.len() / channels;
                         for i in 0..frames {
-                            let (l, r) = engine.process_sample(|| {
-                                ring_clone2.pop_stereo(&mut current_chunk)
-                            });
+                            let (l, r) = ring_clone2.pop_stereo(&mut current_chunk);
                             data[i * channels] = l as f32;
                             if channels > 1 {
                                 data[i * channels + 1] = r as f32;
