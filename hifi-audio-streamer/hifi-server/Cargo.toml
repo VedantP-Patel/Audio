@@ -31,6 +31,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 if-addrs = "0.15.0"
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+wtransport = "0.7.1"
+lazy_static = "1.5.0"
 
 [profile.release]
 lto = "fat"

@@ -7,6 +7,7 @@
   "description": "HiFi Audiophile & Esports Real-Time Audio Streamer",
   "scripts": {
     "build:wasm": "node scripts/build-wasm.js",
+    "build:worklets": "node scripts/build-worklets.js",
     "launch": "node scripts/launch.js",
     "launch:check": "node scripts/launch.js --check-only",
     "prune-legacy": "node scripts/prune-legacy.js --confirm",

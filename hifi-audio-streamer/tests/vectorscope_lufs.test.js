@@ -85,3 +85,5 @@ assert(!isNaN(maxOut) && maxOut < 3.0, `Room calibration filter unstable, peak: 
 console.log(`✔ 6-Band cascaded biquad Room Correction stable across 1,000 samples (Peak out: ${maxOut.toFixed(3)}).`);
 
 console.log('\n── All v4.0.0 Phase 1 Studio Acoustic & EBU R128 Tests PASSED! ──');
+
+

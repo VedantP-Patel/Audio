@@ -61,9 +61,8 @@ export class AudioCrypto {
 export class DspKernel {
     free(): void;
     [Symbol.dispose](): void;
-    get_dynamic_headroom_ms(): number;
+    get_capacity(): number;
     get_limiter_gain_db(): number;
-    get_ppm_estimate(): number;
     get_read_idx(): number;
     /**
      * Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
@@ -73,7 +72,6 @@ export class DspKernel {
      * Returns raw memory pointer for Right ring buffer (zero-copy transfer from JS AudioWorklet).
      */
     get_ring_r_ptr(): number;
-    get_sigma_rtt_ms(): number;
     get_true_peak_db(): number;
     get_write_idx(): number;
     constructor(capacity: number);
@@ -89,7 +87,14 @@ export class DspKernel {
     /**
      * Proportional-Integral (PI) Clock Drift Recovery Loop
      */
-    process_batch_playback_pll(out_l: Float32Array, out_r: Float32Array, frames: number, buffered_frames: number, target_headroom: number, use_sinc: boolean): number;
+    process_batch_playback_pll(out_l: Float32Array, out_r: Float32Array, frames: number, buffered_frames: number, target_headroom: number, base_rate_ratio: number, use_sinc: boolean): number;
+    /**
+     * Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
+     * (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
+     * `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
+     * three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
+     */
+    push_stereo(l: number, r: number): void;
     /**
      * Enable or disable the 4096-tap FIR room correction.
      */
@@ -100,10 +105,6 @@ export class DspKernel {
     set_fir_taps(taps_l: Float32Array, taps_r: Float32Array): void;
     set_read_idx(idx: number): void;
     set_write_idx(idx: number): void;
-    /**
-     * Kalman Filter / Delay-Locked Loop (DLL) adaptive jitter tracking inside Wasm.
-     */
-    update_kalman_dll(jitter_error_ms: number, base_block_ms: number): number;
     xor_recover_batch(primary: Uint8Array, parity: Uint8Array, out: Uint8Array): number;
 }
 
@@ -162,6 +163,45 @@ export class EcdhKeypair {
     derive_shared_secret(peer_pub_bytes: Uint8Array): Uint8Array;
     get_public_key(): Uint8Array;
     constructor();
+}
+
+/**
+ * The monolithic Fat Kernel instance wrapping DSP, Crypto, and Jitter Buffer
+ */
+export class FatKernel {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Returns the number of samples currently available in the ring buffer for playback.
+     * This is the primary metric used by the AudioWorklet PLL to measure buffer health.
+     */
+    get_buffered_samples(): number;
+    get_output_l_ptr(): number;
+    get_output_r_ptr(): number;
+    get_read_idx(): number;
+    get_true_peak_db(): number;
+    /**
+     * Returns the total number of audio underruns (buffer starvation events).
+     */
+    get_underruns(): number;
+    constructor(capacity: number);
+    /**
+     * Receives a raw network UDP packet from JavaScript
+     */
+    push_packet(packet_data: Uint8Array): void;
+    /**
+     * Pulls ready audio frames out of the DLL tracker
+     */
+    read_audio_block(frames: number, smoothed_count: number, target_count: number, ratio: number, is_studio: boolean): number;
+    set_crypto_key(hex_key: string): boolean;
+    set_fir_enabled(enabled: boolean): void;
+    set_fir_taps(l: Float32Array, r: Float32Array): void;
+    set_read_idx(idx: number): void;
+    dropped_packets: number;
+    out_of_order_packets: number;
+    received_packets: number;
+    recovered_packets: number;
+    underrun_count: number;
 }
 
 /**
@@ -295,12 +335,23 @@ export interface InitOutput {
     readonly __wbg_dspworkerorchestrator_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
     readonly __wbg_ecdhkeypair_free: (a: number, b: number) => void;
+    readonly __wbg_fatkernel_free: (a: number, b: number) => void;
     readonly __wbg_get_asrcpllengine_in_rate: (a: number) => number;
+    readonly __wbg_get_fatkernel_dropped_packets: (a: number) => number;
+    readonly __wbg_get_fatkernel_out_of_order_packets: (a: number) => number;
+    readonly __wbg_get_fatkernel_received_packets: (a: number) => number;
+    readonly __wbg_get_fatkernel_recovered_packets: (a: number) => number;
+    readonly __wbg_get_fatkernel_underrun_count: (a: number) => number;
     readonly __wbg_get_stereosample_l: (a: number) => number;
     readonly __wbg_get_stereosample_r: (a: number) => number;
     readonly __wbg_hrtfbinauralengine_free: (a: number, b: number) => void;
     readonly __wbg_roomcorrectionfilter_free: (a: number, b: number) => void;
     readonly __wbg_set_asrcpllengine_in_rate: (a: number, b: number) => void;
+    readonly __wbg_set_fatkernel_dropped_packets: (a: number, b: number) => void;
+    readonly __wbg_set_fatkernel_out_of_order_packets: (a: number, b: number) => void;
+    readonly __wbg_set_fatkernel_received_packets: (a: number, b: number) => void;
+    readonly __wbg_set_fatkernel_recovered_packets: (a: number, b: number) => void;
+    readonly __wbg_set_fatkernel_underrun_count: (a: number, b: number) => void;
     readonly __wbg_set_stereosample_l: (a: number, b: number) => void;
     readonly __wbg_set_stereosample_r: (a: number, b: number) => void;
     readonly __wbg_spectraldenoiser_free: (a: number, b: number) => void;
@@ -309,34 +360,32 @@ export interface InitOutput {
     readonly asrcpllengine_get_current_ppm: (a: number) => number;
     readonly asrcpllengine_get_phase_increment: (a: number) => number;
     readonly asrcpllengine_new: (a: number) => number;
-    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: any) => number;
+    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => number;
     readonly asrcpllengine_set_ppm_offset: (a: number, b: number) => void;
     readonly asrcpllengine_set_ratio: (a: number, b: number, c: number) => void;
-    readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number) => [number, number];
-    readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number) => [number, number];
+    readonly audiocrypto_decrypt_frame: (a: number, b: number, c: number, d: number) => void;
+    readonly audiocrypto_encrypt_frame: (a: number, b: number, c: number, d: number) => void;
     readonly audiocrypto_from_key: (a: number, b: number) => number;
     readonly batch_dither_int16: (a: number, b: number, c: number, d: number, e: number, f: number) => bigint;
     readonly batch_dither_int24: (a: number, b: number, c: number, d: number, e: number, f: number) => bigint;
-    readonly decrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-    readonly dspkernel_get_dynamic_headroom_ms: (a: number) => number;
+    readonly decrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly dspkernel_get_capacity: (a: number) => number;
     readonly dspkernel_get_limiter_gain_db: (a: number) => number;
-    readonly dspkernel_get_ppm_estimate: (a: number) => number;
     readonly dspkernel_get_read_idx: (a: number) => number;
     readonly dspkernel_get_ring_l_ptr: (a: number) => number;
     readonly dspkernel_get_ring_r_ptr: (a: number) => number;
-    readonly dspkernel_get_sigma_rtt_ms: (a: number) => number;
     readonly dspkernel_get_true_peak_db: (a: number) => number;
     readonly dspkernel_get_write_idx: (a: number) => number;
     readonly dspkernel_new: (a: number) => number;
     readonly dspkernel_process_batch_capture: (a: number, b: number, c: number) => number;
-    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
-    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number, k: number) => number;
+    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
+    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => number;
+    readonly dspkernel_push_stereo: (a: number, b: number, c: number) => void;
     readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
     readonly dspkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;
     readonly dspkernel_set_write_idx: (a: number, b: number) => void;
-    readonly dspkernel_update_kalman_dll: (a: number, b: number, c: number) => number;
-    readonly dspkernel_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any) => number;
+    readonly dspkernel_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
     readonly dspworkerorchestrator_get_fec_recovered_count: (a: number) => bigint;
     readonly dspworkerorchestrator_get_processed_count: (a: number) => bigint;
     readonly dspworkerorchestrator_new: (a: number) => number;
@@ -347,10 +396,23 @@ export interface InitOutput {
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_new: () => number;
     readonly ebur128loudnessmeter_process_sample: (a: number, b: number, c: number) => void;
-    readonly ecdhkeypair_derive_shared_secret: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly ecdhkeypair_get_public_key: (a: number) => [number, number];
+    readonly ecdhkeypair_derive_shared_secret: (a: number, b: number, c: number, d: number) => void;
+    readonly ecdhkeypair_get_public_key: (a: number, b: number) => void;
     readonly ecdhkeypair_new: () => number;
-    readonly encrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly encrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly fatkernel_get_buffered_samples: (a: number) => number;
+    readonly fatkernel_get_output_l_ptr: (a: number) => number;
+    readonly fatkernel_get_output_r_ptr: (a: number) => number;
+    readonly fatkernel_get_read_idx: (a: number) => number;
+    readonly fatkernel_get_true_peak_db: (a: number) => number;
+    readonly fatkernel_get_underruns: (a: number) => number;
+    readonly fatkernel_new: (a: number) => number;
+    readonly fatkernel_push_packet: (a: number, b: number, c: number) => void;
+    readonly fatkernel_read_audio_block: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+    readonly fatkernel_set_crypto_key: (a: number, b: number, c: number) => number;
+    readonly fatkernel_set_fir_enabled: (a: number, b: number) => void;
+    readonly fatkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly fatkernel_set_read_idx: (a: number, b: number) => void;
     readonly hrtfbinauralengine_new: () => number;
     readonly hrtfbinauralengine_process_binaural: (a: number, b: number, c: number) => number;
     readonly hrtfbinauralengine_set_spatial_width: (a: number, b: number) => void;
@@ -358,7 +420,7 @@ export interface InitOutput {
     readonly roomcorrectionfilter_process_calibration: (a: number, b: number, c: number) => number;
     readonly roomcorrectionfilter_set_band_coeffs: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly roomcorrectionfilter_set_enabled: (a: number, b: number) => void;
-    readonly simd_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: any) => number;
+    readonly simd_xor_recover_batch: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly spectraldenoiser_new: () => number;
     readonly spectraldenoiser_process_channel: (a: number, b: number, c: number) => number;
     readonly spectraldenoiser_set_threshold: (a: number, b: number) => void;
@@ -371,13 +433,11 @@ export interface InitOutput {
     readonly wasmpacketpool_new: () => number;
     readonly wasmpacketpool_release_slot: (a: number, b: number) => void;
     readonly stereosample_new: (a: number, b: number) => number;
-    readonly __wbindgen_exn_store: (a: number) => void;
-    readonly __externref_table_alloc: () => number;
-    readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
-    readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_start: () => void;
+    readonly __wbindgen_export: (a: number) => void;
+    readonly __wbindgen_export2: (a: number, b: number) => number;
+    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export4: (a: number, b: number, c: number, d: number) => number;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

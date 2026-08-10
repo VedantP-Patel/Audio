@@ -1,6 +1,9 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 extern crate alloc;
+mod fat_kernel;
+pub use fat_kernel::*;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -122,6 +125,15 @@ impl DspKernel {
     /// (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
     /// `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
     /// three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
+
+    pub fn push_stereo(&mut self, l: f32, r: f32) {
+        let mask = self.capacity - 1;
+        let idx = self.write_idx & mask;
+        self.ring_l[idx] = l;
+        self.ring_r[idx] = r;
+        self.write_idx = (self.write_idx + 1) & mask;
+    }
+
     fn init_true_peak_table(&mut self) {
         let total = TP_PHASES * TP_TAPS;
         self.tp_coeffs = vec![0.0; total];
@@ -485,6 +497,10 @@ impl DspKernel {
         self.write_idx
     }
 
+    pub fn get_capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
     pub fn process_batch_playback(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize, rate_ratio: f64, use_sinc: bool) -> f64 {
         let len = frames.min(out_l.len()).min(out_r.len());
@@ -521,22 +537,37 @@ impl DspKernel {
         use_sinc: bool,
     ) -> f64 {
         let drift_error = buffered_frames - target_headroom;
-        let deadband = (target_headroom * 0.08).max(6.0);
+        // Wider deadband (12%) suppresses micro-corrections on Wi-Fi jitter without
+        // sacrificing long-term drift tracking. Old 8% fired on every packet burst,
+        // keeping the ASRC perpetually in correction mode and causing aliasing artifacts.
+        let deadband = (target_headroom * 0.12).max(8.0);
         
         let mut active_drift = 0.0;
         if drift_error.abs() > deadband {
             active_drift = drift_error;
             if drift_error.abs() < target_headroom * 0.6 {
-                self.ppm_estimate += (drift_error * 0.0000003) as f32;
+                // Halved I-gain: accumulates slower to prevent integral windup oscillations.
+                self.ppm_estimate += (drift_error * 0.00000015) as f32;
                 self.ppm_estimate = self.ppm_estimate.clamp(-0.0008, 0.0008);
             }
         } else {
             self.ppm_estimate *= 0.995;
         }
         
-        let p_gain = 0.000006;
+        // Halved P-gain: 0.000003 (was 0.000006). At extreme 80ms drift this is now
+        // ~0.0144 read_step change instead of 0.0288, keeping pitch shift sub-audible.
+        let p_gain = 0.000003;
         let mut read_step = base_rate_ratio + active_drift * p_gain + (self.ppm_estimate as f64);
-        read_step = read_step.clamp(base_rate_ratio * 0.9992, base_rate_ratio * 1.0008);
+        
+        // Fast-forward/slow-down for extreme drift (>80ms): tighter clamp for high buffer,
+        // wider for low buffer (underrun recovery needs more aggressiveness).
+        if active_drift > 4000.0 {
+            read_step = read_step.clamp(base_rate_ratio * 0.985, base_rate_ratio * 1.015); // drain fast
+        } else if active_drift < -4000.0 {
+            read_step = read_step.clamp(base_rate_ratio * 0.985, base_rate_ratio * 1.015); // fill fast
+        } else {
+            read_step = read_step.clamp(base_rate_ratio * 0.9994, base_rate_ratio * 1.0006); // steady state: tighter
+        }
         
         if active_drift == 0.0 && self.ppm_estimate.abs() < 0.00004 {
             read_step = base_rate_ratio;

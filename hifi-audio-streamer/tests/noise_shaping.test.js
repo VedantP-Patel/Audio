@@ -5,7 +5,7 @@ import assert from 'assert';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const extractorCode = readFileSync(resolve(__dirname, '../public/pcm-extractor.js'), 'utf8');
+const extractorCode = readFileSync(resolve(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
 
 global.sampleRate = 48000;
 let registeredClass = null;
@@ -39,3 +39,5 @@ function runTest() {
 }
 
 runTest();
+
+

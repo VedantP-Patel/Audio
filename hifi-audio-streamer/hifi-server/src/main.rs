@@ -3,6 +3,7 @@ mod http;
 mod qos;
 mod relay;
 mod signaling;
+mod webtransport;
 
 use axum::{
     http::header::{HeaderName, HeaderValue},
@@ -24,6 +25,7 @@ use crate::config::MULTICAST_ADDR;
 use crate::qos::setup_udp_multicast;
 use crate::signaling::{ws_handler, AppState};
 use crate::http::{discover_handler, ice_servers_handler, metrics_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler, listeners_handler};
+use crate::webtransport::start_webtransport_server;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,11 +34,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
     let prometheus_handle = builder.install_recorder().expect("Failed to install Prometheus recorder");
-    info!("â”€â”€ Starting HiFi Rust Async Server v7.0.0 â”€â”€");
+    info!("Ã¢â€â‚¬Ã¢â€â‚¬ Starting HiFi Rust Async Server v9.0.0 Ã¢â€â‚¬Ã¢â€â‚¬");
 
     let udp_socket = match setup_udp_multicast().await {
         Ok(s) => {
-            info!("âœ” UDP Multicast broadcast engine running on {} (DSCP 0xB8 Voice QoS)", MULTICAST_ADDR);
+            info!("Ã¢Å“â€ UDP Multicast broadcast engine running on {} (DSCP 0xB8 Voice QoS)", MULTICAST_ADDR);
             Some(Arc::new(s))
         }
         Err(e) => {
@@ -55,6 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
         prometheus_handle,
     };
+
+    // Spawn WebTransport UDP Server Task
+    let state_wt = state.clone();
+    tokio::spawn(async move {
+        start_webtransport_server(state_wt).await;
+    });
 
     // Spawn a background task to listen for UDP HIFI_PING from Android clients.
     // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
@@ -121,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
-        info!("✔ UDP Ping & Audio Relay Listener spawned on port 41234 on REAL-TIME Thread.");
+        info!("âœ” UDP Ping & Audio Relay Listener spawned on port 41234 on REAL-TIME Thread.");
     }
     let coop_header = HeaderName::from_static("cross-origin-opener-policy");
     let coop_val = HeaderValue::from_static("same-origin");
@@ -183,8 +191,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     socket.listen(1024)?;
 
     let listener = TcpListener::from_std(socket.into())?;
-    info!("âœ” HiFi Rust Async Server listening on http://0.0.0.0:{}", port);
-    info!("âœ” TCP_NODELAY enabled, 1MB Socket Buffers tuned, COOP/COEP headers injected.");
+    info!("Ã¢Å“â€ HiFi Rust Async Server listening on http://0.0.0.0:{}", port);
+    info!("Ã¢Å“â€ TCP_NODELAY enabled, 1MB Socket Buffers tuned, COOP/COEP headers injected.");
 
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())

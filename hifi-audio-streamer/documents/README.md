@@ -1,299 +1,360 @@
-# 🎧 HiFi Audio Streamer v9.0.0 — Studio Edition
+# 🎧 HiFi Audio Streamer v9.0.0 — Studio & Native Edition
 
-> **Stream uncompressed, bit-perfect studio audio from your PC to any phone, laptop, or desktop over your local network — with sub-millisecond to 5ms latency.**
+> Stream **uncompressed, bit-perfect studio audio** from your PC to any phone, laptop, or Android device over your local network — with **< 1.5 ms to 5 ms** glass-to-glass latency.
 
 ---
 
-## 🌟 What is HiFi Audio Streamer?
+## 📋 Table of Contents
 
-HiFi Audio Streamer turns your local network into a **zero-latency, audiophile-grade audio cable**:
+1. [What Is This?](#-what-is-this)
+2. [Architecture At a Glance](#-architecture-at-a-glance)
+3. [Prerequisites](#-prerequisites)
+4. [Quick Start — One Command](#-quick-start--one-command-recommended)
+5. [Manual Step-by-Step Setup](#-manual-step-by-step-setup)
+   - [Step 1: Build WebAssembly Bundles](#step-1-build-webassembly-bundles)
+   - [Step 2: Start the Rust Server](#step-2-start-the-rust-signaling--webtransport-server)
+   - [Step 3: Start the Frontend (Vite)](#step-3-start-the-vite-dev-server)
+   - [Step 4: Start Caddy HTTPS Proxy](#step-4-start-caddy-https-proxy)
+   - [Step 5: Open the Web Broadcaster](#step-5-open-the-broadcaster)
+   - [Step 6: Desktop Native App (Optional)](#step-6-optional--native-desktop-broadcaster-tauri)
+   - [Step 7: Android Native App (Optional)](#step-7-optional--android-native-app-aaudio)
+6. [How Receivers Connect](#-how-receivers-connect)
+7. [Latency Presets Explained](#-latency-presets-explained)
+8. [Port Reference](#-port-reference)
+9. [Component Status](#-component-status-matrix)
+10. [Developer Commands](#-developer-commands)
+11. [Troubleshooting](#-troubleshooting)
 
-- **🚫 Zero Compression:** Stream pure **32-bit Float / 24-bit PCM** at up to **192 kHz**.
-- **⚡ Ultra-Low Latency (1.5ms – 5ms):** Built with **WebAssembly SIMD** on web and **Rust + Oboe AAudio** on Android.
-- **📱 Native Android Studio App:** Kotlin/Jetpack Compose bypassing Android mixer via **AAUDIO Exclusive Mode**.
-- **🌐 Web Receiver:** Open a URL in any browser — no app required.
-- **🔐 Per-Room E2EE (ChaCha20-Poly1305):** Relay only sees ciphertext.
-- **⚙️ 21-Suite Automated Test Harness:** 
-pm test verifies all DSP/FEC/ASRC/E2EE/QoS.
+---
+
+## 🌟 What Is This?
+
+HiFi Audio Streamer captures your PC's system audio and streams it wirelessly to any secondary device on your local network. Unlike Bluetooth, it uses no compression and introduces no more than 1.5–5 ms of latency.
+
+| Transport Tier | Who Uses It | Latency |
+|:---|:---|:---|
+| **Native UDP + Oboe AAudio** | Android Native App | < 1.5 ms |
+| **HTTP/3 WebTransport (QUIC)** | Chrome / Edge browsers | ~2–4 ms |
+| **WebRTC DataChannel** | All browsers (incl. Safari) | ~3–6 ms |
+| **WebSocket TCP Fallback** | Blocked networks / firewalls | ~5–15 ms |
+
+---
+
+## 🏗️ Architecture At a Glance
+
+```
+Your PC
+  └── [WASAPI / AudioWorklet] — captures system audio
+        └── [Rust WASM Broadcaster Engine] — zero-GC audio pipeline
+              └── [Caddy HTTPS Proxy :3000]
+                    ├── [Rust Axum Server :3001] ─── Signaling WebSocket, REST API
+                    │     └── [wtransport QUIC :4433] ─── HTTP/3 raw UDP datagrams
+                    └── [Vite Dev Server :5173] ─── Web UI (Glassmorphism)
+
+Receivers:
+  ├── Chrome/Edge Browser → WebTransport QUIC datagram stream
+  ├── Safari/Firefox      → WebRTC DataChannel (WASM Sinc ASRC)
+  └── Android App         → Raw UDP + Oboe AAudio Exclusive Mode DAC
+```
+
+---
+
+## 🛠️ Prerequisites
+
+Make sure the following are installed before you begin:
+
+| Tool | Purpose | Install |
+|:---|:---|:---|
+| **Rust (stable)** | Compile Rust server + WASM | `winget install Rustlang.Rustup` then `rustup update stable` |
+| **wasm-pack / wasm-bindgen-cli** | Build WASM bundles | `cargo install wasm-bindgen-cli` |
+| **Node.js ≥ 20** | Build frontend + run tests | `winget install OpenJS.NodeJS` |
+| **Caddy v2** | HTTPS proxy (required for SharedArrayBuffer & WebTransport) | [caddyserver.com/download](https://caddyserver.com/download) — add to PATH |
+| **Android Studio** *(optional)* | Build & run the Android app | [developer.android.com](https://developer.android.com/studio) |
+| **Android NDK 28.x** *(optional)* | Compile Rust JNI for Android | Install via Android Studio SDK Manager |
+| **cargo-ndk** *(optional)* | Cross-compile Rust for Android targets | `cargo install cargo-ndk` |
+
+> **Note on TLS:** The HTTPS/WebTransport setup requires `cert.pem` and `key.pem` in the project root. These are already pre-generated in this repository for local use. If they expire, regenerate with: `openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 3650 -nodes -subj "/CN=localhost"`
+
+---
+
+## ⚡ Quick Start — One Command (Recommended)
+
+This single PowerShell script handles everything: kills old processes, builds the frontend, starts the Rust server, boots Caddy HTTPS, and launches the Tauri desktop app.
+
+```powershell
+# Run from the project root
+powershell -ExecutionPolicy Bypass -File .\start-hifi-v2.ps1
+```
+
+**What it does (in order):**
+1. Kills any stale `caddy`, `hifi-server`, `node`, or `cargo` processes.
+2. Runs `npm run build:vite` to rebuild the frontend bundle.
+3. Starts the Rust server (`cargo run --release --manifest-path hifi-server\Cargo.toml`) on port `3001`.
+4. Starts the Vite dev server on port `5173`.
+5. Starts Caddy HTTPS proxy on port `3000` (TLS via `cert.pem`/`key.pem`).
+6. Launches the Tauri Desktop Native Broadcaster app.
+7. Waits for health checks to pass, then opens `https://localhost:3000/broadcaster.html` automatically.
+
+**Press `Ctrl+C` to gracefully shut down all services.**
+
+---
+
+## 🔧 Manual Step-by-Step Setup
+
+Use this if you want to start services individually (e.g. for debugging).
+
+### Step 1: Build WebAssembly Bundles
+
+You must build the Wasm bundles **before** starting the server for the first time, or after any Rust DSP/WASM changes.
+
+```powershell
+# Install npm dependencies first (one-time)
+npm install
+
+# Build the DSP Kernel (3 bundles: scalar / simd / relaxed-simd)
+npm run build:wasm
+# Output: public/dsp-kernel.wasm  public/dsp-kernel.simd.wasm  public/dsp-kernel.relaxed.wasm
+
+# Build the Rust WASM Broadcaster Engine
+node scripts/build-wasm-broadcaster.js
+# Output: public/wasm-broadcaster/wasm-broadcaster.js + wasm-broadcaster_bg.wasm
+```
+
+> ⏱️ First build takes ~2–4 minutes to compile all Rust crates. Subsequent incremental builds are under 10 seconds.
+
+---
+
+### Step 2: Start the Rust Signaling & WebTransport Server
+
+The Rust server handles WebSocket signaling, REST APIs, HTTP/3 WebTransport (QUIC on UDP port `4433`), and native UDP relay for Android.
+
+```powershell
+cargo run --release --manifest-path hifi-server\Cargo.toml
+```
+
+You should see output like:
+```
+── Starting HiFi Rust Async Server v9.0.0 ──
+✔ UDP Multicast broadcast engine running on 239.255.0.1:41234 (DSCP 0xB8 Voice QoS)
+✔ HTTP/3 WebTransport (QUIC) Engine listening on UDP port 4433
+✔ HiFi Rust Async Server listening on http://0.0.0.0:3001
+✔ TCP_NODELAY enabled, 1MB Socket Buffers tuned, COOP/COEP headers injected.
+✔ UDP Ping & Audio Relay Listener spawned on port 41234 on REAL-TIME Thread.
+```
+
+> **Note:** If `cert.pem`/`key.pem` are not found, WebTransport starts in graceful disabled mode. The server continues running normally; only QUIC is unavailable.
+
+---
+
+### Step 3: Start the Vite Dev Server
+
+In a second terminal:
+
+```powershell
+npx vite --host 127.0.0.1
+```
+
+This serves the TypeScript frontend on `http://127.0.0.1:5173`. You should not open this URL directly — Caddy (Step 4) proxies it with HTTPS.
+
+---
+
+### Step 4: Start Caddy HTTPS Proxy
+
+In a third terminal:
+
+```powershell
+caddy run --config Caddyfile
+```
+
+Caddy listens on:
+- `https://0.0.0.0:3000` — main HTTPS endpoint (with your `cert.pem`/`key.pem`)
+- `http://0.0.0.0:3002` — optional HTTP fallback (no TLS, no SharedArrayBuffer)
+
+The `Caddyfile` routes:
+- `/socket.io/*` and `/api/*` → Rust server at `127.0.0.1:3001`
+- Everything else → Vite dev server at `127.0.0.1:5173`
+
+> **Why is Caddy required?**  
+> The browser requires HTTPS for `SharedArrayBuffer` (used by the WASM Broadcaster for zero-copy audio buffers) and for `WebTransport` (HTTP/3). Caddy provides a TLS termination layer so both work correctly.
+
+---
+
+### Step 5: Open the Broadcaster
+
+Once all three processes are running, open the Web Broadcaster console in your browser:
+
+```
+https://localhost:3000/broadcaster.html
+```
+
+> ⚠️ Your browser will show a certificate warning because `cert.pem` is self-signed. Click **Advanced → Proceed** (or **Accept Risk**). This only needs to be done once per browser session.
+
+The broadcaster will automatically:
+1. Initialize the Rust WASM Engine in the background.
+2. Request screen/audio capture permission.
+3. Register with the Rust server and generate a **6-digit Room PIN**.
+4. Display a **QR code** that receivers can scan to connect instantly.
+
+---
+
+### Step 6: (Optional) Native Desktop Broadcaster (Tauri)
+
+The Tauri app uses WASAPI Loopback to capture system audio natively, completely bypassing browser sandbox overhead for the lowest possible broadcaster latency.
+
+```powershell
+cd hifi-streamer-desktop
+
+# First run (installs Rust/Tauri dependencies):
+cargo build --release
+
+# Launch app (connects to the already-running server at http://localhost:3002):
+cargo run --release
+```
+
+> **Inside the Tauri app:** Enable the **🚀 Native Desktop Bypass (WASAPI)** toggle before clicking Start.
+
+---
+
+### Step 7: (Optional) Android Native App (AAudio)
+
+The Android app uses Oboe AAudio in Exclusive Mode, bypassing the Android audio mixer entirely for < 1.5 ms hardware-level latency.
+
+**7a. Build the Rust JNI library:**
+```powershell
+# From the project root:
+powershell -ExecutionPolicy Bypass -File .\native-receiver\build_rust_android.ps1
+```
+
+This compiles `native-receiver/rust-core` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, and copies the resulting `.so` files plus `libc++_shared.so` into `native-receiver/app/src/main/jniLibs/`.
+
+> **Requirement:** Android NDK 28.x must be installed at `C:\Users\<you>\AppData\Local\Android\Sdk\ndk\28.x.x`. Install it from Android Studio → SDK Manager → SDK Tools.
+
+**7b. Build and run the Android app:**
+```
+1. Open Android Studio
+2. File → Open → select d:\Audio\hifi-audio-streamer\native-receiver\
+3. Connect your Android phone via USB and enable USB Debugging
+4. Click Run ▶
+5. In the app → Listen Now tab → enter the broadcaster's IP address
+6. Tap ▶ Connect Lossless Stream
+```
+
+---
+
+## 📱 How Receivers Connect
+
+Once the broadcaster is running and showing a PIN:
+
+| Receiver Type | How to Connect |
+|:---|:---|
+| **Web Browser (same PC)** | Open `https://localhost:3000` — enter PIN or scan QR |
+| **Web Browser (another device on LAN)** | Open `https://192.168.x.x:3000` — accept cert warning — enter PIN |
+| **Android Native App** | Open app → enter broadcaster IP → tap Connect |
+| **Direct IP** | Any browser → `https://<broadcaster-ip>:3000/?pin=XXXXXX` |
+
+---
+
+## ⏱️ Latency Presets Explained
+
+Select the preset in the receiver UI under **Audio Buffer**:
+
+| Preset | End-to-End Latency | Best For |
+|:---|:---|:---|
+| **INSTANT** | ~1.5–2 ms | Wired Ethernet, competitive gaming |
+| **ESPORTS** | ~3.5–4.5 ms | 5 GHz Wi-Fi 6, fast FPS/MOBA |
+| **STUDIO** *(default)* | ~5–6 ms | Hi-Fi music, studio monitoring |
+| **DOUBLE BUFFER** | ~10–12 ms | Congested Wi-Fi, weak signal |
+| **BLUETOOTH** | ~200 ms | Compensates for BT hardware buffer |
+
+---
+
+## 🔌 Port Reference
+
+| Port | Protocol | Purpose |
+|:---|:---|:---|
+| `3000` | HTTPS/WSS | Main public endpoint (Caddy TLS proxy) |
+| `3001` | HTTP/WS | Internal Rust Axum server (Caddy backend) |
+| `3002` | HTTP | Plain HTTP fallback (no SharedArrayBuffer) |
+| `4433` | UDP/QUIC | HTTP/3 WebTransport datagram stream |
+| `5173` | HTTP | Vite TypeScript dev server |
+| `41234` | UDP | Native Android discovery & audio relay |
 
 ---
 
 ## 📊 Component Status Matrix
 
-| Component | Status | Tech Stack | Notes |
+| Component | Status | Tech | Purpose |
 |:---|:---|:---|:---|
-| **Rust Broadcast Server** (hifi-server) | ✅ Builds & runs | Rust, Axum 0.8, Tokio | cargo build --release |
-| **Rust Desktop App** (hifi-streamer-desktop) | ✅ Working | Tauri, cpal | WASAPI Loopback Bypass |
-| **WebAssembly DSP Kernel** (dsp-kernel) | ✅ Compiled + tested | Rust, wasm-bindgen, SIMD | 3 bundles: scalar/simd/relaxed |
-| **Web Broadcaster** (broadcaster.html) | ✅ Working | TypeScript, WebAudio API | DSCP QoS, E2EE, Desktop IPC |
-| **Web Receiver** (index.html) | ✅ Working | TypeScript, WebRTC/TCP | Auto-reconnect, Wasm ASRC |
-| **Android UI** (MainActivity.kt) | ✅ Builds (debug APK) | Kotlin, Jetpack Compose | v9.0.0 Studio Edition |
-| **Android Rust JNI** (rust-core) | ✅ Compiles for ARM | Rust, Oboe, ASRC, FEC | Zero-allocation & Zero-latency |
-| **Test Suite** (21 suites) | ✅ All passing | Node.js | npm test |
+| `hifi-server` | ✅ Running | Rust, Axum 0.8, `wtransport` | Signaling + WebTransport + UDP relay |
+| `dsp-kernel` | ✅ Compiled | Rust + SIMD `f32x4` WASM | 64-tap Sinc ASRC, True-Peak Limiter |
+| `wasm-broadcaster` | ✅ Compiled | Rust + `wasm-bindgen` | Zero-GC browser broadcast engine |
+| `hifi-streamer-desktop` | ✅ Working | Tauri v2, `cpal`, WASAPI | Native system audio capture |
+| `hifi-streamer-daemon` | ✅ Working | Rust, `cpal`, ASIO | Background headless audio daemon |
+| `native-receiver` (Android) | ✅ APK builds | Kotlin Compose, Oboe, Rust JNI | Native AAudio Exclusive receiver |
+| Web Broadcaster (`broadcaster.html`) | ✅ Working | TypeScript, AudioWorklet, E2EE | Web studio console |
+| Web Receiver (`index.html`) | ✅ Working | TypeScript, WebRTC, WebTransport | Browser audio player |
+| Test Suite (21 suites) | ✅ 100% Pass | Node.js | `npm test` |
 
 ---
 
-## 🏗️ System Architecture
+## 👨‍💻 Developer Commands
 
-`
-BROADCASTER PC
-  [Audio Source] → [Wasm DSP Kernel: SIMD · FEC · E2EE · ASRC]
-                 → [Rust Axum Server: TCP_NODELAY · DSCP 0xB8 Voice QoS]
-                       │
-                LAN (Wi-Fi / USB)
-                       │
-         ┌─────────────┴──────────────────┐
-         │                                │
-  WEB BROWSER                     ANDROID NATIVE APP
-  (any device)                    Kotlin + Jetpack Compose
-  • Wasm SIMD DSP                  ├─ AudioEngine.kt (JNI bridge)
-  • Kalman DLL ASRC                ├─ rust-core/lib.rs
-  • WebRTC / TCP fallback          │   • Oboe AAudio
-  • WebAudio output                │   • LowLatency + Exclusive mode
-                                   │   • 48kHz / 32-bit Float
-                                   └─ Android AAudio DAC (< 3ms)
-`
-
----
-
-## 🚀 Quick Start
-
-### Option 1: True Native Pipeline (Absolute Lowest Latency)
-
-**Step 1 — Start the Native Broadcaster (Desktop App):**
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\start-hifi-v2.ps1
-cd hifi-streamer-desktop
-npm install
-npm run tauri dev
-```
-
-**Step 2 — Enable Bypass:**
-- In the desktop app settings, check the **🚀 Native Desktop Bypass (WASAPI)** box.
-- Click **Start**.
-
-**Step 3 — Build Rust JNI for Android:**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\native-receiver\build_rust_android.ps1
-```
-
-**Step 4 — Deploy & Connect:**
-- Open `native-receiver/` in Android Studio, connect your phone via USB, and click **Run ▶**.
-- Open the Listen Now tab, enter the broadcaster IP, and tap **▶ Connect Lossless Stream**.
-
-### Option 2: Web Browser
-`powershell
-powershell -ExecutionPolicy Bypass -File .\start-hifi-v2.ps1
-`
-Open https://192.168.1.x:3000/ on any device.
-
-### Option 3: Native CLI Daemon
-`ash
-cargo run --release --manifest-path hifi-streamer-daemon/Cargo.toml
-`
-
----
-
-## 📱 Android App Features (v9.0.0 Studio Edition)
-
-### Listen Now Tab
-- Rotating vinyl disc (spins when streaming, groove rings, accent label)
-- 28-bar spectrum analyzer with peak-hold indicators
-- Dual L/R VU meters with peak hold + clipping colors
-- Stream Quality Presets: Economy (1.4Mbps) · Hi-Fi (4.6Mbps) · Lossless (6.1Mbps) · Ultra (24Mbps)
-- Bitrate Badge: ULTRA / LOSSLESS / HI-FI / STANDARD / OFFLINE
-- Live session stats: Bitrate · Latency · Dropped Packets
-- Connection pulse rings
-- Fullscreen player with particle field + dual waveform scope
-
-### Equalizer Tab
-- 10-band graphic EQ with draggable bars and dB labels
-- 6 presets: Flat · Bass Boost · Vocal Clear · Acoustic · Treble Air · Studio Ref
-- Real-time cubic bezier curve preview
-- Advanced DSP: Sub-Bass · Stereo Width · Sub Harmonic · Air Band 16kHz+
-
-### Sources Tab
-- Network scanner (auto-discover on 192.168.1.0/24)
-- Saved broadcasters: format badges, ping, signal bars, online/offline
-
-### Diagnostics Tab
-- Stereo phase Lissajous scope (animated)
-- 60-point rolling latency graph (cubic bezier + gradient fill)
-- Hardware inspector: Rust handle, JNI version, Oboe underruns, AAUDIO mode, buffer size
-- Audio buffer fill gauge with Optimal zone marker
-
-### Settings Tab
-- 6 accent themes: Neon Pink · Cyan · Violet · Emerald · Gold Rush · Aurora
-- Sleep timer: 15/30/45/60/90 min with arc ring countdown, auto-disconnects
-- Audio pipeline toggles: AAUDIO Exclusive · Auto-Reconnect · Peak Limiter · Gapless Crossfade · Noise Gate · Auto-Mute
-- Jitter buffer: 32–1024 frames
-- Format: 16-Bit PCM · 24-Bit PCM · 32-Bit Float
-- Resampling: Linear · Cubic · Sinc Interpolation · Kaiser
-
----
-
-## 🔬 Android Audio Pipeline (Technical)
-
-`
-Compose UI: "Connect" tapped
-  → AudioEngine.kt → audioEngine.startEngine("192.168.1.x")  [JNI call]
-  → rust-core/lib.rs → Java_com_example_hifireceive_AudioEngine_startEngine()
-      ├── Opens UDP Socket bound to 0.0.0.0:0, sends HELLO ping
-      ├── Starts Network Thread:
-      │    • Zero-Allocation `ArrayQueue` borrows free chunks
-      │    • XOR FEC mathematically reconstructs dropped Wi-Fi packets
-      │    • Pushes pure float32 frames to Lock-Free RingBuffer
-      └── Oboe AudioStreamBuilder:
-           • PerformanceMode::LowLatency
-           • SharingMode::Exclusive  ← bypasses Android mixer
-           • Callback: MyAudioCallback
-      → Returns raw heap ptr (jlong) to Kotlin
-
-MyAudioCallback::on_audio_ready() [AAudio hardware thread]
-  → Pops frames from RingBuffer
-  → Routes through `AsrcPllEngine` (Polyphase Sinc ASRC)
-  → Dynamically tracks hardware clock drift and resamples network 48kHz to native DAC clock in real-time
-`
-
-> The Rust JNI core is a fully verified, zero-latency pipeline. The Android receiver runs entirely independent of Android's garbage collector and audio mixer.
-
----
-
-## 🧪 Test Suite — All 21 Suites Pass
-
-`ash
+# Run all 21 automated test suites (DSP, ASRC, FEC, E2EE, Limiter)
 npm test
-`
 
-| Suite | Result |
+# Build DSP Kernel WASM (scalar + simd + relaxed-simd bundles)
+npm run build:wasm
+
+# Build Rust WASM Broadcaster Engine
+node scripts/build-wasm-broadcaster.js
+
+# Build TypeScript + Vite frontend bundle (production)
+npm run build:vite
+
+# Start Vite dev server only (for UI development)
+npx vite --host 127.0.0.1
+
+# Run Rust server (debug mode, faster compile)
+cargo run --manifest-path hifi-server\Cargo.toml
+
+# Run Rust server (release mode, optimized)
+cargo run --release --manifest-path hifi-server\Cargo.toml
+
+# Check entire Rust workspace for errors
+cargo check
+
+# Run the headless native daemon (alternative to Desktop app)
+cargo run --release --manifest-path hifi-streamer-daemon\Cargo.toml
+
+# Build Android Rust JNI
+powershell -ExecutionPolicy Bypass -File .\native-receiver\build_rust_android.ps1
+
+# Build Android Rust JNI in release mode (for production APK)
+powershell -ExecutionPolicy Bypass -File .\native-receiver\build_rust_android.ps1 -Release
+```
+
+---
+
+## 🛡️ Security & Privacy
+
+- **End-to-End Encryption:** Every audio session uses an ephemeral Curve25519 ECDH key exchange. Audio payloads are encrypted with ChaCha20-Poly1305 AEAD. The relay server only ever sees ciphertext — it cannot decrypt the audio.
+- **Room PINs:** 6-digit collision-resistant PINs auto-expire after 10 minutes of inactivity.
+- **Memory Safety:** 100% of network parsing, DSP processing, and buffer management runs in memory-safe Rust and WebAssembly. No `unsafe` code in the audio path.
+- **No Cloud Dependency:** Operates entirely on your local network. No audio data leaves your LAN.
+
+---
+
+## 🔍 Troubleshooting
+
+| Problem | Solution |
 |:---|:---|
-| PCM Roundtrip | ✅ PASS |
-| DSP & Numerical Math | ✅ PASS |
-| XOR Parity FEC Recovery | ✅ PASS |
-| Wasm DSP Offload | ✅ PASS |
-| Studio Acoustic & EBU R128 LUFS | ✅ PASS |
-| Hybrid Codec | ✅ PASS |
-| Zero-Latency IPC | ✅ PASS |
-| Wasm All-In & Pruning | ✅ PASS |
-| True-Peak ISP 4x Oversampling | ✅ PASS |
-| SPSC Cache-Aligned Ring Protocol | ✅ PASS |
-| Triplet Redundancy | ✅ PASS |
-| Zero-GC Slab Allocator | ✅ PASS |
-| Continuous PPM ASRC PLL | ✅ PASS |
-| Network QoS Coordinator | ✅ PASS |
-| Per-Room E2EE (ChaCha20-Poly1305) | ✅ PASS |
-| Limiter & Soft-Knee DRC | ✅ PASS |
-| Media Session | ✅ PASS |
-| Integer Fast-Path | ✅ PASS |
-| Noise Shaping | ✅ PASS |
-| PLC Concealment | ✅ PASS |
-| PQS Hysteresis | ✅ PASS |
-
----
-
-## 📦 Developer Commands
-
-| Command | What It Does |
-|:---|:---|
-| powershell -File .\start-hifi-v2.ps1 | Kill stale procs, rebuild server, start Caddy, open broadcaster |
-| cargo build --release --manifest-path hifi-server/Cargo.toml | Build Axum WebSocket relay server |
-| cargo run --release --manifest-path hifi-streamer-daemon/Cargo.toml | Start WASAPI/ASIO native daemon |
-| powershell -File .\native-receiver\build_rust_android.ps1 | Cross-compile Rust JNI for ARM Android |
-| cd native-receiver && .\gradlew assembleDebug | Build Android debug APK |
-| 
-pm run build:wasm | Recompile dsp-kernel → 3 Wasm bundles |
-| 
-pm test | Run all 21 verification suites |
-| 
-pm run dev:vite | Vite dev server for web frontend |
-| 
-pm run build:vite | TypeScript + production Vite bundle |
-
----
-
-## 🛠️ Environment Prerequisites
-
-- **Node.js** ≥ 22.0.0
-- **Rust** via [rustup.rs](https://rustup.rs/)
-- **cargo-ndk**: cargo install cargo-ndk
-- **Android SDK**: NDK 29 + platform-tools
-  `powershell
-  sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
-  `
-- **Env vars**: ANDROID_HOME=C:\android_sdk, NDK_HOME=C:\android_sdk\ndk\29.0.13846066
-- **Windows Developer Mode** enabled (required for Cargo symlinks)
-
----
-
-## 🎮 Web Receiver Latency Presets
-
-| Preset | Latency | Best For |
-|:---|:---|:---|
-| 🚀 Instant | 1.5 ms | USB tethering / Gigabit Ethernet |
-| ⚡ Esports | 3.5 ms | 5GHz / Wi-Fi 6 |
-| ⭐ Studio | 5.0 ms | DAW monitoring, Dolby Atmos |
-| 🛡️ Stability | 40.0 ms | Congested 2.4GHz Wi-Fi |
-| 🎧 Bluetooth | 200.0 ms | Wireless headphones |
-
-**💡 Tips:**
-- USB tethering = **< 1ms** (bypasses Wi-Fi entirely)
-- Always use **5GHz Wi-Fi**
-- Match Windows audio output sample rate to broadcast rate
-
----
-
-## 🐛 Troubleshooting
-
-| Symptom | Cause | Fix |
-|:---|:---|:---|
-| "WAITING FOR AUDIO STREAM" forever | Broadcaster not transmitting | Confirm broadcaster shows BROADCASTING LIVE |
-| Glitches / clicks | Jitter buffer too shallow | Stay on auto profile for wireless |
-| Loud static | Wasm path not loaded | Hard-refresh / clear service worker |
-| io is not defined / 400 errors | Old Caddyfile pinned hostname | Rebuild server (uses host-agnostic :3000 block) |
-| Receiver stuck after iOS lock | Safari kills AudioContext | Receiver auto-recreates on next tap |
-| Always on TCP Fallback | Wrong IP behind Caddy proxy | Rebuild server (reads X-Forwarded-For) + hard-refresh |
-| Android app opens but silence | UDP wiring pending (expected) | Hardware stream opens OK; PCM network wiring is next milestone |
-| cargo-ndk not found | Not installed | cargo install cargo-ndk |
-| ADB not found | Not in PATH | Add C:\android_sdk\platform-tools to PATH |
-
----
-
-## 🔐 E2EE Details (ChaCha20-Poly1305)
-
-- Cipher runs inside Wasm kernel — relay only sees ciphertext
-- 256-bit key in URL fragment (#key=<base64>) — browsers never transmit the fragment
-- Monotonic nonce counters prevent replay/reorder attacks
-- Cargo feature flag e2ee (enabled by default)
-
----
-
-## 🌊 WebAssembly DSP Kernel
-
-dsp-kernel/src/lib.rs → compiled to 3 bundles:
-
-| Bundle | Target | Feature |
-|:---|:---|:---|
-| dsp-kernel.relaxed.wasm | Modern browsers | +simd128 +relaxed-simd (fused FMA) |
-| dsp-kernel.simd.wasm | Most modern browsers | +simd128 strict IEEE |
-| dsp-kernel.wasm | All browsers | Scalar fallback |
-
-Runtime: WebAssembly.validate() probe → relaxed → simd → scalar fallback chain.
-
-DSP features: 64-tap SIMD polyphase sinc ASRC · Kalman DLL drift correction · XOR FEC · EBU R128 LUFS · ChaCha20-Poly1305 E2EE · Zero-GC slab allocator (1024 × 1500 byte slabs).
-
----
-
-## 📝 Audio Capture Checklist (Web Broadcaster)
-
-### System / Tab Audio
-Chrome/Edge "Choose what to share" → Select screen or tab → **CHECK "Also share system audio"** ✅
-
-### Microphone / Virtual Cable  
-Source Mode → 🎤 Audio Device / Virtual Cable → select input → Start Broadcast → allow mic access
-
----
-
-## 📜 License
-
-HiFi Audio Engineering Team · v9.0.0  
-Rust · WebAssembly · Axum · Kotlin · Jetpack Compose · Oboe · WebAudio · Tokio
+| **"Certificate not trusted" in browser** | Click Advanced → Proceed. Required for self-signed cert. |
+| **SharedArrayBuffer unavailable** | Ensure you're on `https://` (not `http://`). Caddy must be running. |
+| **WebTransport connection fails** | Port `4433` UDP must be open in your firewall. Check Windows Defender Firewall → Advanced → Inbound Rules. |
+| **Android app can't discover broadcaster** | Ensure port `41234` UDP is open. Try entering the broadcaster IP manually instead of auto-discover. |
+| **Audio stutters / drops** | Try switching from **INSTANT** to **STUDIO** preset. Check if Wi-Fi power saving is enabled on the receiver device (disable it). |
+| **Rust server won't start** | Run `cargo check --manifest-path hifi-server\Cargo.toml` to check for errors. Ensure port `3001` is not already in use. |
+| **Vite build fails** | Run `npm install` first. Check that Node.js ≥ 20 is installed (`node -v`). |
+| **WASM build fails** | Ensure `wasm-bindgen-cli` is installed (`cargo install wasm-bindgen-cli`) and `wasm32-unknown-unknown` target is added (`rustup target add wasm32-unknown-unknown`). |
+| **Android JNI build fails** | Verify NDK 28.x path in `build_rust_android.ps1`. Install `cargo-ndk` (`cargo install cargo-ndk`). |

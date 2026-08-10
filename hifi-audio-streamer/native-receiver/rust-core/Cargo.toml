@@ -16,6 +16,7 @@ oboe = { version = "0.6.1", features = ["shared-stdcxx"] }
 log = "0.4"
 android_logger = "0.13.3"
 crossbeam-queue = "0.3.11"
+hifi-core = { path = "../../hifi-core" }
 # OPT-7: libc for SCHED_FIFO thread priority on the UDP receive thread
 libc = "0.2"
 chacha20poly1305 = "0.11.0"

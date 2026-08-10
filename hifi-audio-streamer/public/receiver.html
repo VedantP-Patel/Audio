@@ -2879,7 +2879,7 @@
         let handshakeRetryCount = 0;
         let lastAudioReceivedTime = 0;
 
-        const canvas = document.getElementById('visualizerCanvas');
+        let canvas = document.getElementById('visualizerCanvas');
         let canvasCtx = null;
         let animFrameId = null;
 
@@ -4665,7 +4665,7 @@
                     if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
-            if (!window._visOffscreenTransferred && !canvasCtx) {
+            if (!window._visWorker && !window._visOffscreenTransferred && !canvasCtx) {
                 canvasCtx = canvas.getContext('2d');
             }
 
@@ -4707,7 +4707,7 @@
                 if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '-∞ dB' : `${dbL} dB`;
                 if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '-∞ dB' : `${dbR} dB`;
 
-                if (window._visOffscreenTransferred && window._visWorker) {
+                if (window._visWorker) {
                     // Send time/freq byte array copies to OffscreenCanvas worker
                     window._visWorker.postMessage({
                         command: 'update-data',

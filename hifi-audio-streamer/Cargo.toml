@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "hifi-server",
+    "hifi-streamer-desktop",
+    "native-receiver/rust-core",
+    "dsp-kernel",
+    "hifi-core",
+    "wasm-broadcaster",
+    "wasm-pcm-extractor",
+    "hifi-streamer-daemon",
+]
+resolver = "2"
+
+# Reduce debug build size (biggest space saver)
+[profile.dev]
+debug = 0           # no debug symbols
+strip = "debuginfo" # strip residual debug info from output
+
+# Lean release builds
+[profile.release]
+lto = "thin"        # faster than full LTO, still reduces binary size
+codegen-units = 1   # better optimization
+strip = true        # strip all symbols from release binary

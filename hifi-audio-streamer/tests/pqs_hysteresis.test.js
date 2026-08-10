@@ -5,7 +5,7 @@ import assert from 'assert';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const coordinatorCode = readFileSync(resolve(__dirname, '../public/path_coordinator.js'), 'utf8');
+const coordinatorCode = readFileSync(resolve(__dirname, '../src/workers/path_coordinator.ts'), 'utf8');
 
 // Evaluate the file directly to get the PathCoordinator class
 let PathCoordinator;
@@ -72,3 +72,5 @@ function runTest() {
 }
 
 runTest();
+
+

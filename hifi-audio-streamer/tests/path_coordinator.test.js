@@ -2,7 +2,7 @@ import assert from 'assert';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { PathCoordinator } from '../public/path_coordinator.js';
+import { PathCoordinator } from '../src/workers/path_coordinator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,7 +71,7 @@ console.log('\n── Running v6.0.0 Network QoS Coordinator & Dynamic Shaping V
 
 // Test 3: Verify codebase wiring and DOM custom event dispatch
 {
-    const fileContent = fs.readFileSync(path.join(__dirname, '../public/path_coordinator.js'), 'utf8');
+    const fileContent = fs.readFileSync(path.join(__dirname, '../src/workers/path_coordinator.ts'), 'utf8');
     assert.ok(fileContent.includes('export class PathCoordinator'), 'must export PathCoordinator class');
     assert.ok(fileContent.includes("CustomEvent('qos-adaptation'"), 'must dispatch DOM custom event for UI/worklet sync');
     console.log('✔ [3/3] Codebase architecture and event dispatch verified.');
@@ -80,3 +80,5 @@ console.log('\n── Running v6.0.0 Network QoS Coordinator & Dynamic Shaping V
 console.log('\n=============================================================');
 console.log('🚀 ALL NETWORK QOS COORDINATOR CHECKS PASSED (3/3)');
 console.log('=============================================================\n');
+
+

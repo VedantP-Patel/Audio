@@ -3,6 +3,8 @@ import { registerSW } from 'virtual:pwa-register';
 import { RingBuffer } from './audio/RingBuffer.js';
 import { io } from 'socket.io-client';
 import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
+import pcmPlayerWorkletUrl from './audio-worklets/pcm-player.ts?worker&url';
+import VisualizerWorker from './workers/visualizer.worker?worker';
 
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
@@ -1281,7 +1283,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
             window._mediaStreamDest = audioCtx.createMediaStreamDestination();
             logEvent('INFO', 'Initializing high-fidelity audio engine...');
             try {
-                await audioCtx.audioWorklet.addModule('/pcm-player.js?v=21', { type: 'module' });
+                await audioCtx.audioWorklet.addModule(pcmPlayerWorkletUrl, { type: 'module' });
                 playerNode = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
                 if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
                     try {
@@ -1918,7 +1920,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
             // Phase 1 ( OffscreenCanvas & Web Worker offload
             if (!window._visWorker && typeof OffscreenCanvas !== 'undefined' && canvas.transferControlToOffscreen && !window._visOffscreenTransferred) {
                 try {
-                    window._visWorker = new Worker('/visualizer.worker.js');
+                    window._visWorker = new VisualizerWorker();
                     const offscreen = canvas.transferControlToOffscreen();
                     const gpuCanvas = document.getElementById('webgpuCanvas');
                     const offscreenGpu = gpuCanvas ? gpuCanvas.transferControlToOffscreen() : null;
@@ -1956,7 +1958,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
                     if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
-            if (!window._visOffscreenTransferred && !canvasCtx) {
+            if (!window._visWorker && !window._visOffscreenTransferred && !canvasCtx) {
                 canvasCtx = canvas.getContext('2d');
             }
 
@@ -1998,7 +2000,7 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
                 if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '-  dB' : `${dbL} dB`;
                 if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '-  dB' : `${dbR} dB`;
 
-                if (window._visOffscreenTransferred && window._visWorker) {
+                if (window._visWorker) {
                     // Send time/freq byte array copies to OffscreenCanvas worker
                     window._visWorker.postMessage({
                         command: 'update-data',

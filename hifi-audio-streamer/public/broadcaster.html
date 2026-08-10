@@ -1825,7 +1825,7 @@
         let lastBytesSent = 0;
         let statsInterval = null;
 
-        const canvas = document.getElementById('visualizerCanvas');
+        let canvas = document.getElementById('visualizerCanvas');
         let canvasCtx = null;
         let animFrameId = null;
 
@@ -2410,11 +2410,11 @@
                 //     const sharedBuffer = new SharedArrayBuffer(256 + 512 * 1024);
                 //     extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer });
                 // }
-                fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
+                fetch('/wasm-pcm-extractor/wasm-pcm-extractor_bg.wasm?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                     }
-                }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
+                }).catch(e => console.warn('wasm-pcm-extractor.wasm fetch failed:', e));
                 let packetCount = 0;
                 const sendAudioPacketToListeners = (packet) => {
                     if (!isStreaming) return;
@@ -2743,7 +2743,7 @@
                     if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
-            if (!window._visOffscreenTransferred && !canvasCtx) {
+            if (!window._visWorker && !window._visOffscreenTransferred && !canvasCtx) {
                 canvasCtx = canvas.getContext('2d');
             }
 
@@ -2789,7 +2789,7 @@
                 if (_vuClipLeft) _vuClipLeft.style.display = (peakL >= 0.995 || dbL > -0.5) ? 'inline' : 'none';
                 if (_vuClipRight) _vuClipRight.style.display = (peakR >= 0.995 || dbR > -0.5) ? 'inline' : 'none';
 
-                if (window._visOffscreenTransferred && window._visWorker) {
+                if (window._visWorker) {
                     window._visWorker.postMessage({
                         command: 'update-data',
                         timeData: new Float32Array(dataLeft).map(v => (v - 128) / 128),

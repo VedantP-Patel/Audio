@@ -102,3 +102,5 @@ assert(maxErrorBase < (1.0 / 127.0) * 1.5, `Base-only error outside 8-bit percep
 console.log(`✔ Base-only fallback stays within perceptual bounds without audio dropout (Max error: ${maxErrorBase.toExponential(4)}).`);
 
 console.log('\n── All v4.0.0 Phase 2 Hybrid Codec Tests PASSED! ──');
+
+

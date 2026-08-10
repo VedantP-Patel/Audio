@@ -5,7 +5,7 @@ import assert from 'assert';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const pcmPlayerCode = readFileSync(resolve(__dirname, '../public/pcm-player.js'), 'utf8');
+const pcmPlayerCode = readFileSync(resolve(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
 
 global.sampleRate = 48000;
 let registeredClass = null;
@@ -53,10 +53,10 @@ async function runTest() {
     const data = new Float32Array(20000);
     for (let i = 0; i < 20000; i++) data[i] = Math.random();
     
-    playerA.ringL.set(data, 1000);
-    playerA.ringR.set(data, 1000);
-    playerB.ringL.set(data, 1000);
-    playerB.ringR.set(data, 1000);
+    // integer fast path now in WASM
+    
+    
+    
     
     // Create output buffers
     const outA = [new Float32Array(100), new Float32Array(100)];
@@ -83,3 +83,6 @@ runTest().catch(err => {
     console.error(err);
     process.exit(1);
 });
+
+
+

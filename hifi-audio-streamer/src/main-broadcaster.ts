@@ -1,6 +1,7 @@
 // @ts-nocheck
 import extractorUrl from './audio/PCMExtractorWorklet.ts?worker&url';
 import { RingBuffer } from './audio/RingBuffer.js';
+import VisualizerWorker from './workers/visualizer.worker?worker';
 import { io } from 'socket.io-client';
 import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         /**
@@ -66,6 +67,14 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
         
+        import(/* @vite-ignore */ '/wasm-broadcaster/wasm-broadcaster.js').then(mod => {
+            mod.default().then(() => {
+                console.log("\uD83D\uDE80 Rust WASM Broadcaster Engine Initialized");
+            }).catch(err => {
+                console.warn("WASM Broadcaster init failed (non-critical):", err);
+            });
+        }).catch(() => {/* WASM not available */});
+
         setInterval(() => {
             if (socket) socket.emit('client-debug', { msg: "ALIVE", streaming: isStreaming });
         }, 1000);
@@ -811,26 +820,19 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     (window as any)._broadcasterRingBuffer = new RingBuffer(sharedBuffer, true);
                     
                     if (!(window as any)._ringBufferPollInterval) {
-                        (window as any)._ringBufferPollInterval = setInterval(() => {
-                            if ((window as any)._broadcasterRingBuffer) {
-                                let pkt;
-                                while ((pkt = (window as any)._broadcasterRingBuffer.pop()) !== null) {
-                                    sendAudioPacketToListeners(pkt.buffer);
-                                }
-                            }
-                        }, 2); // 2ms polling loop for ultra-low latency dispatch
+                        (window as any)._ringBufferPollInterval = true;
                     }
                 } catch (e) {
                     console.warn('[Broadcaster] SharedArrayBuffer not available. Falling back to postMessage.', e);
                     (window as any)._broadcasterRingBuffer = null;
                 }
                 
-                fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
+                fetch('/wasm-pcm-extractor/wasm-pcm-extractor_bg.wasm?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
                         extractorNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
                         extractorNode.port.postMessage({ command: 'set-e2ee-key', key: sessionMasterKeyHex });
                     }
-                }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
+                }).catch(e => console.warn('wasm-pcm-extractor.wasm fetch failed:', e));
                 
                 let packetCount = 0;
                 const sendAudioPacketToListeners = (packet) => {
@@ -846,16 +848,23 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                         if (socket && packetCount % 500 === 0) socket.emit('client-debug', { msg: "packet is null" });
                         return;
                     }
+                    if (packet instanceof Uint8Array) {
+                        packet = packet.buffer;
+                    }
                     if (!(packet instanceof ArrayBuffer)) {
-                        if (socket && packetCount % 500 === 0) socket.emit('client-debug', { msg: "packet is NOT ArrayBuffer", type: typeof packet });
+                        if (socket && packetCount % 500 === 0) socket.emit('client-debug', { 
+                            msg: "packet is NOT ArrayBuffer", 
+                            type: typeof packet,
+                            ctor: packet?.constructor?.name,
+                            byteLength: packet?.byteLength,
+                            isUint8Array: packet instanceof Uint8Array
+                        });
                         return;
                     }
                     
                     packetCount++;
                     
-                    // Force emit directly!
-                    socket.emit('audio-stream-chunk', { chunk: packet });
-                    
+                    // Removed redundant global emission to save bandwidth
                     // B2: Only send if there are listeners — skip pointless empty broadcast
                     if (listenerRegistry.size === 0) {
                         totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
@@ -908,8 +917,17 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 };
                 
                 extractorNode.port.onmessage = (event) => {
+                    // Instantly drain ring buffer when WAKE event is received (bypasses background tab 1s throttle)
+                    if (event.data && event.data.type === 'WAKE') {
+                        if ((window as any)._broadcasterRingBuffer) {
+                            let pkt;
+                            while ((pkt = (window as any)._broadcasterRingBuffer.pop()) !== null) {
+                                sendAudioPacketToListeners(pkt.buffer);
+                            }
+                        }
+                    }
                     // Fallback path if RingBuffer is not supported
-                    if (!(window as any)._broadcasterRingBuffer && event.data && event.data.byteLength) {
+                    else if (!(window as any)._broadcasterRingBuffer && event.data && event.data.byteLength) {
                         sendAudioPacketToListeners(event.data);
                     }
                 };
@@ -1167,7 +1185,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             // Phase 1 (Ã‚Â§2.1): OffscreenCanvas & Web Worker offload
             if (!window._visWorker && typeof OffscreenCanvas !== 'undefined' && canvas.transferControlToOffscreen && !window._visOffscreenTransferred) {
                 try {
-                    window._visWorker = new Worker('/visualizer.worker.js');
+                    window._visWorker = new VisualizerWorker();
                     const offscreen = canvas.transferControlToOffscreen();
                     window._visWorker.postMessage({ command: 'init', offscreenCanvas: offscreen }, [offscreen]);
                     // Defer _visOffscreenTransferred until worker confirms init
@@ -1197,7 +1215,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     if (window._visWorker) { try { window._visWorker.terminate(); } catch (_) { } window._visWorker = null; }
                 }
             }
-            if (!window._visOffscreenTransferred && !canvasCtx) {
+            if (!window._visWorker && !window._visOffscreenTransferred && !canvasCtx) {
                 canvasCtx = canvas.getContext('2d');
             }
 
@@ -1243,7 +1261,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 if (_vuClipLeft) _vuClipLeft.style.display = (peakL >= 0.995 || dbL > -0.5) ? 'inline' : 'none';
                 if (_vuClipRight) _vuClipRight.style.display = (peakR >= 0.995 || dbR > -0.5) ? 'inline' : 'none';
 
-                if (window._visOffscreenTransferred && window._visWorker) {
+                if (window._visWorker) {
                     window._visWorker.postMessage({
                         command: 'update-data',
                         timeData: new Float32Array(dataLeft).map(v => (v - 128) / 128),

@@ -1,493 +1,1413 @@
-// @ts-nocheck
-import './worklet-polyfills.js';
-import { initSync, DspKernel, EbuR128LoudnessMeter, SpectralDenoiser, AudioCrypto } from './dsp-kernel.js';
-class HighFidelityPCMExtractor extends AudioWorkletProcessor {
-    constructor(options) {
-        super();
-        const opts = (options && options.processorOptions) ? options.processorOptions : {};
-        this.mode = opts.mode || 'float32'; // 'float64', 'float32', 'int24', or 'int16'
-        this.sampleRateVal = typeof sampleRate !== 'undefined' ? sampleRate : (opts.sampleRate || 48000);
-        this.sampleRateCode = Math.round(this.sampleRateVal);
-        this.sequenceNumber = 0 >>> 0;
-        this.profile = opts.profile || 'normal';
-        this.fecEnabled = opts.fecEnabled === true;
-        this.adaptiveFecLevel = 1;
-        this.fec_target_redundancy = 1;
-        this.fec_interleave_depth = 1;
-        this.burstLossRate = 0.0;
-        this.bandwidthEstimate = 10000000;
-
-        // AQ1/Latency: Dynamic BATCH_SIZE — initialize immediately from profile or batchSize option if passed
-        const targetFrames = opts.batchSize ? opts.batchSize : ((this.profile === 'instant' || this.profile === 'zero') ? 24 : (this.profile === 'esports' || this.profile === 'ultra-fast') ? 48 : 60);
-        this.BATCH_SIZE = Math.max(24, Math.round((this.sampleRateVal / 48000) * targetFrames));
-        this.bufferL = new Float32Array(this.BATCH_SIZE);
-        this.bufferR = new Float32Array(this.BATCH_SIZE);
-        this.bufferIndex = 0;
-
-        // SQ1: DC Blocking filter states (1st-order high-pass at ~5Hz for integer quantization modes)
-        this.dcX_L = 0; this.dcY_L = 0;
-        this.dcX_R = 0; this.dcY_R = 0;
-        this.DC_COEFF = 0.99975;
-
-        // SQ2/SQ3: 4th-Order Psychoacoustic Noise Shaping error feedback states for quantization
-        this.errorL_1 = 0; this.errorL_2 = 0; this.errorL_3 = 0; this.errorL_4 = 0;
-        this.errorR_1 = 0; this.errorR_2 = 0; this.errorR_3 = 0; this.errorR_4 = 0;
-        this.lcgState = 0x12345678;
-        this.prevRawPayload1 = null;
-        this.prevRawPayload2 = null;
-
-        // Option D: Lock-Free SharedArrayBuffer zero-copy IPC with Cache-Aligned indices
-        this.sharedBuffer = null;
-        this.sharedPointers = null;
-        this.sharedPayload = null;
-        this.idxWriteHead = 0;
-        this.idxReadTail = 1;
-        this.idxSeqNum = 2;
-        this.idxByteLen = 3;
-
-        // SQ: The spectral denoiser is a noise gate meant ONLY for microphone capture.
-        // It must NEVER run on the lossless music/system-audio path — below its threshold it
-        // crushes reverb tails, ambience, and low-level detail. Default OFF; a 'set-denoise'
-        // message (mic mode) is the only way to enable it.
-        this.denoiseEnabled = opts.denoise === true;
-
-        this.port.onmessage = (event) => {
-            if (event.data && event.data.command === 'init-dsp-kernel' && event.data.wasmBytes) {
-                try {
-                    const wasm = initSync({ module: event.data.wasmBytes });
-                    // FIX(H4): Use BATCH_SIZE (not the undefined BUFFER_SIZE) for both
-                    // the DspKernel ring capacity and the bufferL/bufferR view lengths.
-                    // Using BUFFER_SIZE fell back to || 65536 and created a 2MB ring for
-                    // a batch-capture worklet that only needs BATCH_SIZE frames.
-                    this.dspKernel = new DspKernel(this.BATCH_SIZE);
-                    this.dspLoudness = new EbuR128LoudnessMeter();
-                    this.dspDenoiser = new SpectralDenoiser();
-                    this.dspMemory = wasm.memory;
-                    this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                    this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                    this.useDspKernel = true;
-                } catch (e) {
-                    console.error('dsp-kernel init failed in extractor:', e);
-                    this.useDspKernel = false;
-                }
-                return;
-            }
-            if (event.data && event.data.command === 'set-e2ee-key' && event.data.key) {
-                if (typeof AudioCrypto !== 'undefined' && this.useDspKernel) {
-                    try {
-                        const hexStr = event.data.key;
-                        // FIX(H3): guard against null return from match() (empty or malformed key)
-                        const matches = hexStr.match(/.{1,2}/g);
-                        if (!matches || matches.length !== 32) {
-                            console.error('Invalid E2EE key length: expected 32 hex bytes, got', matches ? matches.length : 0);
-                        } else {
-                            const bytes = new Uint8Array(matches.map(byte => parseInt(byte, 16)));
-                            if (this.crypto) { this.crypto.free(); }
-                            this.crypto = AudioCrypto.from_key(bytes);
-                        }
-                    } catch (e) {
-                        console.error('Failed to init AudioCrypto in extractor:', e);
-                    }
-                }
-                return;
-            }
-            if (event.data && event.data.type === 'INIT_SHARED_BUFFER' && event.data.sharedBuffer) {
-                this.sharedBuffer = event.data.sharedBuffer;
-                const headerInt32Count = this.sharedBuffer.byteLength >= (256 + 1024) ? 64 : 4;
-                const payloadOffset = headerInt32Count * 4;
-                this.sharedPointers = new Int32Array(this.sharedBuffer, 0, headerInt32Count);
-                this.sharedPayload = new Uint8Array(this.sharedBuffer, payloadOffset);
-                this.idxWriteHead = 0;
-                this.idxReadTail = headerInt32Count === 64 ? 16 : 1;
-                this.idxSeqNum = headerInt32Count === 64 ? 32 : 2;
-                this.idxByteLen = headerInt32Count === 64 ? 48 : 3;
-                return;
-            }
-            if (event.data && (event.data.command === 'network-stats' || typeof event.data.burstLossRate !== 'undefined' || typeof event.data.rtt !== 'undefined' || typeof event.data.jitter !== 'undefined' || event.data.stats)) {
-                const stats = event.data.stats || event.data;
-                if (typeof stats.burstLossRate !== 'undefined') {
-                    this.burstLossRate = parseFloat(stats.burstLossRate) || 0.0;
-                    this.adaptiveFecLevel = this.burstLossRate > 0.02 ? 2 : 1;
-                    if (this.burstLossRate > 0.01 && !this.fecEnabled) {
-                        this.fecEnabled = true;
-                    }
-                }
-                const loss = parseFloat(stats.burstLossRate || stats.lossRate) || this.burstLossRate || 0.0;
-                const jitter = parseFloat(stats.jitter) || 0.0;
-                this.fec_target_redundancy = Math.min(4, Math.max(1, Math.ceil(loss * 10) + (loss > 0.05 ? 1 : 0)));
-                this.fec_interleave_depth = Math.min(8, Math.max(1, Math.round(jitter / 2)));
-            }
-            if (event.data && typeof event.data.bandwidthEstimate !== 'undefined') {
-                this.bandwidthEstimate = event.data.bandwidthEstimate;
-            }
-            if (event.data && typeof event.data.fecEnabled !== 'undefined') {
-                this.fecEnabled = event.data.fecEnabled === true;
-            }
-            if (event.data && typeof event.data.denoise !== 'undefined') {
-                this.denoiseEnabled = event.data.denoise === true;
-            }
-            if (event.data && event.data.mode) {
-                this.mode = event.data.mode;
-                this._explicitMode = true;
-                // Reset noise shaping state on mode switch
-                this.errorL_1 = 0; this.errorL_2 = 0; this.errorL_3 = 0; this.errorL_4 = 0;
-                this.errorR_1 = 0; this.errorR_2 = 0; this.errorR_3 = 0; this.errorR_4 = 0;
-            }
-            if (event.data && event.data.profile) {
-                this.profile = event.data.profile;
-                if ((this.profile === 'native' || this.profile === 'studio') && (!event.data.mode && !this._explicitMode)) {
-                    this.mode = 'float32';
-                }
-            }
-            if (event.data && (event.data.sampleRate || event.data.profile || event.data.batchSize || event.data.mode)) {
-                if (event.data.sampleRate) {
-                    this.sampleRateVal = event.data.sampleRate;
-                    this.sampleRateCode = Math.round(this.sampleRateVal);
-                }
-                const isInstant = this.profile === 'instant' || this.profile === 'zero';
-                const isEsports = isInstant || this.profile === 'esports' || this.profile === 'ultra-fast';
-                const isFastOrFloat = isEsports || this.mode === 'float32' || this.profile === 'auto-max' || this.profile === 'native' || this.profile === 'auto' || this.mode === 'int16';
-                const targetFrames = event.data.batchSize ? event.data.batchSize : (isInstant ? 24 : isEsports ? 48 : isFastOrFloat ? 60 : 120);
-                const newBatchSize = Math.max(24, Math.round((this.sampleRateVal / 48000) * targetFrames));
-                if (newBatchSize !== this.BATCH_SIZE) {
-                    this.BATCH_SIZE = newBatchSize;
-                    this.bufferL = new Float32Array(this.BATCH_SIZE);
-                    this.bufferR = new Float32Array(this.BATCH_SIZE);
-                    this.bufferIndex = 0;
-                    // FIX(L1): was `this.prevRawPayload = null` (undefined property)
-                    // which left prevRawPayload1/2 stale, causing XOR parity corruption
-                    // when the batch size changes but lengths happen to match.
-                    this.prevRawPayload1 = null;
-                    this.prevRawPayload2 = null;
-                    if (this.useDspKernel && this.dspKernel) {
-                        try { this.dspKernel.free(); } catch(e) {}
-                        this.dspKernel = new DspKernel(this.BATCH_SIZE);
-                        if (this.dspMemory) {
-                            this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                            this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                        }
-                    }
-                }
-            }
-            if (event.data && event.data.command === 'inject-pcm' && event.data.buffer) {
-                const ab = event.data.buffer;
-                if (ab.byteLength >= 8 && ab.byteLength % 4 === 0) {
-                    const sampleCount = ab.byteLength / 4 / 2;
-                    const floats = new Float32Array(ab);
-                    for (let i = 0; i < sampleCount; i++) {
-                        let sL = floats[i];
-                        let sR = floats[sampleCount + i];
-                        
-                        if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                            if (this.bufferL.buffer !== this.dspMemory.buffer || this.bufferL.length !== this.BATCH_SIZE) {
-                                this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                                this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                            }
-                        }
-                        
-                        this.bufferL[this.bufferIndex] = sL;
-                        this.bufferR[this.bufferIndex] = sR;
-                        this.bufferIndex++;
-                        
-                        if (this.bufferIndex >= this.BATCH_SIZE) {
-                            if (this.useDspKernel) {
-                                this.dspKernel.set_write_idx(0);
-                                this.dspKernel.process_batch_capture(this.BATCH_SIZE, true);
-                            }
-                            this.flushBuffer();
-                            this.bufferIndex = 0;
-                        }
-                    }
-                }
-            }
-        };
-    }
-
-    nextLCG() {
-        this.lcgState = (Math.imul(this.lcgState, 1664525) + 1013904223) | 0;
-        return (this.lcgState >>> 9) * 1.1920928955078125e-7; // [0, 1) float
-    }
-
-    process(inputs, outputs, parameters) {
-        const input = inputs[0];
-        if (input && input.length > 0) {
-            const leftChannel = input[0];
-            const rightChannel = input[1] || input[0]; // Discrete stereo preservation
-            const frameCount = leftChannel.length;
-            const coeff = this.DC_COEFF;
-            const isFloatMode = (this.mode === 'float32' || this.mode === 'float64');
-
-            if (this.useDspKernel && this.dspKernel && this.dspMemory) {
-                if (this.bufferL.buffer !== this.dspMemory.buffer || this.bufferL.length !== this.BATCH_SIZE) {
-                    this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
-                    this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
-                }
-                for (let i = 0; i < frameCount; i++) {
-                    let sL = leftChannel[i];
-                    let sR = rightChannel[i];
-                    // Denoiser is a noise gate/expander meant ONLY for microphone capture. Running it
-                    // on the music path crushes reverb tails and low-level detail below ~-66 dBFS, which
-                    // destroys the "black background" on lossless audio. Default OFF; opt-in via mic mode.
-                    if (this.denoiseEnabled && this.dspDenoiser) {
-                        sL = this.dspDenoiser.process_channel(0, sL);
-                        sR = this.dspDenoiser.process_channel(1, sR);
-                    }
-                    if (this.dspLoudness) this.dspLoudness.process_sample(sL, sR);
-                    this.bufferL[this.bufferIndex] = sL;
-                    this.bufferR[this.bufferIndex] = sR;
-                    this.bufferIndex++;
-                    if (this.bufferIndex >= this.BATCH_SIZE) {
-                        this.dspKernel.set_write_idx(0);
-                        this.dspKernel.process_batch_capture(this.BATCH_SIZE, true);
-                        this.flushBuffer();
-                        this.bufferIndex = 0;
-                    }
-                }
-            } else {
-                // Legacy JavaScript fallback block pruned via automated maintenance tool (npm run prune-legacy)
-            }
-        }
-        return true;
-    }
-
-    writeHeader(headerView, tag) {
-        // Byte 0: format tag (0 = int16, 1 = float32, 2 = reserved/32-bit int, 3 = float64, 4 = int24, bit 7 = FEC attached)
-        headerView[0] = tag;
-        // Bytes 1-3: sampleRateCode as 24-bit unsigned integer (little-endian)
-        headerView[1] = this.sampleRateCode & 0xFF;
-        headerView[2] = (this.sampleRateCode >> 8) & 0xFF;
-        headerView[3] = (this.sampleRateCode >> 16) & 0xFF;
-        // Bytes 4-7: monotonic sequence number as 32-bit unsigned integer (little-endian)
-        headerView[4] = this.sequenceNumber & 0xFF;
-        headerView[5] = (this.sequenceNumber >> 8) & 0xFF;
-        headerView[6] = (this.sequenceNumber >> 16) & 0xFF;
-        headerView[7] = (this.sequenceNumber >> 24) & 0xFF;
-
-        this.sequenceNumber = (this.sequenceNumber + 1) >>> 0;
-    }
-
-    sendAudioPacket(tag, payloadBytes, writePayloadCallback) {
-        const isInstant = this.profile === 'instant' || this.profile === 'zero';
-        const isEsports = isInstant || this.profile === 'esports' || this.profile === 'ultra-fast';
-        const useFec = isEsports || this.fecEnabled === true || this.adaptiveFecLevel > 1 || this.fec_target_redundancy > 1 || this.burstLossRate > 0.01;
-        const hasPrev1 = useFec && this.prevRawPayload1 && this.prevRawPayload1.byteLength === payloadBytes;
-        const hasPrev2 = useFec && (this.adaptiveFecLevel > 1 || this.fec_target_redundancy > 1 || this.burstLossRate > 0.01) && this.prevRawPayload2 && this.prevRawPayload2.byteLength === payloadBytes;
-
-        const headerLen = 16; // 8-byte base header + 8-byte 64-bit microsecond PTP origin timestamp
-        const totalBytes = headerLen + payloadBytes + (hasPrev1 ? payloadBytes : 0) + (hasPrev2 ? payloadBytes : 0);
-        const packetBuffer = new ArrayBuffer(totalBytes);
-        const headerView = new Uint8Array(packetBuffer, 0, 8);
-
-        this.writeHeader(headerView, tag | (hasPrev1 ? 0x80 : 0) | (hasPrev2 ? 0x40 : 0) | 0x20);
-
-        const timeView = new Float64Array(packetBuffer, 8, 1);
-        // FIX(H5): Only embed a PTP origin timestamp when performance.timeOrigin is
-        // available. Without it, adding 0 gives a timestamp relative to AudioContext
-        // start (not wall clock), which makes receiver-side transit calculation produce
-        // wildly wrong values (e.g. 1753000000ms − 15000ms = incorrect).
-        if (typeof performance !== 'undefined' && performance.timeOrigin) {
-            timeView[0] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + performance.timeOrigin;
-        } else {
-            timeView[0] = 0; // 0 signals 'no PTP timestamp'; receiver skips transit calc
-        }
-
-        // Write primary payload starting at byte 16
-        writePayloadCallback(packetBuffer, 16);
-
-        const primaryView = new Uint8Array(packetBuffer, 16, payloadBytes);
-        if (hasPrev1) {
-            const parityView1 = new Uint8Array(packetBuffer, 16 + payloadBytes, payloadBytes);
-            for (let i = 0; i < payloadBytes; i++) {
-                parityView1[i] = primaryView[i] ^ this.prevRawPayload1[i];
-            }
-        }
-        if (hasPrev2) {
-            const parityView2 = new Uint8Array(packetBuffer, 16 + (hasPrev1 ? payloadBytes : 0) + payloadBytes, payloadBytes);
-            for (let i = 0; i < payloadBytes; i++) {
-                parityView2[i] = primaryView[i] ^ this.prevRawPayload2[i];
-            }
-        }
-
-        // Save current primary payload for next packet's parity (sliding window)
-        if (useFec) {
-            if (!this.prevRawPayload2 || this.prevRawPayload2.byteLength !== payloadBytes) {
-                this.prevRawPayload2 = new Uint8Array(payloadBytes);
-            }
-            if (this.prevRawPayload1 && this.prevRawPayload1.byteLength === payloadBytes) {
-                this.prevRawPayload2.set(this.prevRawPayload1);
-            }
-            if (!this.prevRawPayload1 || this.prevRawPayload1.byteLength !== payloadBytes) {
-                this.prevRawPayload1 = new Uint8Array(payloadBytes);
-            }
-            this.prevRawPayload1.set(primaryView);
-        } else {
-            this.prevRawPayload1 = null;
-            this.prevRawPayload2 = null;
-        }
-
-        // Apply E2EE Encryption if active
-        let finalPacketBytes = new Uint8Array(packetBuffer);
-        let finalPacketBuffer = packetBuffer;
-        if (this.crypto) {
-            const encrypted = this.crypto.encrypt_frame(finalPacketBytes);
-            if (encrypted) {
-                if (this.dspMemory && encrypted.buffer === this.dspMemory.buffer) {
-                    finalPacketBytes = new Uint8Array(encrypted);
-                } else {
-                    finalPacketBytes = encrypted;
-                }
-                finalPacketBuffer = finalPacketBytes.buffer;
-            }
-        }
-
-        // Option D: Using Lock-Free SharedArrayBuffer Atomics IPC when active, or transferable ArrayBuffer fallback
-        if (this.sharedBuffer && this.sharedPointers && this.sharedPayload) {
-            const ringCapacity = this.sharedPayload.length;
-            const pktBytes = finalPacketBytes;
-            const len = pktBytes.length;
-            const writeHead = Atomics.load(this.sharedPointers, this.idxWriteHead);
-            const readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
-            const freeSpace = ringCapacity - ((writeHead - readTail) >>> 0);
-            if (len + 4 <= freeSpace) {
-                const prefixBytes = new Uint8Array(4);
-                new DataView(prefixBytes.buffer).setUint32(0, len, true);
-                
-                const offset = writeHead % ringCapacity;
-                if (offset + 4 <= ringCapacity) {
-                    this.sharedPayload.set(prefixBytes, offset);
-                } else {
-                    const firstPart = ringCapacity - offset;
-                    this.sharedPayload.set(prefixBytes.subarray(0, firstPart), offset);
-                    this.sharedPayload.set(prefixBytes.subarray(firstPart), 0);
-                }
-                
-                const payloadOffset = (writeHead + 4) % ringCapacity;
-                if (payloadOffset + len <= ringCapacity) {
-                    this.sharedPayload.set(pktBytes, payloadOffset);
-                } else {
-                    const firstPart = ringCapacity - payloadOffset;
-                    this.sharedPayload.set(pktBytes.subarray(0, firstPart), payloadOffset);
-                    this.sharedPayload.set(pktBytes.subarray(firstPart), 0);
-                }
-                
-                Atomics.store(this.sharedPointers, this.idxWriteHead, writeHead + len + 4);
-                Atomics.notify(this.sharedPointers, this.idxWriteHead, 1);
-            }
-        } else {
-            this.port.postMessage(finalPacketBuffer, [finalPacketBuffer]);
-        }
-    }
-
-    flushBuffer() {
-        if (this.mode === 'float64') {
-            // IEEE 754 64-Bit Double Precision Float
-            const payloadBytes = this.BATCH_SIZE * 2 * 8;
-            this.sendAudioPacket(3, payloadBytes, (packetBuffer, headerSize) => {
-                const float64View = new Float64Array(packetBuffer, headerSize);
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    float64View[i * 2] = this.bufferL[i];
-                    float64View[i * 2 + 1] = this.bufferR[i];
-                }
-            });
-        } else if (this.mode === 'int24') {
-            // 24-Bit Studio PCM with SQ2: TPDF Dithering & SQ3: 2nd-Order Psychoacoustic Noise Shaping
-            const payloadBytes = this.BATCH_SIZE * 2 * 3;
-            this.sendAudioPacket(4, payloadBytes, (packetBuffer, headerSize) => {
-                const payloadView = new Uint8Array(packetBuffer, headerSize);
-                const ditherScale = 1.0 / 8388608.0;
-                let byteOffset = 0;
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
-                    const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
-
-                    // 4th-Order Lipshitz-Vanderkooy-Wannamaker (F-Weighted)
-                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
-                    let sL = this.bufferL[i] + shapeL;
-                    sL = Math.max(-1, Math.min(1, sL + tpdfL));
-                    let valL = sL < 0 ? sL * 0x800000 : sL * 0x7FFFFF;
-                    let intL = Math.round(valL);
-                    const qFloatL = intL / (intL < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
-                    this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - qFloatL));
-                    intL = intL & 0xFFFFFF;
-                    payloadView[byteOffset] = intL & 0xFF;
-                    payloadView[byteOffset + 1] = (intL >> 8) & 0xFF;
-                    payloadView[byteOffset + 2] = (intL >> 16) & 0xFF;
-                    byteOffset += 3;
-
-                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
-                    let sR = this.bufferR[i] + shapeR;
-                    sR = Math.max(-1, Math.min(1, sR + tpdfR));
-                    let valR = sR < 0 ? sR * 0x800000 : sR * 0x7FFFFF;
-                    let intR = Math.round(valR);
-                    const qFloatR = intR / (intR < 0 ? 0x800000 : 0x7FFFFF);
-                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
-                    this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - qFloatR));
-                    intR = intR & 0xFFFFFF;
-                    payloadView[byteOffset] = intR & 0xFF;
-                    payloadView[byteOffset + 1] = (intR >> 8) & 0xFF;
-                    payloadView[byteOffset + 2] = (intR >> 16) & 0xFF;
-                    byteOffset += 3;
-                }
-            });
-        } else if (this.mode === 'float32') {
-            // IEEE 754 32-Bit Float — Native Bit-Perfect
-            const payloadBytes = this.BATCH_SIZE * 2 * 4;
-            this.sendAudioPacket(1, payloadBytes, (packetBuffer, headerSize) => {
-                const float32View = new Float32Array(packetBuffer, headerSize);
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    float32View[i * 2] = this.bufferL[i];
-                    float32View[i * 2 + 1] = this.bufferR[i];
-                }
-            });
-        } else if (this.mode === 'hybrid') {
-            // v4.0.0 Phase 2: Split-Layer Perceptual Base + Differential PCM Residual Hybrid Encoding
-            const payloadBytes = this.BATCH_SIZE * 2 * 3;
-            this.sendAudioPacket(5, payloadBytes, (packetBuffer, headerSize) => {
-                const payloadView = new Uint8Array(packetBuffer, headerSize);
-                const dv = new DataView(packetBuffer);
-                let resPtr = headerSize + this.BATCH_SIZE * 2;
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    const baseL_int = Math.max(-128, Math.min(127, Math.round(this.bufferL[i] * 127)));
-                    const baseR_int = Math.max(-128, Math.min(127, Math.round(this.bufferR[i] * 127)));
-                    const baseL_float = baseL_int / 127.0;
-                    const baseR_float = baseR_int / 127.0;
-
-                    payloadView[i * 2] = (baseL_int + 128) & 0xFF;
-                    payloadView[i * 2 + 1] = (baseR_int + 128) & 0xFF;
-
-                    const diffL = Math.max(-1.0, Math.min(1.0, this.bufferL[i] - baseL_float));
-                    const diffR = Math.max(-1.0, Math.min(1.0, this.bufferR[i] - baseR_float));
-                    dv.setInt16(resPtr, Math.max(-32768, Math.min(32767, Math.round(diffL * 32767))), true); resPtr += 2;
-                    dv.setInt16(resPtr, Math.max(-32768, Math.min(32767, Math.round(diffR * 32767))), true); resPtr += 2;
-                }
-            });
-        } else {
-            // 16-Bit PCM with SQ2: True TPDF Dithering & SQ3: 2nd-Order E-Weighted Noise Shaping
-            const payloadBytes = this.BATCH_SIZE * 2 * 2;
-            this.sendAudioPacket(0, payloadBytes, (packetBuffer, headerSize) => {
-                const int16View = new Int16Array(packetBuffer, headerSize);
-                const ditherScale = 1.0 / 32768.0;
-                for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
-                    const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
-
-                    let shapeL = this.errorL_1 * 2.033 - this.errorL_2 * 2.165 + this.errorL_3 * 1.959 - this.errorL_4 * 0.827;
-                    let sL = Math.max(-1, Math.min(1, this.bufferL[i] + shapeL + tpdfL));
-                    const intL = Math.max(-32768, Math.min(32767, Math.round(sL * 32767.5 - 0.5)));
-                    this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
-                    this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - (intL / 32767.5)));
-                    int16View[i * 2] = intL;
-
-                    let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
-                    let sR = Math.max(-1, Math.min(1, this.bufferR[i] + shapeR + tpdfR));
-                    const intR = Math.max(-32768, Math.min(32767, Math.round(sR * 32767.5 - 0.5)));
-                    this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
-                    this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - (intR / 32767.5)));
-                    int16View[i * 2 + 1] = intR;
-                }
-            });
-        }
-    }
+//#region src/audio/worklet-polyfills.js
+if (typeof TextDecoder === "undefined") globalThis.TextDecoder = class {
+	decode(bytes) {
+		if (!bytes) return "";
+		let result = "", i = 0;
+		const len = bytes.length;
+		while (i < len) {
+			let byte1 = bytes[i++];
+			if (byte1 < 128) {
+				result += String.fromCharCode(byte1);
+				continue;
+			}
+			let byte2 = bytes[i++];
+			if ((byte1 & 224) === 192) {
+				result += String.fromCharCode((byte1 & 31) << 6 | byte2 & 63);
+				continue;
+			}
+			let byte3 = bytes[i++];
+			if ((byte1 & 240) === 224) {
+				result += String.fromCharCode((byte1 & 15) << 12 | (byte2 & 63) << 6 | byte3 & 63);
+				continue;
+			}
+			let byte4 = bytes[i++];
+			let cp = (byte1 & 7) << 18 | (byte2 & 63) << 12 | (byte3 & 63) << 6 | byte4 & 63;
+			cp -= 65536;
+			result += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023));
+		}
+		return result;
+	}
+};
+if (typeof TextEncoder === "undefined") globalThis.TextEncoder = class {
+	encode(str) {
+		const bytes = [];
+		for (let i = 0; i < str.length; i++) {
+			let code = str.charCodeAt(i);
+			if (code < 128) bytes.push(code);
+			else if (code < 2048) bytes.push(192 | code >> 6, 128 | code & 63);
+			else bytes.push(224 | code >> 12, 128 | code >> 6 & 63, 128 | code & 63);
+		}
+		return new Uint8Array(bytes);
+	}
+};
+//#endregion
+//#region public/wasm-pcm-extractor/wasm-pcm-extractor.js
+/**
+* Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
+*/
+var AsrcPllEngine = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		AsrcPllEngineFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_asrcpllengine_free(ptr, 0);
+	}
+	/**
+	* Get current active PPM drift compensation offset.
+	* @returns {number}
+	*/
+	get_current_ppm() {
+		return wasm.asrcpllengine_get_current_ppm(this.__wbg_ptr);
+	}
+	/**
+	* Get current fractional phase increment (`1.0 + ppm * 1e-6`).
+	* @returns {number}
+	*/
+	get_phase_increment() {
+		return wasm.asrcpllengine_get_phase_increment(this.__wbg_ptr);
+	}
+	/**
+	* @param {number} sample_rate
+	*/
+	constructor(sample_rate) {
+		const ret = wasm.asrcpllengine_new(sample_rate);
+		this.__wbg_ptr = ret;
+		AsrcPllEngineFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Process input stereo sample block (`in_l`, `in_r`) and write continuous resampled
+	* output into (`out_l`, `out_r`). Returns number of output samples generated.
+	* @param {Float32Array} in_l
+	* @param {Float32Array} in_r
+	* @param {Float32Array} out_l
+	* @param {Float32Array} out_r
+	* @returns {number}
+	*/
+	process_block(in_l, in_r, out_l, out_r) {
+		const ptr0 = passArrayF32ToWasm0(in_l, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		const ptr1 = passArrayF32ToWasm0(in_r, wasm.__wbindgen_export2);
+		const len1 = WASM_VECTOR_LEN;
+		var ptr2 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var len2 = WASM_VECTOR_LEN;
+		var ptr3 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var len3 = WASM_VECTOR_LEN;
+		return wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, addHeapObject(out_l), ptr3, len3, addHeapObject(out_r)) >>> 0;
+	}
+	/**
+	* Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
+	* @param {number} ppm
+	*/
+	set_ppm_offset(ppm) {
+		wasm.asrcpllengine_set_ppm_offset(this.__wbg_ptr, ppm);
+	}
+	/**
+	* Set base resampling ratio (e.g., input 48000.0, output 44100.0)
+	* @param {number} input_rate
+	* @param {number} output_rate
+	*/
+	set_ratio(input_rate, output_rate) {
+		wasm.asrcpllengine_set_ratio(this.__wbg_ptr, input_rate, output_rate);
+	}
+	/**
+	* @returns {number}
+	*/
+	get in_rate() {
+		return wasm.__wbg_get_asrcpllengine_in_rate(this.__wbg_ptr);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set in_rate(arg0) {
+		wasm.__wbg_set_asrcpllengine_in_rate(this.__wbg_ptr, arg0);
+	}
+};
+if (Symbol.dispose) AsrcPllEngine.prototype[Symbol.dispose] = AsrcPllEngine.prototype.free;
+var AudioCrypto = class AudioCrypto {
+	static __wrap(ptr) {
+		const obj = Object.create(AudioCrypto.prototype);
+		obj.__wbg_ptr = ptr;
+		AudioCryptoFinalization.register(obj, obj.__wbg_ptr, obj);
+		return obj;
+	}
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		AudioCryptoFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_audiocrypto_free(ptr, 0);
+	}
+	/**
+	* Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
+	* fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
+	* @param {Uint8Array} packet
+	* @returns {Uint8Array | undefined}
+	*/
+	decrypt_frame(packet) {
+		try {
+			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+			const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_export2);
+			const len0 = WASM_VECTOR_LEN;
+			wasm.audiocrypto_decrypt_frame(retptr, this.__wbg_ptr, ptr0, len0);
+			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
+			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
+			let v2;
+			if (r0 !== 0) {
+				v2 = getArrayU8FromWasm0(r0, r1).slice();
+				wasm.__wbindgen_export3(r0, r1 * 1, 1);
+			}
+			return v2;
+		} finally {
+			wasm.__wbindgen_add_to_stack_pointer(16);
+		}
+	}
+	/**
+	* Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
+	* The 8-byte counter prefix is authenticated as associated data so it cannot be
+	* tampered with in transit. Returns None only on the (practically impossible) AEAD error.
+	* @param {Uint8Array} plaintext
+	* @returns {Uint8Array | undefined}
+	*/
+	encrypt_frame(plaintext) {
+		try {
+			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+			const ptr0 = passArray8ToWasm0(plaintext, wasm.__wbindgen_export2);
+			const len0 = WASM_VECTOR_LEN;
+			wasm.audiocrypto_encrypt_frame(retptr, this.__wbg_ptr, ptr0, len0);
+			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
+			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
+			let v2;
+			if (r0 !== 0) {
+				v2 = getArrayU8FromWasm0(r0, r1).slice();
+				wasm.__wbindgen_export3(r0, r1 * 1, 1);
+			}
+			return v2;
+		} finally {
+			wasm.__wbindgen_add_to_stack_pointer(16);
+		}
+	}
+	/**
+	* Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
+	* (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
+	* return `Option`.)
+	* @param {Uint8Array} key_bytes
+	* @returns {AudioCrypto | undefined}
+	*/
+	static from_key(key_bytes) {
+		const ptr0 = passArray8ToWasm0(key_bytes, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		const ret = wasm.audiocrypto_from_key(ptr0, len0);
+		return ret === 0 ? void 0 : AudioCrypto.__wrap(ret);
+	}
+};
+if (Symbol.dispose) AudioCrypto.prototype[Symbol.dispose] = AudioCrypto.prototype.free;
+/**
+* Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
+*/
+var DspKernel = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		DspKernelFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_dspkernel_free(ptr, 0);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_capacity() {
+		return wasm.dspkernel_get_capacity(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_limiter_gain_db() {
+		return wasm.dspkernel_get_limiter_gain_db(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_read_idx() {
+		return wasm.dspkernel_get_read_idx(this.__wbg_ptr);
+	}
+	/**
+	* Returns raw memory pointer for Left ring buffer (zero-copy transfer from JS AudioWorklet).
+	* @returns {number}
+	*/
+	get_ring_l_ptr() {
+		return wasm.dspkernel_get_ring_l_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* Returns raw memory pointer for Right ring buffer (zero-copy transfer from JS AudioWorklet).
+	* @returns {number}
+	*/
+	get_ring_r_ptr() {
+		return wasm.dspkernel_get_ring_r_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_true_peak_db() {
+		return wasm.dspkernel_get_true_peak_db(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_write_idx() {
+		return wasm.dspkernel_get_write_idx(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @param {number} capacity
+	*/
+	constructor(capacity) {
+		const ret = wasm.dspkernel_new(capacity);
+		this.__wbg_ptr = ret;
+		DspKernelFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
+	* Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
+	* @param {number} frames
+	* @param {boolean} apply_limiter
+	* @returns {number}
+	*/
+	process_batch_capture(frames, apply_limiter) {
+		return wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter);
+	}
+	/**
+	* Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
+	* @param {Float32Array} out_l
+	* @param {Float32Array} out_r
+	* @param {number} frames
+	* @param {number} rate_ratio
+	* @param {boolean} use_sinc
+	* @returns {number}
+	*/
+	process_batch_playback(out_l, out_r, frames, rate_ratio, use_sinc) {
+		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var len0 = WASM_VECTOR_LEN;
+		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var len1 = WASM_VECTOR_LEN;
+		return wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, addHeapObject(out_l), ptr1, len1, addHeapObject(out_r), frames, rate_ratio, use_sinc);
+	}
+	/**
+	* Proportional-Integral (PI) Clock Drift Recovery Loop
+	* @param {Float32Array} out_l
+	* @param {Float32Array} out_r
+	* @param {number} frames
+	* @param {number} buffered_frames
+	* @param {number} target_headroom
+	* @param {number} base_rate_ratio
+	* @param {boolean} use_sinc
+	* @returns {number}
+	*/
+	process_batch_playback_pll(out_l, out_r, frames, buffered_frames, target_headroom, base_rate_ratio, use_sinc) {
+		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var len0 = WASM_VECTOR_LEN;
+		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var len1 = WASM_VECTOR_LEN;
+		return wasm.dspkernel_process_batch_playback_pll(this.__wbg_ptr, ptr0, len0, addHeapObject(out_l), ptr1, len1, addHeapObject(out_r), frames, buffered_frames, target_headroom, base_rate_ratio, use_sinc);
+	}
+	/**
+	* Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
+	* (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
+	* `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
+	* three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
+	* @param {number} l
+	* @param {number} r
+	*/
+	push_stereo(l, r) {
+		wasm.dspkernel_push_stereo(this.__wbg_ptr, l, r);
+	}
+	/**
+	* Enable or disable the 4096-tap FIR room correction.
+	* @param {boolean} enabled
+	*/
+	set_fir_enabled(enabled) {
+		wasm.dspkernel_set_fir_enabled(this.__wbg_ptr, enabled);
+	}
+	/**
+	* Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
+	* @param {Float32Array} taps_l
+	* @param {Float32Array} taps_r
+	*/
+	set_fir_taps(taps_l, taps_r) {
+		const ptr0 = passArrayF32ToWasm0(taps_l, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		const ptr1 = passArrayF32ToWasm0(taps_r, wasm.__wbindgen_export2);
+		const len1 = WASM_VECTOR_LEN;
+		wasm.dspkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+	}
+	/**
+	* @param {number} idx
+	*/
+	set_read_idx(idx) {
+		wasm.dspkernel_set_read_idx(this.__wbg_ptr, idx);
+	}
+	/**
+	* @param {number} idx
+	*/
+	set_write_idx(idx) {
+		wasm.dspkernel_set_write_idx(this.__wbg_ptr, idx);
+	}
+	/**
+	* @param {Uint8Array} primary
+	* @param {Uint8Array} parity
+	* @param {Uint8Array} out
+	* @returns {number}
+	*/
+	xor_recover_batch(primary, parity, out) {
+		const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_export2);
+		const len1 = WASM_VECTOR_LEN;
+		var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_export2);
+		var len2 = WASM_VECTOR_LEN;
+		return wasm.dspkernel_xor_recover_batch(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, addHeapObject(out)) >>> 0;
+	}
+};
+if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
+/**
+* Background Worker Orchestrator structure managing offscreen worker state and ring pointers.
+*/
+var DspWorkerOrchestrator = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		DspWorkerOrchestratorFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_dspworkerorchestrator_free(ptr, 0);
+	}
+	/**
+	* Get count of packets recovered via SIMD XOR parity inside the offscreen worker.
+	* @returns {bigint}
+	*/
+	get_fec_recovered_count() {
+		const ret = wasm.dspworkerorchestrator_get_fec_recovered_count(this.__wbg_ptr);
+		return BigInt.asUintN(64, ret);
+	}
+	/**
+	* Get total count of packets processed by the offscreen worker.
+	* @returns {bigint}
+	*/
+	get_processed_count() {
+		const ret = wasm.dspworkerorchestrator_get_processed_count(this.__wbg_ptr);
+		return BigInt.asUintN(64, ret);
+	}
+	/**
+	* @param {number} audio_ring_cap
+	*/
+	constructor(audio_ring_cap) {
+		const ret = wasm.dspworkerorchestrator_new(audio_ring_cap);
+		this.__wbg_ptr = ret;
+		DspWorkerOrchestratorFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Set 6-band room acoustic calibration biquad coefficients for background processing.
+	* @param {boolean} enabled
+	* @param {Float32Array} coeffs
+	*/
+	set_room_correction(enabled, coeffs) {
+		const ptr0 = passArrayF32ToWasm0(coeffs, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		wasm.dspworkerorchestrator_set_room_correction(this.__wbg_ptr, enabled, ptr0, len0);
+	}
+	/**
+	* Decode raw datagram packet, apply background biquad room correction if active,
+	* and push decoded float stereo samples into the target `alignas(64)` SPSC SharedArrayBuffer.
+	* Returns number of stereo samples pushed.
+	*
+	* `ring_header_ptr` points to the 64-byte aligned header of the SharedArrayBuffer:
+	*   offset 0: write_head (u32)
+	*   offset 16: read_tail (u32)
+	*   offset 32: capacity (u32)
+	*   offset 64: payload start (Float32Array interleaving L/R or byte payload)
+	* @param {Uint8Array} packet_data
+	* @param {number} ring_header_ptr
+	* @param {number} ring_payload_ptr
+	* @param {number} ring_payload_cap_samples
+	* @returns {number}
+	*/
+	worker_decode_and_push(packet_data, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) {
+		const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		return wasm.dspworkerorchestrator_worker_decode_and_push(this.__wbg_ptr, ptr0, len0, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) >>> 0;
+	}
+};
+if (Symbol.dispose) DspWorkerOrchestrator.prototype[Symbol.dispose] = DspWorkerOrchestrator.prototype.free;
+/**
+* ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
+*/
+var EbuR128LoudnessMeter = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		EbuR128LoudnessMeterFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_ebur128loudnessmeter_free(ptr, 0);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_integrated_lufs() {
+		return wasm.ebur128loudnessmeter_get_integrated_lufs(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_phase_correlation() {
+		return wasm.ebur128loudnessmeter_get_phase_correlation(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_short_term_lufs() {
+		return wasm.ebur128loudnessmeter_get_short_term_lufs(this.__wbg_ptr);
+	}
+	constructor() {
+		const ret = wasm.ebur128loudnessmeter_new();
+		this.__wbg_ptr = ret;
+		EbuR128LoudnessMeterFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Process a stereo sample through ITU-R BS.1770 K-weighting filters and update energy/phase correlation.
+	* @param {number} l
+	* @param {number} r
+	*/
+	process_sample(l, r) {
+		wasm.ebur128loudnessmeter_process_sample(this.__wbg_ptr, l, r);
+	}
+};
+if (Symbol.dispose) EbuR128LoudnessMeter.prototype[Symbol.dispose] = EbuR128LoudnessMeter.prototype.free;
+var EcdhKeypair = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		EcdhKeypairFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_ecdhkeypair_free(ptr, 0);
+	}
+	/**
+	* @param {Uint8Array} peer_pub_bytes
+	* @returns {Uint8Array}
+	*/
+	derive_shared_secret(peer_pub_bytes) {
+		try {
+			const ptr = this.__destroy_into_raw();
+			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+			const ptr0 = passArray8ToWasm0(peer_pub_bytes, wasm.__wbindgen_export2);
+			const len0 = WASM_VECTOR_LEN;
+			wasm.ecdhkeypair_derive_shared_secret(retptr, ptr, ptr0, len0);
+			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
+			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
+			var r2 = getDataViewMemory0().getInt32(retptr + 8, true);
+			if (getDataViewMemory0().getInt32(retptr + 12, true)) throw takeObject(r2);
+			var v2 = getArrayU8FromWasm0(r0, r1).slice();
+			wasm.__wbindgen_export3(r0, r1 * 1, 1);
+			return v2;
+		} finally {
+			wasm.__wbindgen_add_to_stack_pointer(16);
+		}
+	}
+	/**
+	* @returns {Uint8Array}
+	*/
+	get_public_key() {
+		try {
+			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+			wasm.ecdhkeypair_get_public_key(retptr, this.__wbg_ptr);
+			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
+			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
+			var v1 = getArrayU8FromWasm0(r0, r1).slice();
+			wasm.__wbindgen_export3(r0, r1 * 1, 1);
+			return v1;
+		} finally {
+			wasm.__wbindgen_add_to_stack_pointer(16);
+		}
+	}
+	constructor() {
+		const ret = wasm.ecdhkeypair_new();
+		this.__wbg_ptr = ret;
+		EcdhKeypairFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+};
+if (Symbol.dispose) EcdhKeypair.prototype[Symbol.dispose] = EcdhKeypair.prototype.free;
+var ExtractorKernel = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		ExtractorKernelFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_extractorkernel_free(ptr, 0);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_output_ptr() {
+		return wasm.extractorkernel_get_output_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_ring_l_ptr() {
+		return wasm.extractorkernel_get_ring_l_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_ring_r_ptr() {
+		return wasm.extractorkernel_get_ring_r_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @param {number} capacity
+	* @param {number} sample_rate
+	* @param {number} mode_tag
+	*/
+	constructor(capacity, sample_rate, mode_tag) {
+		const ret = wasm.extractorkernel_new(capacity, sample_rate, mode_tag);
+		this.__wbg_ptr = ret;
+		ExtractorKernelFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Process a batch of captured frames, apply limiter/DC block/dither,
+	* quantize, add FEC parity, and build the packet.
+	* Returns the length of the written packet in bytes.
+	* @param {number} frames
+	* @param {boolean} apply_limiter
+	* @param {number} ptp_time
+	* @returns {number}
+	*/
+	process_block(frames, apply_limiter, ptp_time) {
+		return wasm.extractorkernel_process_block(this.__wbg_ptr, frames, apply_limiter, ptp_time) >>> 0;
+	}
+	/**
+	* @param {number} redundancy
+	*/
+	set_fec_redundancy(redundancy) {
+		wasm.extractorkernel_set_fec_redundancy(this.__wbg_ptr, redundancy);
+	}
+	/**
+	* @param {number} mode_tag
+	*/
+	set_mode(mode_tag) {
+		wasm.extractorkernel_set_mode(this.__wbg_ptr, mode_tag);
+	}
+};
+if (Symbol.dispose) ExtractorKernel.prototype[Symbol.dispose] = ExtractorKernel.prototype.free;
+/**
+* The monolithic Fat Kernel instance wrapping DSP, Crypto, and Jitter Buffer
+*/
+var FatKernel = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		FatKernelFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_fatkernel_free(ptr, 0);
+	}
+	/**
+	* Returns the number of samples currently available in the ring buffer for playback.
+	* This is the primary metric used by the AudioWorklet PLL to measure buffer health.
+	* @returns {number}
+	*/
+	get_buffered_samples() {
+		return wasm.fatkernel_get_buffered_samples(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_output_l_ptr() {
+		return wasm.fatkernel_get_output_l_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_output_r_ptr() {
+		return wasm.fatkernel_get_output_r_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_read_idx() {
+		return wasm.fatkernel_get_read_idx(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_true_peak_db() {
+		return wasm.fatkernel_get_true_peak_db(this.__wbg_ptr);
+	}
+	/**
+	* Returns the total number of audio underruns (buffer starvation events).
+	* @returns {number}
+	*/
+	get_underruns() {
+		return wasm.fatkernel_get_underruns(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @param {number} capacity
+	*/
+	constructor(capacity) {
+		const ret = wasm.fatkernel_new(capacity);
+		this.__wbg_ptr = ret;
+		FatKernelFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Receives a raw network UDP packet from JavaScript
+	* @param {Uint8Array} packet_data
+	*/
+	push_packet(packet_data) {
+		const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		wasm.fatkernel_push_packet(this.__wbg_ptr, ptr0, len0);
+	}
+	/**
+	* Pulls ready audio frames out of the DLL tracker
+	* @param {number} frames
+	* @param {number} smoothed_count
+	* @param {number} target_count
+	* @param {number} ratio
+	* @param {boolean} is_studio
+	* @returns {number}
+	*/
+	read_audio_block(frames, smoothed_count, target_count, ratio, is_studio) {
+		return wasm.fatkernel_read_audio_block(this.__wbg_ptr, frames, smoothed_count, target_count, ratio, is_studio);
+	}
+	/**
+	* @param {string} hex_key
+	* @returns {boolean}
+	*/
+	set_crypto_key(hex_key) {
+		const ptr0 = passStringToWasm0(hex_key, wasm.__wbindgen_export2, wasm.__wbindgen_export4);
+		const len0 = WASM_VECTOR_LEN;
+		return wasm.fatkernel_set_crypto_key(this.__wbg_ptr, ptr0, len0) !== 0;
+	}
+	/**
+	* @param {boolean} enabled
+	*/
+	set_fir_enabled(enabled) {
+		wasm.fatkernel_set_fir_enabled(this.__wbg_ptr, enabled);
+	}
+	/**
+	* @param {Float32Array} l
+	* @param {Float32Array} r
+	*/
+	set_fir_taps(l, r) {
+		const ptr0 = passArrayF32ToWasm0(l, wasm.__wbindgen_export2);
+		const len0 = WASM_VECTOR_LEN;
+		const ptr1 = passArrayF32ToWasm0(r, wasm.__wbindgen_export2);
+		const len1 = WASM_VECTOR_LEN;
+		wasm.fatkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+	}
+	/**
+	* @param {number} idx
+	*/
+	set_read_idx(idx) {
+		wasm.fatkernel_set_read_idx(this.__wbg_ptr, idx);
+	}
+	/**
+	* @returns {number}
+	*/
+	get dropped_packets() {
+		return wasm.__wbg_get_fatkernel_dropped_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get out_of_order_packets() {
+		return wasm.__wbg_get_fatkernel_out_of_order_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get received_packets() {
+		return wasm.__wbg_get_fatkernel_received_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get recovered_packets() {
+		return wasm.__wbg_get_fatkernel_recovered_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get underrun_count() {
+		return wasm.__wbg_get_fatkernel_underrun_count(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set dropped_packets(arg0) {
+		wasm.__wbg_set_fatkernel_dropped_packets(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set out_of_order_packets(arg0) {
+		wasm.__wbg_set_fatkernel_out_of_order_packets(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set received_packets(arg0) {
+		wasm.__wbg_set_fatkernel_received_packets(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set recovered_packets(arg0) {
+		wasm.__wbg_set_fatkernel_recovered_packets(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set underrun_count(arg0) {
+		wasm.__wbg_set_fatkernel_underrun_count(this.__wbg_ptr, arg0);
+	}
+};
+if (Symbol.dispose) FatKernel.prototype[Symbol.dispose] = FatKernel.prototype.free;
+/**
+* 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
+*/
+var HrtfBinauralEngine = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		HrtfBinauralEngineFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_hrtfbinauralengine_free(ptr, 0);
+	}
+	constructor() {
+		const ret = wasm.hrtfbinauralengine_new();
+		this.__wbg_ptr = ret;
+		HrtfBinauralEngineFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* @param {number} l
+	* @param {number} r
+	* @returns {StereoSample}
+	*/
+	process_binaural(l, r) {
+		const ret = wasm.hrtfbinauralengine_process_binaural(this.__wbg_ptr, l, r);
+		return StereoSample.__wrap(ret);
+	}
+	/**
+	* @param {number} width
+	*/
+	set_spatial_width(width) {
+		wasm.hrtfbinauralengine_set_spatial_width(this.__wbg_ptr, width);
+	}
+};
+if (Symbol.dispose) HrtfBinauralEngine.prototype[Symbol.dispose] = HrtfBinauralEngine.prototype.free;
+/**
+* 6-Band Cascaded Biquad Room Acoustic Calibration Filter applied during Sonar EQ compensation.
+*/
+var RoomCorrectionFilter = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		RoomCorrectionFilterFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_roomcorrectionfilter_free(ptr, 0);
+	}
+	constructor() {
+		const ret = wasm.roomcorrectionfilter_new();
+		this.__wbg_ptr = ret;
+		RoomCorrectionFilterFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* @param {number} l
+	* @param {number} r
+	* @returns {StereoSample}
+	*/
+	process_calibration(l, r) {
+		const ret = wasm.roomcorrectionfilter_process_calibration(this.__wbg_ptr, l, r);
+		return StereoSample.__wrap(ret);
+	}
+	/**
+	* Set biquad coefficients for a specific correction band index (0..5).
+	* @param {number} band
+	* @param {number} b0
+	* @param {number} b1
+	* @param {number} b2
+	* @param {number} a1
+	* @param {number} a2
+	*/
+	set_band_coeffs(band, b0, b1, b2, a1, a2) {
+		wasm.roomcorrectionfilter_set_band_coeffs(this.__wbg_ptr, band, b0, b1, b2, a1, a2);
+	}
+	/**
+	* @param {boolean} enabled
+	*/
+	set_enabled(enabled) {
+		wasm.roomcorrectionfilter_set_enabled(this.__wbg_ptr, enabled);
+	}
+};
+if (Symbol.dispose) RoomCorrectionFilter.prototype[Symbol.dispose] = RoomCorrectionFilter.prototype.free;
+/**
+* Real-Time Adaptive Spectral & Noise-Gate Denoiser for Microphone Capture.
+*/
+var SpectralDenoiser = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		SpectralDenoiserFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_spectraldenoiser_free(ptr, 0);
+	}
+	constructor() {
+		const ret = wasm.spectraldenoiser_new();
+		this.__wbg_ptr = ret;
+		SpectralDenoiserFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Process single sample per channel with soft knee downward expander + 1-pole HF smoothing below threshold.
+	* @param {number} channel
+	* @param {number} sample
+	* @returns {number}
+	*/
+	process_channel(channel, sample) {
+		return wasm.spectraldenoiser_process_channel(this.__wbg_ptr, channel, sample);
+	}
+	/**
+	* @param {number} threshold
+	*/
+	set_threshold(threshold) {
+		wasm.spectraldenoiser_set_threshold(this.__wbg_ptr, threshold);
+	}
+};
+if (Symbol.dispose) SpectralDenoiser.prototype[Symbol.dispose] = SpectralDenoiser.prototype.free;
+/**
+* Stereo sample output struct for Wasm ABI compatibility.
+*/
+var StereoSample = class StereoSample {
+	static __wrap(ptr) {
+		const obj = Object.create(StereoSample.prototype);
+		obj.__wbg_ptr = ptr;
+		StereoSampleFinalization.register(obj, obj.__wbg_ptr, obj);
+		return obj;
+	}
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		StereoSampleFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_stereosample_free(ptr, 0);
+	}
+	/**
+	* @returns {number}
+	*/
+	get l() {
+		return wasm.__wbg_get_stereosample_l(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get r() {
+		return wasm.__wbg_get_stereosample_r(this.__wbg_ptr);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set l(arg0) {
+		wasm.__wbg_set_stereosample_l(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set r(arg0) {
+		wasm.__wbg_set_stereosample_r(this.__wbg_ptr, arg0);
+	}
+	/**
+	* @param {number} l
+	* @param {number} r
+	*/
+	constructor(l, r) {
+		const ret = wasm.stereosample_new(l, r);
+		this.__wbg_ptr = ret;
+		StereoSampleFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+};
+if (Symbol.dispose) StereoSample.prototype[Symbol.dispose] = StereoSample.prototype.free;
+/**
+* Zero-GC Packet Pool struct holding linear memory slabs.
+*/
+var WasmPacketPool = class {
+	__destroy_into_raw() {
+		const ptr = this.__wbg_ptr;
+		this.__wbg_ptr = 0;
+		WasmPacketPoolFinalization.unregister(this);
+		return ptr;
+	}
+	free() {
+		const ptr = this.__destroy_into_raw();
+		wasm.__wbg_wasmpacketpool_free(ptr, 0);
+	}
+	/**
+	* Allocate next sequential slot from the ring automatically. Returns `(slot_id, ptr)`.
+	* @returns {number}
+	*/
+	acquire_next_slot() {
+		return wasm.wasmpacketpool_acquire_next_slot(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* Acquire next available circular slot and return pointer to its 1,500-byte memory block.
+	* Returns 0 if slot is out of bounds (should never happen with modular arithmetic).
+	* @param {number} slot_id
+	* @returns {number}
+	*/
+	acquire_slot(slot_id) {
+		return wasm.wasmpacketpool_acquire_slot(this.__wbg_ptr, slot_id) >>> 0;
+	}
+	/**
+	* Get raw pointer to the base of the entire slab buffer in Wasm linear memory.
+	* @returns {number}
+	*/
+	get_pool_base_ptr() {
+		return wasm.wasmpacketpool_get_pool_base_ptr(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* Get fixed size of each slab in bytes (1,500).
+	* @returns {number}
+	*/
+	get_slab_size() {
+		return wasm.wasmpacketpool_get_slab_size(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* Get total number of slots in the pool (1,024).
+	* @returns {number}
+	*/
+	get_slot_count() {
+		return wasm.wasmpacketpool_get_slot_count(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* Check if a given slot index is currently marked active.
+	* @param {number} slot_id
+	* @returns {boolean}
+	*/
+	is_slot_active(slot_id) {
+		return wasm.wasmpacketpool_is_slot_active(this.__wbg_ptr, slot_id) !== 0;
+	}
+	constructor() {
+		const ret = wasm.wasmpacketpool_new();
+		this.__wbg_ptr = ret;
+		WasmPacketPoolFinalization.register(this, this.__wbg_ptr, this);
+		return this;
+	}
+	/**
+	* Release previously acquired slot back to the zero-GC pool.
+	* @param {number} slot_id
+	*/
+	release_slot(slot_id) {
+		wasm.wasmpacketpool_release_slot(this.__wbg_ptr, slot_id);
+	}
+};
+if (Symbol.dispose) WasmPacketPool.prototype[Symbol.dispose] = WasmPacketPool.prototype.free;
+function __wbg_get_imports() {
+	return {
+		__proto__: null,
+		"./wasm-pcm-extractor_bg.js": {
+			__proto__: null,
+			__wbg___wbindgen_copy_to_typed_array_4db0cbe2cc60dbee: function(arg0, arg1, arg2) {
+				new Uint8Array(getObject(arg2).buffer, getObject(arg2).byteOffset, getObject(arg2).byteLength).set(getArrayU8FromWasm0(arg0, arg1));
+			},
+			__wbg___wbindgen_is_function_1ff95bcc5517c252: function(arg0) {
+				return typeof getObject(arg0) === "function";
+			},
+			__wbg___wbindgen_is_object_a27215656b807791: function(arg0) {
+				const val = getObject(arg0);
+				return typeof val === "object" && val !== null;
+			},
+			__wbg___wbindgen_is_string_ea5e6cc2e4141dfe: function(arg0) {
+				return typeof getObject(arg0) === "string";
+			},
+			__wbg___wbindgen_is_undefined_c05833b95a3cf397: function(arg0) {
+				return getObject(arg0) === void 0;
+			},
+			__wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
+				throw new Error(getStringFromWasm0(arg0, arg1));
+			},
+			__wbg_call_a6e5c5dce5018821: function() {
+				return handleError(function(arg0, arg1, arg2) {
+					return addHeapObject(getObject(arg0).call(getObject(arg1), getObject(arg2)));
+				}, arguments);
+			},
+			__wbg_crypto_38df2bab126b63dc: function(arg0) {
+				const ret = getObject(arg0).crypto;
+				return addHeapObject(ret);
+			},
+			__wbg_getRandomValues_c44a50d8cfdaebeb: function() {
+				return handleError(function(arg0, arg1) {
+					getObject(arg0).getRandomValues(getObject(arg1));
+				}, arguments);
+			},
+			__wbg_getRandomValues_cc7f052a444bb2ce: function() {
+				return handleError(function(arg0, arg1) {
+					globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+				}, arguments);
+			},
+			__wbg_length_1f0964f4a5e2c6d8: function(arg0) {
+				return getObject(arg0).length;
+			},
+			__wbg_msCrypto_bd5a034af96bcba6: function(arg0) {
+				const ret = getObject(arg0).msCrypto;
+				return addHeapObject(ret);
+			},
+			__wbg_new_with_length_e6785c33c8e4cce8: function(arg0) {
+				return addHeapObject(new Uint8Array(arg0 >>> 0));
+			},
+			__wbg_node_84ea875411254db1: function(arg0) {
+				const ret = getObject(arg0).node;
+				return addHeapObject(ret);
+			},
+			__wbg_process_44c7a14e11e9f69e: function(arg0) {
+				const ret = getObject(arg0).process;
+				return addHeapObject(ret);
+			},
+			__wbg_prototypesetcall_4770620bbe4688a0: function(arg0, arg1, arg2) {
+				Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), getObject(arg2));
+			},
+			__wbg_randomFillSync_6c25eac9869eb53c: function() {
+				return handleError(function(arg0, arg1) {
+					getObject(arg0).randomFillSync(takeObject(arg1));
+				}, arguments);
+			},
+			__wbg_require_b4edbdcf3e2a1ef0: function() {
+				return handleError(function() {
+					const ret = module.require;
+					return addHeapObject(ret);
+				}, arguments);
+			},
+			__wbg_static_accessor_GLOBAL_4ef717fb391d88b7: function() {
+				const ret = typeof global === "undefined" ? null : global;
+				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+			},
+			__wbg_static_accessor_GLOBAL_THIS_8d1badc68b5a74f4: function() {
+				const ret = typeof globalThis === "undefined" ? null : globalThis;
+				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+			},
+			__wbg_static_accessor_SELF_146583524fe1469b: function() {
+				const ret = typeof self === "undefined" ? null : self;
+				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+			},
+			__wbg_static_accessor_WINDOW_f2829a2234d7819e: function() {
+				const ret = typeof window === "undefined" ? null : window;
+				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+			},
+			__wbg_subarray_3ed232c8a6baee09: function(arg0, arg1, arg2) {
+				return addHeapObject(getObject(arg0).subarray(arg1 >>> 0, arg2 >>> 0));
+			},
+			__wbg_versions_276b2795b1c6a219: function(arg0) {
+				const ret = getObject(arg0).versions;
+				return addHeapObject(ret);
+			},
+			__wbindgen_cast_0000000000000001: function(arg0, arg1) {
+				return addHeapObject(getArrayU8FromWasm0(arg0, arg1));
+			},
+			__wbindgen_cast_0000000000000002: function(arg0, arg1) {
+				return addHeapObject(getStringFromWasm0(arg0, arg1));
+			},
+			__wbindgen_object_clone_ref: function(arg0) {
+				return addHeapObject(getObject(arg0));
+			},
+			__wbindgen_object_drop_ref: function(arg0) {
+				takeObject(arg0);
+			}
+		}
+	};
 }
-registerProcessor('pcm-extractor', HighFidelityPCMExtractor);
+var AsrcPllEngineFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_asrcpllengine_free(ptr, 1));
+var AudioCryptoFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_audiocrypto_free(ptr, 1));
+var DspKernelFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_dspkernel_free(ptr, 1));
+var DspWorkerOrchestratorFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_dspworkerorchestrator_free(ptr, 1));
+var EbuR128LoudnessMeterFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_ebur128loudnessmeter_free(ptr, 1));
+var EcdhKeypairFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_ecdhkeypair_free(ptr, 1));
+var ExtractorKernelFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_extractorkernel_free(ptr, 1));
+var FatKernelFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_fatkernel_free(ptr, 1));
+var HrtfBinauralEngineFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_hrtfbinauralengine_free(ptr, 1));
+var RoomCorrectionFilterFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_roomcorrectionfilter_free(ptr, 1));
+var SpectralDenoiserFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_spectraldenoiser_free(ptr, 1));
+var StereoSampleFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_stereosample_free(ptr, 1));
+var WasmPacketPoolFinalization = typeof FinalizationRegistry === "undefined" ? {
+	register: () => {},
+	unregister: () => {}
+} : new FinalizationRegistry((ptr) => wasm.__wbg_wasmpacketpool_free(ptr, 1));
+function addHeapObject(obj) {
+	if (heap_next === heap.length) heap.push(heap.length + 1);
+	const idx = heap_next;
+	heap_next = heap[idx];
+	heap[idx] = obj;
+	return idx;
+}
+function dropObject(idx) {
+	if (idx < 1028) return;
+	heap[idx] = heap_next;
+	heap_next = idx;
+}
+function getArrayU8FromWasm0(ptr, len) {
+	ptr = ptr >>> 0;
+	return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+}
+var cachedDataViewMemory0 = null;
+function getDataViewMemory0() {
+	if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || cachedDataViewMemory0.buffer.detached === void 0 && cachedDataViewMemory0.buffer !== wasm.memory.buffer) cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
+	return cachedDataViewMemory0;
+}
+var cachedFloat32ArrayMemory0 = null;
+function getFloat32ArrayMemory0() {
+	if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
+	return cachedFloat32ArrayMemory0;
+}
+function getStringFromWasm0(ptr, len) {
+	return decodeText(ptr >>> 0, len);
+}
+var cachedUint8ArrayMemory0 = null;
+function getUint8ArrayMemory0() {
+	if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
+	return cachedUint8ArrayMemory0;
+}
+function getObject(idx) {
+	return heap[idx];
+}
+function handleError(f, args) {
+	try {
+		return f.apply(this, args);
+	} catch (e) {
+		wasm.__wbindgen_export(addHeapObject(e));
+	}
+}
+var heap = new Array(1024).fill(void 0);
+heap.push(void 0, null, true, false);
+var heap_next = heap.length;
+function isLikeNone(x) {
+	return x === void 0 || x === null;
+}
+function passArray8ToWasm0(arg, malloc) {
+	const ptr = malloc(arg.length * 1, 1) >>> 0;
+	getUint8ArrayMemory0().set(arg, ptr / 1);
+	WASM_VECTOR_LEN = arg.length;
+	return ptr;
+}
+function passArrayF32ToWasm0(arg, malloc) {
+	const ptr = malloc(arg.length * 4, 4) >>> 0;
+	getFloat32ArrayMemory0().set(arg, ptr / 4);
+	WASM_VECTOR_LEN = arg.length;
+	return ptr;
+}
+function passStringToWasm0(arg, malloc, realloc) {
+	if (realloc === void 0) {
+		const buf = cachedTextEncoder.encode(arg);
+		const ptr = malloc(buf.length, 1) >>> 0;
+		getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+		WASM_VECTOR_LEN = buf.length;
+		return ptr;
+	}
+	let len = arg.length;
+	let ptr = malloc(len, 1) >>> 0;
+	const mem = getUint8ArrayMemory0();
+	let offset = 0;
+	for (; offset < len; offset++) {
+		const code = arg.charCodeAt(offset);
+		if (code > 127) break;
+		mem[ptr + offset] = code;
+	}
+	if (offset !== len) {
+		if (offset !== 0) arg = arg.slice(offset);
+		ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+		const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+		const ret = cachedTextEncoder.encodeInto(arg, view);
+		offset += ret.written;
+		ptr = realloc(ptr, len, offset, 1) >>> 0;
+	}
+	WASM_VECTOR_LEN = offset;
+	return ptr;
+}
+function takeObject(idx) {
+	const ret = getObject(idx);
+	dropObject(idx);
+	return ret;
+}
+var cachedTextDecoder = new TextDecoder("utf-8", {
+	ignoreBOM: true,
+	fatal: true
+});
+cachedTextDecoder.decode();
+var MAX_SAFARI_DECODE_BYTES = 2146435072;
+var numBytesDecoded = 0;
+function decodeText(ptr, len) {
+	numBytesDecoded += len;
+	if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
+		cachedTextDecoder = new TextDecoder("utf-8", {
+			ignoreBOM: true,
+			fatal: true
+		});
+		cachedTextDecoder.decode();
+		numBytesDecoded = len;
+	}
+	return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
+}
+var cachedTextEncoder = new TextEncoder();
+if (!("encodeInto" in cachedTextEncoder)) cachedTextEncoder.encodeInto = function(arg, view) {
+	const buf = cachedTextEncoder.encode(arg);
+	view.set(buf);
+	return {
+		read: arg.length,
+		written: buf.length
+	};
+};
+var WASM_VECTOR_LEN = 0;
+var wasm;
+function __wbg_finalize_init(instance, module) {
+	wasm = instance.exports;
+	cachedDataViewMemory0 = null;
+	cachedFloat32ArrayMemory0 = null;
+	cachedUint8ArrayMemory0 = null;
+	return wasm;
+}
+function initSync(module) {
+	if (wasm !== void 0) return wasm;
+	if (module !== void 0) if (Object.getPrototypeOf(module) === Object.prototype) ({module} = module);
+	else console.warn("using deprecated parameters for `initSync()`; pass a single object instead");
+	const imports = __wbg_get_imports();
+	if (!(module instanceof WebAssembly.Module)) module = new WebAssembly.Module(module);
+	return __wbg_finalize_init(new WebAssembly.Instance(module, imports), module);
+}
+//#endregion
+//#region src/audio/PCMExtractorWorklet.ts
+var wasmMemory = null;
+var kernel = null;
+var inPtrL = 0;
+var inPtrR = 0;
+var HighFidelityPCMExtractor = class extends AudioWorkletProcessor {
+	constructor(options) {
+		super();
+		const opts = options && options.processorOptions ? options.processorOptions : {};
+		this.modeTag = opts.mode === "float32" ? 1 : opts.mode === "int24" ? 4 : 0;
+		this.sampleRateVal = typeof sampleRate !== "undefined" ? sampleRate : opts.sampleRate || 48e3;
+		this.sampleRateCode = Math.round(this.sampleRateVal);
+		this.BATCH_SIZE = opts.batchSize || 60;
+		this.port.onmessage = (e) => this.handleMessage(e.data);
+	}
+	handleMessage(data) {
+		if (data.command === "init-dsp-kernel" && data.wasmBytes) try {
+			wasmMemory = initSync(data.wasmBytes).memory;
+			kernel = new ExtractorKernel(this.BATCH_SIZE, this.sampleRateCode, this.modeTag);
+			inPtrL = kernel.get_ring_l_ptr();
+			inPtrR = kernel.get_ring_r_ptr();
+			this.port.postMessage({ type: "WASM_LOADED" });
+		} catch (e) {
+			console.error("Failed to load wasm-pcm-extractor:", e);
+		}
+		if (data.mode) {
+			this.modeTag = data.mode === "float32" ? 1 : data.mode === "int24" ? 4 : 0;
+			if (kernel) kernel.set_mode(this.modeTag);
+		}
+		if (data.fecRedundancy !== void 0) {
+			if (kernel) kernel.set_fec_redundancy(data.fecRedundancy);
+		}
+	}
+	process(inputs) {
+		if (!kernel || !inputs[0]?.[0]) return true;
+		const L = inputs[0][0];
+		const R = inputs[0][1] ?? inputs[0][0];
+		const frameCount = L.length;
+		new Float32Array(wasmMemory.buffer, inPtrL, frameCount).set(L);
+		new Float32Array(wasmMemory.buffer, inPtrR, frameCount).set(R);
+		let ptpTime = 0;
+		if (typeof performance !== "undefined" && performance.timeOrigin) ptpTime = (typeof currentTime !== "undefined" ? currentTime * 1e3 : Date.now()) + performance.timeOrigin;
+		const byteLen = kernel.process_block(frameCount, false, ptpTime);
+		if (byteLen > 0) {
+			const outPtr = kernel.get_output_ptr();
+			const packet = new Uint8Array(wasmMemory.buffer, outPtr, byteLen).slice();
+			this.port.postMessage(packet.buffer, [packet.buffer]);
+		}
+		return true;
+	}
+};
+registerProcessor("pcm-extractor", HighFidelityPCMExtractor);
+//#endregion

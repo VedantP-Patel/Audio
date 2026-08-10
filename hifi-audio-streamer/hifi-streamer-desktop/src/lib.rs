@@ -1,5 +1,5 @@
-pub mod asrc;
-pub mod dsp;
+use hifi_core::asrc;
+use hifi_core::dsp;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{Manager, Emitter};
@@ -160,11 +160,26 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 // Sequence number for our UDP packet header (Atomic for zero-lock audio thread execution).
                 let seq = Arc::new(AtomicU32::new(0));
                 let seq_clone = seq.clone();
+                
                 let udp = Arc::new(udp);
-                let udp_clone = udp.clone();
+                let _udp_clone = udp.clone();
                 let stop = stop_flag.clone();
+                
+                // --- SPSC Lock-Free Network Queue ---
+                let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(1024);
+                let tx_clone = tx.clone();
+                
+                let stop_net = stop_flag.clone();
+                std::thread::spawn(move || {
+                    while stop_net.load(Ordering::Relaxed) {
+                        if let Ok(packet) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                            let _ = udp.send(&packet);
+                        }
+                    }
+                });
 
                 let format_str = format_str.clone();
+
                 let key_bytes = if let Some(hex) = key_hex.as_ref() {
                     let mut b = [0u8; 32];
                     if hex.len() == 64 {
@@ -179,12 +194,22 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 
                 let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
 
+                
                 let mut prev_payload1 = vec![0u8; 0];
                 let mut prev_payload2 = vec![0u8; 0];
                 let mut packet_buf = vec![0u8; 4096];
                 
-                // TPDF PRNG state
+                // Pre-compute TPDF Noise Table (65536 entries) to avoid LCG inner-loop overhead
+                let mut tpdf_table = vec![0f32; 65536];
                 let mut lcg_state: u32 = 0x12345678;
+                for i in 0..65536 {
+                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise1 = (lcg_state >> 9) as f32 * 1.1920929e-7;
+                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
+                    tpdf_table[i] = noise1 - noise2;
+                }
+                let mut dither_idx = 0usize;
 
                 let stream = device.build_input_stream(
                     &config,
@@ -270,18 +295,10 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                                 primary_slice[i * 16..i * 16 + 8].copy_from_slice(&lb);
                                 primary_slice[i * 16 + 8..i * 16 + 16].copy_from_slice(&rb);
                             },
-                            4 => { // Int24 + TPDF
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise1 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                let dither_l = noise1 - noise2;
-                                
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise3 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise4 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                let dither_r = noise3 - noise4;
+                            4 => { // Int24 + TPDF (Pre-computed)
+                                let dither_l = tpdf_table[dither_idx & 0xFFFF];
+                                let dither_r = tpdf_table[(dither_idx + 1) & 0xFFFF];
+                                dither_idx = dither_idx.wrapping_add(2);
                                 
                                 let l_i = (l.clamp(-1.0, 1.0) * 8388607.0 + dither_l) as i32;
                                 let r_i = (r.clamp(-1.0, 1.0) * 8388607.0 + dither_r) as i32;
@@ -290,18 +307,10 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                                 primary_slice[i * 6] = lb[0]; primary_slice[i * 6 + 1] = lb[1]; primary_slice[i * 6 + 2] = lb[2];
                                 primary_slice[i * 6 + 3] = rb[0]; primary_slice[i * 6 + 4] = rb[1]; primary_slice[i * 6 + 5] = rb[2];
                             },
-                            0 => { // Int16 + TPDF
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise1 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                let dither_l = noise1 - noise2;
-                                
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise3 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let noise4 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                                let dither_r = noise3 - noise4;
+                            0 => { // Int16 + TPDF (Pre-computed)
+                                let dither_l = tpdf_table[dither_idx & 0xFFFF];
+                                let dither_r = tpdf_table[(dither_idx + 1) & 0xFFFF];
+                                dither_idx = dither_idx.wrapping_add(2);
 
                                 let l_i = (l.clamp(-1.0, 1.0) * 32767.0 + dither_l) as i16;
                                 let r_i = (r.clamp(-1.0, 1.0) * 32767.0 + dither_r) as i16;
@@ -391,7 +400,7 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         }
                     }
 
-                    let _ = udp_clone.send(&packet_buf[..packet_size]);
+                    let _ = tx_clone.try_send(packet_buf[..packet_size].to_vec());
                     } // end chunk loop
                 },
                 move |e| {
@@ -640,12 +649,13 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         let new_vol = params_clone.get_volume();
                         dsp_engine.set_target_volume(new_vol);
 
-                        if let Some(update) = params_clone.take_pending_update() {
-                            dsp_engine.set_eq_enabled(update.eq_enabled);
-                            dsp_engine.set_eq_gains(&update.gains);
-                            dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
-                            dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
+                        let update = params_clone.take_pending_update();
+                        dsp_engine.set_eq_enabled(update.eq_enabled);
+                        if let Some(gains) = &update.gains {
+                            dsp_engine.set_eq_gains(gains);
                         }
+                        dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
+                        dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
 
                         let engine = asrc.as_mut().unwrap();
                         

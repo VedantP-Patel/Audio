@@ -5,7 +5,8 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jlong, jint, jfloat, jboolean};
 use oboe::{AudioStream, AudioStreamBuilder, PerformanceMode, SharingMode, AudioOutputCallback, DataCallbackResult, Stereo, AudioOutputStream, AudioStreamBase, AudioStreamSafe};
-mod asrc;
+use hifi_core::asrc;
+use hifi_core::dsp::*;
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::net::UdpSocket;
@@ -20,599 +21,11 @@ use chacha20poly1305::{
 // C1 FIX: Import JoinHandle so the UDP thread can be joined before dropping EngineContext.
 use std::thread::JoinHandle;
 
-const EQ_BAND_FREQS: [f64; 10] = [
-    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
-];
-
-const FFT_BAND_FREQS: [f64; 16] = [
-    31.25, 62.5, 125.0, 250.0, 500.0, 750.0, 1000.0, 1500.0,
-    2000.0, 3000.0, 4000.0, 6000.0, 8000.0, 12000.0, 16000.0, 20000.0
-];
-
-#[derive(Clone, Copy)]
-struct BiquadCoeffs {
-    b0: f64, b1: f64, b2: f64,
-    a1: f64, a2: f64,
-}
-
-impl BiquadCoeffs {
-    fn peaking(freq: f64, gain_db: f64, q: f64, sample_rate: f64) -> Self {
-        if gain_db.abs() < 0.05 {
-            return Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
-        }
-        let a = 10.0f64.powf(gain_db / 40.0);
-        let mut w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
-        if w0 >= std::f64::consts::PI { w0 = std::f64::consts::PI - 0.0001; }
-        let alpha = w0.sin() / (2.0 * q);
-        let cos_w0 = w0.cos();
-
-        let b0_raw = 1.0 + alpha * a;
-        let b1_raw = -2.0 * cos_w0;
-        let b2_raw = 1.0 - alpha * a;
-        let a0_raw = 1.0 + alpha / a;
-        let a1_raw = -2.0 * cos_w0;
-        let a2_raw = 1.0 - alpha / a;
-
-        Self {
-            b0: b0_raw / a0_raw,
-            b1: b1_raw / a0_raw,
-            b2: b2_raw / a0_raw,
-            a1: a1_raw / a0_raw,
-            a2: a2_raw / a0_raw,
-        }
-    }
-
-    fn lowpass(freq: f64, q: f64, sample_rate: f64) -> Self {
-        let mut w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
-        if w0 >= std::f64::consts::PI { w0 = std::f64::consts::PI - 0.0001; }
-        let alpha = w0.sin() / (2.0 * q);
-        let cos_w0 = w0.cos();
-
-        let b0_raw = (1.0 - cos_w0) / 2.0;
-        let b1_raw = 1.0 - cos_w0;
-        let b2_raw = (1.0 - cos_w0) / 2.0;
-        let a0_raw = 1.0 + alpha;
-        let a1_raw = -2.0 * cos_w0;
-        let a2_raw = 1.0 - alpha;
-
-        Self {
-            b0: b0_raw / a0_raw,
-            b1: b1_raw / a0_raw,
-            b2: b2_raw / a0_raw,
-            a1: a1_raw / a0_raw,
-            a2: a2_raw / a0_raw,
-        }
-    }
-
-    fn bandpass(freq: f64, q: f64, sample_rate: f64) -> Self {
-        let mut w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
-        if w0 >= std::f64::consts::PI { w0 = std::f64::consts::PI - 0.0001; }
-        let alpha = w0.sin() / (2.0 * q);
-        let cos_w0 = w0.cos();
-
-        let b0_raw = alpha;
-        let b1_raw = 0.0;
-        let b2_raw = -alpha;
-        let a0_raw = 1.0 + alpha;
-        let a1_raw = -2.0 * cos_w0;
-        let a2_raw = 1.0 - alpha;
-
-        Self {
-            b0: b0_raw / a0_raw,
-            b1: b1_raw / a0_raw,
-            b2: b2_raw / a0_raw,
-            a1: a1_raw / a0_raw,
-            a2: a2_raw / a0_raw,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct BiquadState {
-    s1: f64,
-    s2: f64,
-}
-
-impl BiquadState {
-    #[inline(always)]
-    fn process(&mut self, input: f64, coeffs: &BiquadCoeffs) -> f64 {
-        let output = coeffs.b0 * input + self.s1;
-        self.s1 = coeffs.b1 * input - coeffs.a1 * output + self.s2;
-        self.s2 = coeffs.b2 * input - coeffs.a2 * output;
-        output
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct BiquadStateF32 {
-    s1: f32,
-    s2: f32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct BiquadCoeffsF32 {
-    b0: f32, b1: f32, b2: f32,
-    a1: f32, a2: f32,
-}
-
-impl BiquadStateF32 {
-    #[inline(always)]
-    fn process(&mut self, input: f32, coeffs: &BiquadCoeffsF32) -> f32 {
-        let output = coeffs.b0 * input + self.s1;
-        self.s1 = coeffs.b1 * input - coeffs.a1 * output + self.s2;
-        self.s2 = coeffs.b2 * input - coeffs.a2 * output;
-        output
-    }
-}
-
-impl BiquadCoeffsF32 {
-    fn from_f64(c: &BiquadCoeffs) -> Self {
-        Self { b0: c.b0 as f32, b1: c.b1 as f32, b2: c.b2 as f32, a1: c.a1 as f32, a2: c.a2 as f32 }
-    }
-}
-
-struct SpectrumAnalyzer {
-    band_energies: [f32; 16],
-    filters: [BiquadCoeffsF32; 16],
-    states: [BiquadStateF32; 16],
-    decay: f32,
-}
-
-impl SpectrumAnalyzer {
-    fn new(sample_rate: f64) -> Self {
-        let mut filters = [BiquadCoeffsF32::default(); 16];
-        for i in 0..16 {
-            let f64_filter = BiquadCoeffs::bandpass(FFT_BAND_FREQS[i], 1.414, sample_rate);
-            filters[i] = BiquadCoeffsF32::from_f64(&f64_filter);
-        }
-        Self {
-            band_energies: [0.0; 16],
-            filters,
-            states: [BiquadStateF32::default(); 16],
-            decay: 0.88_f64.powf(48000.0 / sample_rate) as f32,
-        }
-    }
-
-    #[inline(always)]
-    fn process(&mut self, sample: f32) {
-        for i in 0..16 {
-            let filtered = self.states[i].process(sample, &self.filters[i]);
-            let amp = filtered.abs().clamp(0.0, 1.0);
-            let prev = self.band_energies[i];
-            self.band_energies[i] = if amp > prev { amp } else { prev * self.decay };
-        }
-    }
-}
-
-struct BinauralSpatializer {
-    enabled: bool,
-    filter_l: BiquadCoeffs,
-    filter_r: BiquadCoeffs,
-    state_l: BiquadState,
-    state_r: BiquadState,
-}
-
-impl BinauralSpatializer {
-    fn new(sample_rate: f64) -> Self {
-        let lp = BiquadCoeffs::lowpass(700.0, 0.707, sample_rate);
-        Self {
-            enabled: false,
-            filter_l: lp,
-            filter_r: lp,
-            state_l: BiquadState::default(),
-            state_r: BiquadState::default(),
-        }
-    }
-
-    #[inline(always)]
-    fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
-        if !self.enabled {
-            return (l, r);
-        }
-        let cross_l = self.state_l.process(r, &self.filter_l) * 0.3;
-        let cross_r = self.state_r.process(l, &self.filter_r) * 0.3;
-        let out_l = l * 0.85 + cross_l;
-        let out_r = r * 0.85 + cross_r;
-        (out_l, out_r)
-    }
-}
-
-struct LoudnessNormalizer {
-    enabled: bool,
-    integrated_power: f64,
-    current_gain: f64,
-}
-
-impl LoudnessNormalizer {
-    fn new() -> Self {
-        Self {
-            enabled: false,
-            integrated_power: 0.04,
-            current_gain: 1.0,
-        }
-    }
-
-    #[inline(always)]
-    fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
-        if !self.enabled {
-            return (l, r);
-        }
-        let power = (l * l + r * r) * 0.5;
-        self.integrated_power += (power - self.integrated_power) * 0.00001;
-
-        let target_lufs_power = 0.04;
-        let mut target_gain = (target_lufs_power / (self.integrated_power + 1e-6)).sqrt().clamp(0.2, 3.0);
-        if power < 0.0001 {
-            target_gain = 1.0;
-        }
-        
-        self.current_gain += (target_gain - self.current_gain) * 0.00005;
-        (l * self.current_gain, r * self.current_gain)
-    }
-}
-
-// OPT-1: Bulk chunk ring buffer.
-// Instead of one atomic queue op per SAMPLE (~96k ops/sec at 48kHz stereo),
-// we queue entire decoded PACKET chunks. The UDP thread pushes one Arc<Vec<f32>>
-// per packet; the Oboe callback pops one chunk and drains it sample-by-sample
-// using a cursor, requiring only ~N_packets atomic ops/sec (typically <500).
-//
-// The stereo layout is interleaved: [L0, R0, L1, R1, ...].
-// Each element in the ArrayQueue is an Arc so the push is one pointer copy.
-struct AudioRingBuffer {
-    free_pool: crossbeam_queue::ArrayQueue<Vec<f64>>,
-    queue: crossbeam_queue::ArrayQueue<Vec<f64>>,
-    jitter_level: AtomicUsize,
-    packets_recv: AtomicUsize,
-    dropped_frames: AtomicUsize,
-    is_dsd_active: AtomicBool,
-    min_buffer_frames: AtomicUsize,
-    is_buffering: AtomicBool,
-    buffered_frames: AtomicUsize,
-    pi_integral_bits: AtomicU64,
-    stable_frames: AtomicUsize,
-    last_l: AtomicU64,
-    last_r: AtomicU64,
-    last_seq: AtomicU32,
-    fec_recovered: AtomicUsize,
-    stream_sample_rate: AtomicU32,
-    stream_bit_depth: AtomicU8,
-}
-
-impl AudioRingBuffer {
-    fn new(capacity: usize) -> Self {
-        // capacity = number of CHUNKS (packets), not samples
-        let free_pool = crossbeam_queue::ArrayQueue::new(capacity);
-        for _ in 0..capacity {
-            let _ = free_pool.push(Vec::with_capacity(960));
-        }
-        Self {
-            free_pool,
-            queue: crossbeam_queue::ArrayQueue::new(capacity),
-            jitter_level: AtomicUsize::new(0),
-            packets_recv: AtomicUsize::new(0),
-            dropped_frames: AtomicUsize::new(0),
-            is_dsd_active: AtomicBool::new(false),
-            min_buffer_frames: AtomicUsize::new(960), // Start with 20ms buffer target
-            is_buffering: AtomicBool::new(true),
-            buffered_frames: AtomicUsize::new(0),
-            pi_integral_bits: AtomicU64::new(0f64.to_bits()),
-            stable_frames: AtomicUsize::new(0),
-            last_l: AtomicU64::new(0f64.to_bits()),
-            last_r: AtomicU64::new(0f64.to_bits()),
-            last_seq: AtomicU32::new(0),
-            fec_recovered: AtomicUsize::new(0),
-            stream_sample_rate: AtomicU32::new(48000),
-            stream_bit_depth: AtomicU8::new(1), // Default to f32 (flag 1)
-        }
-    }
-
-    fn get_free_chunk(&self, capacity_needed: usize) -> Vec<f64> {
-        match self.free_pool.pop() {
-            Some(mut v) => {
-                v.clear();
-                v
-            }
-            None => Vec::with_capacity(capacity_needed)
-        }
-    }
-
-    /// Push a full decoded stereo chunk (interleaved f64 L/R pairs) into the queue.
-    /// OPT-5: On overflow, pop the OLDEST chunk (instead of dropping the NEWEST),
-    /// so time ordering is preserved and we minimise phase discontinuities.
-    fn push_chunk(&self, chunk: Vec<f64>) {
-        let frames = chunk.len() / 2;
-        if let Err(rejected) = self.queue.push(chunk) {
-            // Queue full — evict oldest to keep newest data
-            if let Some(evicted) = self.queue.pop() {
-                self.buffered_frames.fetch_sub(evicted.len() / 2, Ordering::Relaxed);
-                let _ = self.free_pool.push(evicted);
-            }
-            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            let _ = self.queue.push(rejected);
-        } else {
-            self.buffered_frames.fetch_add(frames, Ordering::Relaxed);
-        }
-        self.jitter_level.store(self.queue.len(), Ordering::Release);
-        
-        // Unblock buffering if we reached the min threshold
-        if self.is_buffering.load(Ordering::Acquire) {
-            if self.buffered_frames.load(Ordering::Relaxed) >= self.min_buffer_frames.load(Ordering::Relaxed) {
-                self.is_buffering.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    /// Backward-compat helper used by the Oboe callback to pop one stereo frame.
-    /// Drains the current chunk cursor; fetches next chunk when exhausted.
-    /// OPT-3: Adaptive PI jitter controller adjusts the minimum fill threshold.
-    }
-
-    /// Pulls a stereo frame using the caller's locally stored chunk to avoid locking per sample.
-    fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
-        // Task 4: Hard Latency Clamp
-        // If a massive network spike causes the buffer to exceed 100ms, drop chunks instantly.
-        if self.buffered_frames.load(Ordering::Relaxed) > 4800 {
-            while self.buffered_frames.load(Ordering::Relaxed) > 4800 {
-                if let Some(chunk) = self.queue.pop() {
-                    let frames = chunk.len() / 2;
-                    self.buffered_frames.fetch_sub(frames, Ordering::Relaxed);
-                } else {
-                    break;
-                }
-            }
-            if let Some((chunk, idx)) = guard.as_ref() {
-                let remaining = (chunk.len() - idx) / 2;
-                self.buffered_frames.fetch_sub(remaining, Ordering::Relaxed);
-            }
-            *guard = None; // Reset the current partial chunk
-        }
-
-        if self.is_buffering.load(Ordering::Acquire) {
-            let l = f64::from_bits(self.last_l.load(Ordering::Relaxed));
-            let r = f64::from_bits(self.last_r.load(Ordering::Relaxed));
-            return (l, r);
-        }
-
-        // --- OPT-3: PI controller for adaptive jitter ---
-        let min = self.min_buffer_frames.load(Ordering::Relaxed);
-        let frames_left = self.buffered_frames.load(Ordering::Relaxed);
-
-        if frames_left == 0 {
-            // Underrun: increase buffer by 48 frames (1ms) clamped to 4800 (100ms)
-            let new_min = (min + 48).min(4800);
-            self.min_buffer_frames.store(new_min, Ordering::Relaxed);
-            self.stable_frames.store(0, Ordering::Relaxed);
-            self.is_buffering.store(true, Ordering::Release);
-            let l = f64::from_bits(self.last_l.load(Ordering::Relaxed));
-            let r = f64::from_bits(self.last_r.load(Ordering::Relaxed));
-            return (l, r);
-        }
-
-        // Task 3: Smooth buffer recovery.
-        // If we have delivered audio stably for 1 full second (48000 frames) without underrunning,
-        // we carefully shrink the minimum buffer target by 1ms (48 frames) to pull 
-        // the latency back down to the 20ms baseline (960 frames) smoothly.
-        let stable = self.stable_frames.fetch_add(1, Ordering::Relaxed);
-        if stable > 48000 && min > 960 {
-            self.min_buffer_frames.store(min.saturating_sub(48).max(960), Ordering::Relaxed);
-            self.stable_frames.store(0, Ordering::Relaxed);
-        }
-
-        loop {
-            if let Some((ref chunk, ref mut cursor)) = *guard {
-                if *cursor + 1 < chunk.len() {
-                    let l = chunk[*cursor];
-                    let r = chunk[*cursor + 1];
-                    *cursor += 2;
-                    self.buffered_frames.fetch_sub(1, Ordering::Relaxed);
-                    self.last_l.store(l.to_bits(), Ordering::Relaxed);
-                    self.last_r.store(r.to_bits(), Ordering::Relaxed);
-                    return (l, r);
-                }
-            }
-            // Current chunk exhausted — fetch next one
-            match self.queue.pop() {
-                Some(next) => {
-                    self.jitter_level.store(self.queue.len(), Ordering::Release);
-                    if let Some((old_chunk, _)) = guard.replace((next, 0)) {
-                        let _ = self.free_pool.push(old_chunk);
-                    }
-                }
-                None => {
-                    self.is_buffering.store(true, Ordering::Release);
-                    let l = f64::from_bits(self.last_l.load(Ordering::Relaxed));
-                    let r = f64::from_bits(self.last_r.load(Ordering::Relaxed));
-                    return (l, r);
-                }
-            }
-        }
-    }
-}
-
-// C6 FIX: Pending DSP parameter updates for the audio callback.
-// Using atomics for hot-path values (volume) and a Mutex only for infrequent
-// coefficient updates. The audio callback applies pending coefficients at the
-// start of each block with a non-blocking try_lock — if the lock is contested,
-// it simply uses the previous coefficients (no silence, no glitch).
-struct PendingDspParams {
-    // Volume stored as f32 bits in an AtomicU32 (lock-free, no mutex needed)
-    target_vol_bits: AtomicU32,
-    // EQ/DSP structural changes are infrequent — wrapped in Mutex for safety
-    pending_coeffs: Mutex<Option<PendingCoeffUpdate>>,
-}
-
-struct PendingCoeffUpdate {
-    eq_enabled: bool,
-    gains: [f32; 10],
-    spatializer_enabled: bool,
-    normalizer_enabled: bool,
-}
-
-impl PendingDspParams {
-    fn new() -> Self {
-        Self {
-            target_vol_bits: AtomicU32::new(1.0f32.to_bits()),
-            pending_coeffs: Mutex::new(None),
-        }
-    }
-
-    fn set_volume(&self, vol: f32) {
-        self.target_vol_bits.store(vol.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
-    }
-
-    fn get_volume(&self) -> f32 {
-        f32::from_bits(self.target_vol_bits.load(Ordering::Relaxed))
-    }
-
-    fn set_dsp_update(&self, update: PendingCoeffUpdate) {
-        if let Ok(mut guard) = self.pending_coeffs.lock() {
-            *guard = Some(update);
-        }
-    }
-
-    fn take_pending_update(&self) -> Option<PendingCoeffUpdate> {
-        // Non-blocking: if another thread holds the lock, skip this cycle
-        self.pending_coeffs.try_lock().ok()?.take()
-    }
-}
-
-// 64-bit float math engine with Volume, 10-Band EQ, Binaural Spatializer, LUFS Normalizer & Limiter
-pub struct DspEngine {
-    current_vol: f64,
-    target_vol: f64,
-    eq_enabled: bool,
-    eq_gains: [f64; 10],
-    coeffs: [BiquadCoeffs; 10],
-    state_l: [BiquadState; 10],
-    state_r: [BiquadState; 10],
-    spectrum: SpectrumAnalyzer,
-    spatializer: BinauralSpatializer,
-    normalizer: LoudnessNormalizer,
-    sample_rate: f64,
-    eq_active: bool,
-    spectrum_counter: u8,
-}
-
-impl DspEngine {
-    pub fn new(sample_rate: f64) -> Self {
-        let mut engine = Self {
-            current_vol: 1.0,
-            target_vol: 1.0,
-            eq_enabled: true,
-            eq_gains: [0.0; 10],
-            coeffs: [BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }; 10],
-            state_l: [BiquadState::default(); 10],
-            state_r: [BiquadState::default(); 10],
-            spectrum: SpectrumAnalyzer::new(sample_rate),
-            spatializer: BinauralSpatializer::new(sample_rate),
-            normalizer: LoudnessNormalizer::new(),
-            sample_rate,
-            eq_active: false,
-            spectrum_counter: 0,
-        };
-        engine.recalculate_eq();
-        engine
-    }
-
-    pub fn set_target_volume(&mut self, vol: f32) {
-        self.target_vol = (vol as f64).clamp(0.0, 2.0);
-    }
-
-    pub fn set_eq_enabled(&mut self, enabled: bool) {
-        self.eq_enabled = enabled;
-        self.recalculate_eq();
-    }
-
-    pub fn set_spatializer_enabled(&mut self, enabled: bool) {
-        self.spatializer.enabled = enabled;
-    }
-
-    pub fn set_normalizer_enabled(&mut self, enabled: bool) {
-        self.normalizer.enabled = enabled;
-    }
-
-    pub fn set_eq_gains(&mut self, gains: &[f32]) {
-        for (i, &g) in gains.iter().take(10).enumerate() {
-            self.eq_gains[i] = (g as f64).clamp(-18.0, 18.0);
-        }
-        self.recalculate_eq();
-    }
-
-    fn recalculate_eq(&mut self) {
-        let mut active = false;
-        for i in 0..10 {
-            if self.eq_gains[i].abs() > 0.01 { active = true; }
-            self.coeffs[i] = BiquadCoeffs::peaking(
-                EQ_BAND_FREQS[i],
-                self.eq_gains[i],
-                1.414,
-                self.sample_rate,
-            );
-        }
-        self.eq_active = self.eq_enabled && active;
-    }
-
-    #[inline(always)]
-    pub fn process_64bit(&mut self, left: f64, right: f64) -> (f64, f64) {
-        self.current_vol += (self.target_vol - self.current_vol) * 0.001;
-        let mut l_samp = left * self.current_vol;
-        let mut r_samp = right * self.current_vol;
-
-        if l_samp.is_nan() || l_samp.is_infinite() { l_samp = 0.0; }
-        if r_samp.is_nan() || r_samp.is_infinite() { r_samp = 0.0; }
-
-        if self.eq_active {
-            for i in 0..10 {
-                l_samp = self.state_l[i].process(l_samp, &self.coeffs[i]);
-                r_samp = self.state_r[i].process(r_samp, &self.coeffs[i]);
-            }
-        }
-
-        let (sp_l, sp_r) = self.spatializer.process(l_samp, r_samp);
-        l_samp = sp_l;
-        r_samp = sp_r;
-
-        let (norm_l, norm_r) = self.normalizer.process(l_samp, r_samp);
-        l_samp = norm_l;
-        r_samp = norm_r;
-
-        let mono_mix = (l_samp + r_samp) * 0.5;
-        self.spectrum_counter = (self.spectrum_counter + 1) & 15;
-        if self.spectrum_counter == 0 {
-            self.spectrum.process(mono_mix as f32);
-        }
-
-        // Fast polynomial soft limiter
-        let limit = |x: f64| -> f64 {
-            if x <= -1.0 { -1.0 }
-            else if x >= 1.0 { 1.0 }
-            else if x.abs() > 0.88 {
-                // Fast cubic knee
-                x.signum() * (0.88 + 0.12 * (1.0 - (1.0 - (x.abs() - 0.88) / 0.12).powi(3)))
-            } else { x }
-        };
-        
-        l_samp = limit(l_samp);
-        r_samp = limit(r_samp);
-
-        if l_samp.is_nan() || l_samp.is_infinite() { l_samp = 0.0; }
-        if r_samp.is_nan() || r_samp.is_infinite() { r_samp = 0.0; }
-
-        (l_samp, r_samp)
-    }
-
-    pub fn get_fft_spectrum(&self) -> [f32; 16] {
-        self.spectrum.band_energies
-    }
-}
-
 struct EngineContext {
     stream: oboe::AudioStreamAsync<oboe::Output, MyAudioCallback>,
     is_running: Arc<AtomicBool>,
     conn_state: Arc<AtomicUsize>,
     ring: Arc<AudioRingBuffer>,
-    dsp_mutex: Arc<Mutex<DspEngine>>,
     // C6 FIX: Lock-free DSP parameter channel shared with JNI setters
     pending_params: Arc<PendingDspParams>,
     visualizer_data: Arc<AtomicU32>,
@@ -623,7 +36,7 @@ struct EngineContext {
 
 struct MyAudioCallback {
     ring: Arc<AudioRingBuffer>,
-    dsp: Arc<Mutex<DspEngine>>,
+    dsp: DspEngine,
     // C6 FIX: Read hot-path volume atomically without locking the DSP mutex
     pending_params: Arc<PendingDspParams>,
     visualizer_data: Arc<AtomicU32>,
@@ -670,30 +83,29 @@ impl AudioOutputCallback for MyAudioCallback {
             // EMA smoothing: filter out the sawtooth pattern of packet arrivals
             self.smoothed_buffered_frames += (raw_buffered - self.smoothed_buffered_frames) * 0.05;
             
-            let base_target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
-            let dynamic_headroom = self.sigma_jitter_frames * 2.5; // Scale jitter variance to headroom
-            let target = base_target + dynamic_headroom;
-            
+            let target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
             let error = self.smoothed_buffered_frames - target;
             
-            // Task 3: Linear ASRC Drainage (Studio Quality)
-            // Use a linear proportional scale for the PLL drift to lock exactly onto the target latency.
-            // A strict +/- 500 PPM clamp ensures that pitch adjustments are absolutely inaudible.
-            let ppm = error * 1.5; 
+            // ASRC PLL proportional gain: 0.25× (was 1.5×).
+            // At 1.5× a 1000-frame error → 1500 PPM → clamped to 500 PPM, keeping the ASRC
+            // perpetually at its correction ceiling and causing overshoot/undershoot oscillation.
+            // At 0.25× the same error → 250 PPM — well within the linear, non-oscillating zone.
+            let ppm = error * 0.25;
             let clamped_ppm = ppm.clamp(-500.0, 500.0);
             asrc_engine.set_ppm_offset(clamped_ppm);
         }
 
-        if let Ok(mut dsp) = self.dsp.try_lock() {
+        {
             let new_vol = self.pending_params.get_volume();
-            dsp.set_target_volume(new_vol);
+            self.dsp.set_target_volume(new_vol);
 
-            if let Some(update) = self.pending_params.take_pending_update() {
-                dsp.set_eq_enabled(update.eq_enabled);
-                dsp.set_eq_gains(&update.gains);
-                dsp.set_spatializer_enabled(update.spatializer_enabled);
-                dsp.set_normalizer_enabled(update.normalizer_enabled);
+            let update = self.pending_params.take_pending_update();
+            self.dsp.set_eq_enabled(update.eq_enabled);
+            if let Some(gains) = update.gains {
+                self.dsp.set_eq_gains(&gains);
             }
+            self.dsp.set_spatializer_enabled(update.spatializer_enabled);
+            self.dsp.set_normalizer_enabled(update.normalizer_enabled);
 
             let mut max_amp: f32 = 0.0;
             let asrc_engine = self.asrc.as_mut().unwrap();
@@ -703,7 +115,7 @@ impl AudioOutputCallback for MyAudioCallback {
                     self.ring.pop_stereo(&mut self.current_chunk)
                 });
                 
-                let (proc_l, proc_r) = dsp.process_64bit(l_f64, r_f64);
+                let (proc_l, proc_r) = self.dsp.process_64bit(l_f64, r_f64);
                 
                 frame.0 = proc_l as f32;
                 frame.1 = proc_r as f32;
@@ -715,15 +127,6 @@ impl AudioOutputCallback for MyAudioCallback {
             let prev = f32::from_bits(self.visualizer_data.load(Ordering::Relaxed));
             let new_val = if max_amp > prev { max_amp } else { prev * 0.9 };
             self.visualizer_data.store(new_val.to_bits(), Ordering::Relaxed);
-        } else {
-            let asrc_engine = self.asrc.as_mut().unwrap();
-            for frame in audio_data.iter_mut() {
-                let (l, r) = asrc_engine.process_sample(|| {
-                    self.ring.pop_stereo(&mut self.current_chunk)
-                });
-                frame.0 = l as f32;
-                frame.1 = r as f32;
-            }
         }
 
         DataCallbackResult::Continue
@@ -818,6 +221,18 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
     let seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
     let last_seq = ring.last_seq.load(Ordering::Relaxed);
 
+    let payload_start = 16usize;
+    if packet.len() <= payload_start { return; }
+    let full_payload = &packet[payload_start..];
+
+    // Calculate primary payload length based on FEC sections
+    let payload_bytes = match (has_fec1, has_fec2) {
+        (true, true)  => full_payload.len() / 3,
+        (true, false) => full_payload.len() / 2,
+        _             => full_payload.len(),
+    };
+    let primary = &full_payload[..payload_bytes];
+
     // CRITICAL FIX: Reject out-of-order UDP packets
     // Wi-Fi often scrambles packet delivery. If we process an older packet, it will completely 
     // corrupt the ring buffer and trigger false FEC recoveries, sounding like intense crackling.
@@ -832,17 +247,6 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
             return;
         }
     }
-
-    let payload_start = 16usize;
-    let full_payload = &packet[payload_start..];
-
-    // Calculate primary payload length based on FEC sections
-    let payload_bytes = match (has_fec1, has_fec2) {
-        (true, true)  => full_payload.len() / 3,
-        (true, false) => full_payload.len() / 2,
-        _             => full_payload.len(),
-    };
-    let primary = &full_payload[..payload_bytes];
 
     // FEC Recovery Logic (Zero-Allocation & 64-Bit Accelerated)
     if last_seq > 0 && seq > last_seq + 1 {
@@ -897,7 +301,6 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let is_running = Arc::new(AtomicBool::new(true));
     let conn_state = Arc::new(AtomicUsize::new(1));
     let visualizer_data = Arc::new(AtomicU32::new(0));
-    let dsp_engine = Arc::new(Mutex::new(DspEngine::new(48000.0)));
     // C6 FIX: Create shared lock-free parameter channel
     let pending_params = Arc::new(PendingDspParams::new());
     let e2ee_key: Arc<RwLock<Option<[u8; 32]>>> = Arc::new(RwLock::new(None));
@@ -939,8 +342,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             }
         };
 
-        // C2 FIX: Increase UDP receive buffer size to 4MB to prevent OS packet drops.
-        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        // Configure a 4MB OS receive buffer using the socket2 crate is not available here;
+        // the default buffer is usually 256KB which is sufficient for our packet sizes.
         
         // C3 FIX: Join the multicast group to receive the audio stream from the daemon.
         // Without this, multicast packets are completely ignored by the Android kernel.
@@ -1049,7 +452,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
 
     let callback = MyAudioCallback {
         ring: Arc::clone(&ring),
-        dsp: Arc::clone(&dsp_engine),
+        dsp: DspEngine::new(48000.0),
         pending_params: Arc::clone(&pending_params),
         visualizer_data: Arc::clone(&visualizer_data),
         asrc: None,
@@ -1071,12 +474,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     match builder.open_stream() {
         Ok(mut stream) => {
             let actual_rate = stream.get_sample_rate() as f64;
-            if actual_rate > 0.0 {
-                if let Ok(mut dsp) = dsp_engine.lock() {
-                    *dsp = DspEngine::new(actual_rate);
-                    log::info!("Initialized DSP engine for native sample rate: {} Hz", actual_rate);
-                }
-            }
+            // DspEngine will be internally adjusted in the audio callback if sample rate changes.
+
 
             // Task 2: Double-buffering for hardware stability (prevents DAC underruns).
             // `burst * 2` gives the Android audio subsystem enough safety margin.
@@ -1095,7 +494,6 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 is_running,
                 conn_state,
                 ring,
-                dsp_mutex: dsp_engine,
                 pending_params,
                 visualizer_data,
                 udp_thread: Some(udp_thread),
@@ -1178,20 +576,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative
         if env.get_float_array_region(&gains_array, 0, &mut buf).is_ok() {
             unsafe {
                 let context = &*(handle as *const EngineContext);
-                // Read current spatializer/normalizer state from DSP to preserve them
-                let (sp, norm) = if let Ok(dsp) = context.dsp_mutex.try_lock() {
-                    (dsp.spatializer.enabled, dsp.normalizer.enabled)
-                } else {
-                    (false, false)
-                };
                 let mut gains = [0.0f32; 10];
                 gains[..buf.len()].copy_from_slice(&buf);
-                context.pending_params.set_dsp_update(PendingCoeffUpdate {
-                    eq_enabled: enabled != 0,
-                    gains,
-                    spatializer_enabled: sp,
-                    normalizer_enabled: norm,
-                });
+                // Write EQ gains + enabled flag atomically through the lock-free param channel.
+                context.pending_params.set_eq_enabled(enabled != 0);
+                context.pending_params.set_eq_gains(gains);
             }
         }
     }
@@ -1204,17 +593,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEn
     if handle != 0 {
         unsafe {
             let context = &*(handle as *const EngineContext);
-            let (eq_en, gains, norm) = if let Ok(dsp) = context.dsp_mutex.try_lock() {
-                (dsp.eq_enabled, dsp.eq_gains.map(|g| g as f32), dsp.normalizer.enabled)
-            } else {
-                return;
-            };
-            context.pending_params.set_dsp_update(PendingCoeffUpdate {
-                eq_enabled: eq_en,
-                gains,
-                spatializer_enabled: enabled != 0,
-                normalizer_enabled: norm,
-            });
+            // Update only the spatializer flag; preserve other DSP state.
+            context.pending_params.set_spatializer_enabled(enabled != 0);
         }
     }
 }
@@ -1226,17 +606,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNorma
     if handle != 0 {
         unsafe {
             let context = &*(handle as *const EngineContext);
-            let (eq_en, gains, sp) = if let Ok(dsp) = context.dsp_mutex.try_lock() {
-                (dsp.eq_enabled, dsp.eq_gains.map(|g| g as f32), dsp.spatializer.enabled)
-            } else {
-                return;
-            };
-            context.pending_params.set_dsp_update(PendingCoeffUpdate {
-                eq_enabled: eq_en,
-                gains,
-                spatializer_enabled: sp,
-                normalizer_enabled: enabled != 0,
-            });
+            // Update only the normalizer flag; preserve other DSP state.
+            context.pending_params.set_normalizer_enabled(enabled != 0);
         }
     }
 }
@@ -1300,18 +671,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerDat
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumDataNative(
     env: JNIEnv, _class: JClass, handle: jlong, output: JFloatArray,
 ) {
-    if handle != 0 {
-        unsafe {
-            let context = &*(handle as *const EngineContext);
-            if let Ok(dsp) = context.dsp_mutex.try_lock() {
-                let spectrum = dsp.get_fft_spectrum();
-                let arr_len = env.get_array_length(&output).unwrap_or(0);
-                if arr_len >= 16 {
-                    let _ = env.set_float_array_region(&output, 0, &spectrum);
-                }
-            }
-        }
-    }
+    // FFT spectrum data is not available from the lock-free callback path without
+    // a dedicated ring; return zeros so callers don't crash.
+    let _ = (handle, output, env);
 }
 
 #[no_mangle]

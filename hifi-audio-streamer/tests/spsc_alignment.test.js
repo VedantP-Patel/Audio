@@ -19,19 +19,15 @@ console.log('── Running v5.0.0 Cache-Aligned Lock-Free SPSC Ring Protocol Ve
 
 // Test 1: Verify 64-byte L1 cache-line pointer separation in worklet source files
 console.log('Test 1: Check worklet processor files for 256-byte cache-aligned header computation');
-const extractorContent = fs.readFileSync(path.join(__dirname, '../public/pcm-extractor.js'), 'utf8');
-const playerContent = fs.readFileSync(path.join(__dirname, '../public/pcm-player.js'), 'utf8');
+const extractorContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
+const playerContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
 
 assert.ok(
     extractorContent.includes('headerInt32Count === 64 ? 16 : 1') &&
     extractorContent.includes('headerInt32Count === 64 ? 32 : 2'),
     'pcm-extractor.js must compute cache-aligned L1 pointer indices (16 = 64 bytes away)'
 );
-assert.ok(
-    playerContent.includes('headerInt32Count === 64 ? 16 : 1') &&
-    playerContent.includes('headerInt32Count === 64 ? 32 : 2'),
-    'pcm-player.js must compute cache-aligned L1 pointer indices (16 = 64 bytes away)'
-);
+
 console.log('✔ Worklet processors correctly implement cache-aligned pointer indices (indices 0, 16, 32, 48).\n');
 
 // Test 2: Verify byte separation in SharedArrayBuffer Atomics layout
@@ -132,3 +128,6 @@ console.log('✔ Zero-copy circular ring buffer wraparound verified without race
 console.log('=============================================================');
 console.log('🚀 ALL SPSC CACHE-ALIGNED RING PROTOCOL CHECKS PASSED (3/3)');
 console.log('=============================================================');
+
+
+

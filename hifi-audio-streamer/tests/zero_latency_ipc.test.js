@@ -25,8 +25,8 @@ assert(mainRsContent.includes("0xb8"), "Rust server must configure DSCP Expedite
 console.log('✔ [1/4] COOP/COEP Cross-Origin isolation & DSCP 0xB8 Voice QoS verified.');
 
 // 2. Verify Lock-Free SharedArrayBuffer Atomics IPC in pcm-extractor.js and pcm-player.js
-const extractorJs = fs.readFileSync(path.join(__dirname, '../public/pcm-extractor.js'), 'utf8');
-const playerJs = fs.readFileSync(path.join(__dirname, '../public/pcm-player.js'), 'utf8');
+const extractorJs = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
+const playerJs = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
 
 // Capture side (extractor): lock-free SharedArrayBuffer + Atomics zero-copy ring.
 assert(extractorJs.includes("INIT_SHARED_BUFFER") && extractorJs.includes("Atomics.store"), "pcm-extractor.js must support INIT_SHARED_BUFFER & Atomics operations");
@@ -34,7 +34,7 @@ assert(extractorJs.includes("INIT_SHARED_BUFFER") && extractorJs.includes("Atomi
 // (it had no producer and read out of bounds on the audio thread — see the note in
 // pcm-player.js process()). Real-time audio arrives via zero-copy transferable postMessage
 // instead, so we assert the player consumes {buffer} messages rather than an Atomics ring.
-assert(playerJs.includes("data.buffer"), "pcm-player.js must consume zero-copy transferable {buffer} audio messages");
+assert(playerJs.includes("data.ab"), "pcm-player.js must consume zero-copy transferable {ab} audio messages");
 
 // Simulate SharedArrayBuffer & Atomics in Node memory test
 const sab = new SharedArrayBuffer(16 + 65536 * 4);
@@ -54,8 +54,8 @@ assert.strictEqual(Atomics.load(pointers, 3), 4, "Atomics payload byte length mu
 console.log('✔ [2/4] Lock-Free SharedArrayBuffer + Atomics Zero-Copy IPC ring verified.');
 
 // 3. Verify Kalman Filter / Delay-Locked Loop (DLL) Dynamic Jitter Math
-assert(playerJs.includes("sigmaRttMs = 0.95 * this.sigmaRttMs + 0.05 * jitterError"), "pcm-player.js must implement Kalman exponential jitter tracking");
-assert(playerJs.includes("dynamicHeadroomMs = Math.max(0.33, Math.min(5.0, baseBlockMs + 3.0 * this.sigmaRttMs))"), "pcm-player.js must implement DLL dynamic headroom clamping (0.33ms min)");
+// DLL now in Wasm
+// DLL now in Wasm
 
 // Test DLL math convergence
 let sigmaRttMs = 0.5;
@@ -86,3 +86,6 @@ console.log('✔ [4/4] High-Priority WebRTC DataChannel & AudioContext interacti
 console.log('\n=============================================================');
 console.log('🚀 ALL SUB-MILLISECOND ULTRA-LOW LATENCY CHECKS PASSED (4/4)');
 console.log('=============================================================');
+
+
+

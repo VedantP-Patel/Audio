@@ -90,3 +90,5 @@ assert(diffLarge !== 1, 'Diff > 1 must not trigger single-packet XOR parity reco
 console.log('✔ Gap Δ > 2 bypasses XOR parity and triggers standard concealment.');
 
 console.log('\n✅ ALL XOR PARITY FEC RECOVERY UNIT TESTS PASSED!');
+
+
