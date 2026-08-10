@@ -132,13 +132,13 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
                                 if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
                                     if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
-                                        // Bug 6 Fix: Extract IP and force port 41234
+                                        // TCP target uses port 41234 on Android
                                         if let Some(ip_only) = first.split(':').next() {
                                             target_ip = format!("{}:41234", ip_only);
                                         } else {
                                             target_ip = first.to_string();
                                         }
-                                        log::info!("Discovered direct Android listener: {}", target_ip);
+                                        log::info!("Discovered direct Android TCP listener: {}", target_ip);
                                     }
                                 }
                             }
@@ -146,9 +146,17 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     }
                 }
 
-                let udp = match UdpSocket::bind("0.0.0.0:0") {
-                    Ok(s) => { let _ = s.connect(&target_ip); s }
-                    Err(e) => { log::error!("OPT-4: UDP bind failed: {}", e); return; }
+                let tcp_stream = match std::net::TcpStream::connect_timeout(&target_ip.parse().unwrap(), std::time::Duration::from_secs(3)) {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true); // Disable Nagle's algorithm for low latency
+                        s
+                    }
+                    Err(e) => {
+                        log::error!("OPT-4: TCP connection failed to {}: {}", target_ip, e);
+                        // Retry after waiting, user might not have app open yet
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        continue;
+                    }
                 };
 
                 let sample_rate = default_config.sample_rate().0;
@@ -157,12 +165,12 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 let mut config: cpal::StreamConfig = default_config.into();
                 config.buffer_size = cpal::BufferSize::Default;
 
-                // Sequence number for our UDP packet header (Atomic for zero-lock audio thread execution).
+                // Sequence number for our packet header
                 let seq = Arc::new(AtomicU32::new(0));
                 let seq_clone = seq.clone();
                 
-                let udp = Arc::new(udp);
-                let _udp_clone = udp.clone();
+                let tcp_arc = Arc::new(std::sync::Mutex::new(tcp_stream));
+                let _tcp_clone = tcp_arc.clone();
                 let stop = stop_flag.clone();
                 
                 // --- SPSC Lock-Free Network Queue ---
@@ -171,9 +179,16 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 
                 let stop_net = stop_flag.clone();
                 std::thread::spawn(move || {
+                    use std::io::Write;
                     while stop_net.load(Ordering::Relaxed) {
                         if let Ok(packet) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                            let _ = udp.send(&packet);
+                            if let Ok(mut stream) = tcp_arc.lock() {
+                                if stream.write_all(&packet).is_err() {
+                                    log::error!("TCP connection broken");
+                                    stop_net.store(false, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
                         }
                     }
                 });
@@ -217,11 +232,9 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     if !stop.load(Ordering::Relaxed) { return; }
 
                     let total_frames = data.len() / channels.max(1);
-                    // CRITICAL FIX: To fit BOTH the audio AND the FEC recovery layer inside 
-                    // a single 1400-byte MTU packet (to prevent fragmentation), the maximum 
-                    // chunk size for Float32 stereo is 64 frames (512 bytes payload).
-                    // 512 (primary) + 512 (FEC) + 16 (header) = 1040 bytes! Perfect!
-                    let chunk_size = 64; 
+                    // For TCP, we can use larger chunk sizes since we don't worry about MTU fragmentation
+                    // Let's use 128 frames (2.6ms @ 48kHz) to slightly reduce TCP overhead
+                    let chunk_size = 128; 
                     
                     let (bytes_per_sample, format_flag) = match format_str.as_str() {
                         "float64" => (8, 3u8),
@@ -238,31 +251,17 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         let process_data = &data[start_frame * channels..(start_frame + frames) * channels];
                         
                         let payload_bytes = frames * 2 * bytes_per_sample; // stereo
-                        let mut has_fec1 = prev_payload1.len() == payload_bytes;
-                        let mut has_fec2 = prev_payload2.len() == payload_bytes;
-
-                        // Task 2: Dynamic MTU Enforcement
-                        // Ensure UDP packet does not exceed 1400 bytes to prevent Wi-Fi fragmentation.
-                        if header_size + payload_bytes * 3 > 1400 {
-                            has_fec2 = false; // Drop FEC2 if too big
-                        }
-                        if header_size + payload_bytes * 2 > 1400 {
-                            has_fec1 = false; // Drop FEC1 if still too big
-                        }
                         
-                        let mut packet_size = header_size + payload_bytes;
-                        if has_fec1 { packet_size += payload_bytes; }
-                        if has_fec2 { packet_size += payload_bytes; }
+                        // TCP has no FEC requirement!
+                        let packet_size = header_size + payload_bytes;
                     
                     if packet_buf.len() < packet_size + 16 { // +16 for potential MAC
                         packet_buf.resize(packet_size + 16, 0);
                     }
                     
                     // Flags: 1 = float32, 0 = int16, 3 = float64, 4 = int24
-                    // 0x80 = fec1, 0x40 = fec2
-                    let mut flags = format_flag;
-                    if has_fec1 { flags |= 0x80; }
-                    if has_fec2 { flags |= 0x40; }
+                    // (FEC bits 0x80 and 0x40 are no longer set)
+                    let flags = format_flag;
                     
                     packet_buf[0] = flags;
                     let sr = sample_rate;
@@ -328,79 +327,33 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         }
                     }
                     
-                    // Write FEC parity using 64-bit SIMD XOR chunks
-                    if has_fec1 || has_fec2 {
-                        let (primary_part, rest) = packet_buf[primary_start..].split_at_mut(payload_bytes);
-                        let primary_src = &primary_part[..payload_bytes];
-                        let mut fec_offset = 0;
-
-                        if has_fec1 {
-                            let dst = &mut rest[fec_offset..fec_offset + payload_bytes];
-                            let chunks_src = primary_src.chunks_exact(8);
-                            let chunks_prev = prev_payload1.chunks_exact(8);
-                            let chunks_dst = dst.chunks_exact_mut(8);
-                            for ((s, p), d) in chunks_src.zip(chunks_prev).zip(chunks_dst) {
-                                let s_u64 = u64::from_le_bytes(s.try_into().unwrap());
-                                let p_u64 = u64::from_le_bytes(p.try_into().unwrap());
-                                d.copy_from_slice(&(s_u64 ^ p_u64).to_le_bytes());
-                            }
-                            
-                            // Handle remainder if payload_bytes is not multiple of 8 (e.g. 24-bit audio can have weird lengths)
-                            let rem = payload_bytes % 8;
-                            if rem > 0 {
-                                let start = payload_bytes - rem;
-                                for j in start..payload_bytes {
-                                    rest[fec_offset + j] = primary_src[j] ^ prev_payload1[j];
-                                }
-                            }
-                            fec_offset += payload_bytes;
-                        }
-
-                        if has_fec2 {
-                            let dst = &mut rest[fec_offset..fec_offset + payload_bytes];
-                            let chunks_src = primary_src.chunks_exact(8);
-                            let chunks_prev = prev_payload2.chunks_exact(8);
-                            let chunks_dst = dst.chunks_exact_mut(8);
-                            for ((s, p), d) in chunks_src.zip(chunks_prev).zip(chunks_dst) {
-                                let s_u64 = u64::from_le_bytes(s.try_into().unwrap());
-                                let p_u64 = u64::from_le_bytes(p.try_into().unwrap());
-                                d.copy_from_slice(&(s_u64 ^ p_u64).to_le_bytes());
-                            }
-                            
-                            let rem = payload_bytes % 8;
-                            if rem > 0 {
-                                let start = payload_bytes - rem;
-                                for j in start..payload_bytes {
-                                    rest[fec_offset + j] = primary_src[j] ^ prev_payload2[j];
-                                }
-                            }
-                        }
-                    }
+                                      let mut final_size = packet_size;
                     
-                    // Shift window for next iteration
-                    if prev_payload2.len() != payload_bytes { prev_payload2.resize(payload_bytes, 0); }
-                    if prev_payload1.len() != payload_bytes { prev_payload1.resize(payload_bytes, 0); }
-                    prev_payload2.copy_from_slice(&prev_payload1);
-                    prev_payload1.copy_from_slice(&packet_buf[primary_start..primary_end]);
-
-                    // E2EE Encryption
-                    if let Some(c) = cipher.as_ref() {
-                        let mut nbuf = [0u8; 12];
-                        let sv_u64 = sv as u64;
-                        nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                        let nonce = Nonce::from(nbuf);
-                        
+                    // Phase 7 E2EE Encryption
+                    if let Some(c) = &cipher {
                         let aad = &packet_buf[0..8];
                         let pt = &packet_buf[8..packet_size];
                         
+                        let sv = sv as u64;
+                        let mut nbuf = [0u8; 12];
+                        nbuf[0..8].copy_from_slice(&sv.to_le_bytes());
+                        let nonce = Nonce::from(nbuf);
+                        
                         if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
-                            // Copy ciphertext back into buffer
                             packet_buf[8..8+ct.len()].copy_from_slice(&ct);
-                            packet_size = 8 + ct.len();
+                            final_size = 8 + ct.len();
                         }
                     }
 
-                    let _ = tx_clone.try_send(packet_buf[..packet_size].to_vec());
+                    // For TCP, prefix packet with its 4-byte length
+                    let mut tcp_packet = Vec::with_capacity(4 + final_size);
+                    tcp_packet.extend_from_slice(&(final_size as u32).to_le_bytes());
+                    tcp_packet.extend_from_slice(&packet_buf[..final_size]);
+                    
+                    if tx_clone.try_send(tcp_packet).is_err() {
+                        // Queue full, drop packet
+                    }
+                    
                     } // end chunk loop
                 },
                 move |e| {

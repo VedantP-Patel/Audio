@@ -9,7 +9,8 @@ use hifi_core::asrc;
 use hifi_core::dsp::*;
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, AtomicU64, AtomicU8, Ordering};
-use std::net::UdpSocket;
+use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
 use std::thread;
 use std::time::Duration;
 use crossbeam_queue::ArrayQueue;
@@ -80,17 +81,16 @@ impl AudioOutputCallback for MyAudioCallback {
             let diff = (raw_buffered - self.smoothed_buffered_frames).abs();
             self.sigma_jitter_frames += (diff - self.sigma_jitter_frames) * 0.01;
             
-            // EMA smoothing: filter out the sawtooth pattern of packet arrivals
-            self.smoothed_buffered_frames += (raw_buffered - self.smoothed_buffered_frames) * 0.05;
+            // EMA smoothing: filter out massive TCP delivery bursts by using an ultra-slow filter
+            // 0.0001 means it takes several seconds to adapt, ignoring 100ms TCP spikes completely.
+            self.smoothed_buffered_frames += (raw_buffered - self.smoothed_buffered_frames) * 0.0001;
             
             let target = self.ring.min_buffer_frames.load(Ordering::Relaxed) as f32;
             let error = self.smoothed_buffered_frames - target;
             
-            // ASRC PLL proportional gain: 0.25× (was 1.5×).
-            // At 1.5× a 1000-frame error → 1500 PPM → clamped to 500 PPM, keeping the ASRC
-            // perpetually at its correction ceiling and causing overshoot/undershoot oscillation.
-            // At 0.25× the same error → 250 PPM — well within the linear, non-oscillating zone.
-            let ppm = error * 0.25;
+            // ASRC PLL proportional gain: ultra-low (0.01) to only correct hardware drift.
+            // This prevents audible pitch wobble ("poor sound quality") when TCP bursts arrive.
+            let ppm = error * 0.01;
             let clamped_ppm = ppm.clamp(-500.0, 500.0);
             asrc_engine.set_ppm_offset(clamped_ppm);
         }
@@ -233,55 +233,29 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
     };
     let primary = &full_payload[..payload_bytes];
 
-    // CRITICAL FIX: Reject out-of-order UDP packets
-    // Wi-Fi often scrambles packet delivery. If we process an older packet, it will completely 
-    // corrupt the ring buffer and trigger false FEC recoveries, sounding like intense crackling.
-    if last_seq > 0 {
-        if seq <= last_seq && (last_seq - seq) < 1000 {
-            return; // Drop out-of-order or duplicate packet
-        }
-        if seq > last_seq + 1000 {
-            // Massive jump (e.g. sender restarted), reset sequence
-            ring.last_seq.store(seq, Ordering::Relaxed);
-            decode_and_push(primary, format, ring);
-            return;
-        }
-    }
-
-    // FEC Recovery Logic (Zero-Allocation & 64-Bit Accelerated)
-    if last_seq > 0 && seq > last_seq + 1 {
-        let mut scratch = [0u8; 4096];
-        let safe_len = payload_bytes.min(4096);
-
-        if seq == last_seq + 2 && has_fec1 {
-            let parity1 = &full_payload[payload_bytes..payload_bytes * 2];
-            // Recover seq - 1 using parity1
-            for i in 0..safe_len {
-                scratch[i] = primary[i] ^ parity1[i];
-            }
-            decode_and_push(&scratch[..safe_len], format, ring);
-            ring.fec_recovered.fetch_add(1, Ordering::Relaxed);
-        } else if seq == last_seq + 3 && has_fec2 && has_fec1 {
-            // Recover seq - 2 using parity2
-            let parity2 = &full_payload[payload_bytes * 2..payload_bytes * 3];
-            for i in 0..safe_len {
-                scratch[i] = primary[i] ^ parity2[i];
-            }
-            decode_and_push(&scratch[..safe_len], format, ring);
-            ring.fec_recovered.fetch_add(1, Ordering::Relaxed);
-
-            // Recover seq - 1 using parity1
-            let parity1 = &full_payload[payload_bytes..payload_bytes * 2];
-            for i in 0..safe_len {
-                scratch[i] = primary[i] ^ parity1[i];
-            }
-            decode_and_push(&scratch[..safe_len], format, ring);
-            ring.fec_recovered.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    
+    // With TCP, packets are guaranteed in-order and lossless. We no longer need FEC parity
+    // or out-of-order sequence rejection! We just decode and push.
     ring.last_seq.store(seq, Ordering::Relaxed);
     decode_and_push(primary, format, ring);
+}
+
+fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
+    let mut total = 0;
+    while total < buf.len() && is_running.load(Ordering::Relaxed) {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")),
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                // Yield to prevent CPU spinning on timeout
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !is_running.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Stopped"));
+    }
+    Ok(())
 }
 
 #[no_mangle]
@@ -324,45 +298,28 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             log::info!("OPT-7: UDP thread elevated to SCHED_FIFO priority 1");
         }
         let mut port = 41234;
-        let socket = loop {
-            match UdpSocket::bind(format!("0.0.0.0:{}", port)) {
-                Ok(s) => {
-                    // C8 FIX: Configure a read timeout so the UDP thread can check `is_running`
-                    // and gracefully exit, avoiding a deadlock (ANR) on teardown.
-                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
-                    break s;
+        let listener = loop {
+            match TcpListener::bind(format!("0.0.0.0:{}", port)) {
+                Ok(l) => {
+                    let _ = l.set_nonblocking(true); // check is_running
+                    break l;
                 }
                 Err(_) => {
                     port += 1;
                     if port > 42000 {
-                        log::error!("Failed to bind to any UDP port in range 41234-42000");
+                        log::error!("Failed to bind to any TCP port in range 41234-42000");
                         return;
                     }
                 }
             }
         };
 
-        // Configure a 4MB OS receive buffer using the socket2 crate is not available here;
-        // the default buffer is usually 256KB which is sufficient for our packet sizes.
+        log::info!("TCP Receiver listening on 0.0.0.0:{}", port);
+        conn_state_clone.store(2, Ordering::Relaxed); // Listening
         
-        // C3 FIX: Join the multicast group to receive the audio stream from the daemon.
-        // Without this, multicast packets are completely ignored by the Android kernel.
-        let multi_addr = "239.255.0.1".parse().unwrap();
-        let any_addr = "0.0.0.0".parse().unwrap();
-        let _ = socket.join_multicast_v4(&multi_addr, &any_addr);
-        
-        let target_addr_opt = if !target_ip_clone.is_empty() && target_ip_clone != "0.0.0.0" {
-            format!("{}:41234", target_ip_clone).parse::<std::net::SocketAddr>().ok()
-        } else {
-            None
-        };
-        
-        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(41234);
+        let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(41234);
 
         if let Some(target_addr) = target_addr_opt {
-            let _ = socket.send_to(b"HIFI_PING", target_addr);
-            log::info!("Sent initial UDP ping/punch packet to {}", target_addr);
-            
             // Spawn HTTP keepalive thread to bypass Windows Firewall
             let is_running_ka = is_running_clone.clone();
             let target_ip_ka = target_ip_clone.clone();
@@ -371,16 +328,14 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 while is_running_ka.load(Ordering::Acquire) {
                     if last_ka.elapsed().as_millis() >= 1000 {
                         last_ka = std::time::Instant::now();
-                        for port in &[3001, 3002, 3000] {
+                        for http_port in &[3001, 3002, 3000] {
                             let clean_ip = target_ip_ka.trim();
-                            if let Ok(server_addr) = format!("{}:{}", clean_ip, port).parse::<std::net::SocketAddr>() {
+                            if let Ok(server_addr) = format!("{}:{}", clean_ip, http_port).parse::<std::net::SocketAddr>() {
                                 if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(500)) {
-                                    let req = format!("GET /api/register_receiver?port={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", local_port, clean_ip, port);
+                                    let req = format!("GET /api/register_receiver?port={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", local_port, clean_ip, http_port);
                                     let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
-                                    log::info!("Sent HTTP registration ping to {}:{} (local port {})", target_ip_ka, port, local_port);
+                                    log::info!("Sent HTTP registration ping to {}:{} (local port {})", target_ip_ka, http_port, local_port);
                                     break;
-                                } else if let Err(e) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(500)) {
-                                    log::error!("HTTP registration to {}:{} failed: {}", target_ip_ka, port, e);
                                 }
                             }
                         }
@@ -389,65 +344,84 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 }
             });
         }
-        
-        let mut last_keepalive = std::time::Instant::now();
-        let mut buf = vec![0u8; 65536];
-        
-        while is_running_clone.load(Ordering::Acquire) {
-            if let Some(target_addr) = target_addr_opt {
-                if last_keepalive.elapsed().as_secs() > 1 {
-                    let _ = socket.send_to(b"HIFI_PING", target_addr);
-                    last_keepalive = std::time::Instant::now();
-                }
-            }
-            match socket.recv_from(&mut buf) {
-                Ok((mut size, _src)) => {
-                    conn_state_clone.store(2, Ordering::Release);
-                    
-                    // Phase 7 E2EE Decryption
-                    let mut is_decrypted = false;
-                    let mut decrypt_failed = false;
-                    if size >= 24 { // minimum size for 16-byte header + 16-byte Poly1305 MAC
-                        if let Ok(guard) = e2ee_key_clone.read() {
-                            if let Some(key_bytes) = &*guard {
-                                let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
+
+        while is_running_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, addr)) => {
+                    log::info!("TCP Sender connected from: {}", addr);
+                    conn_state_clone.store(3, Ordering::Relaxed); // Connected
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = stream.set_nodelay(true); // Disable Nagle's algorithm for low latency
+
+                    let mut len_buf = [0u8; 4];
+                    while is_running_clone.load(Ordering::Relaxed) {
+                        if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
+                            let packet_len = u32::from_le_bytes(len_buf) as usize;
+                            if packet_len > 16384 {
+                                log::error!("TCP frame length {} exceeds max allowed. Dropping connection.", packet_len);
+                                break;
+                            }
+                            
+                            let mut payload = vec![0u8; packet_len];
+                            if read_full(&mut stream, &mut payload, &is_running_clone).is_ok() {
+                                // Phase 7 E2EE Decryption
+                                let mut is_decrypted = false;
+                                let mut decrypt_failed = false;
+                                let mut size = payload.len();
                                 
-                                // Extract sequence number from packet header bytes 4..8
-                                let sv = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                                let mut nbuf = [0u8; 12];
-                                let sv_u64 = sv as u64;
-                                nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                                let nonce = Nonce::from(nbuf);
-                                
-                                let aad = &buf[0..8];
-                                let ct = &buf[8..size];
-                                
-                                match cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
-                                    Ok(pt) => {
-                                        buf[8..8+pt.len()].copy_from_slice(&pt);
-                                        size = 8 + pt.len();
-                                        is_decrypted = true;
-                                    }
-                                    Err(_) => {
-                                        decrypt_failed = true;
+                                if size >= 24 { // minimum size for 16-byte header + 16-byte Poly1305 MAC
+                                    if let Ok(guard) = e2ee_key_clone.read() {
+                                        if let Some(key_bytes) = &*guard {
+                                            let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
+                                            
+                                            let sv = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                                            let mut nbuf = [0u8; 12];
+                                            let sv_u64 = sv as u64;
+                                            nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
+                                            let nonce = Nonce::from(nbuf);
+                                            
+                                            let aad = &payload[0..8];
+                                            let ct = &payload[8..size];
+                                            
+                                            match cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
+                                                Ok(pt) => {
+                                                    payload[8..8+pt.len()].copy_from_slice(&pt);
+                                                    size = 8 + pt.len();
+                                                    is_decrypted = true;
+                                                }
+                                                Err(_) => {
+                                                    decrypt_failed = true;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                                
+                                if !decrypt_failed {
+                                    parse_audio_packet(&payload[..size], &ring_clone);
+                                }
+                            } else {
+                                log::error!("TCP connection lost while reading payload");
+                                break;
                             }
+                        } else {
+                            log::error!("TCP connection lost while reading header");
+                            break;
                         }
                     }
-                    
-                    if !decrypt_failed {
-                        parse_audio_packet(&buf[..size], &ring_clone);
-                    }
+                    conn_state_clone.store(2, Ordering::Relaxed); // Back to Listening
+                    log::info!("TCP Sender disconnected. Waiting for new connection...");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
-                        conn_state_clone.store(1, Ordering::Relaxed);
-                    }
+                    log::error!("TCP listener accept error: {}", e);
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
-        log::info!("UDP receiver thread stopped cleanly.");
+        log::info!("TCP receiver thread stopped cleanly.");
     });
 
     let callback = MyAudioCallback {

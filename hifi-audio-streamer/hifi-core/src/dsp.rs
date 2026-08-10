@@ -333,23 +333,9 @@ impl AudioRingBuffer {
 
     /// Pulls a stereo frame using the caller's locally stored chunk to avoid locking per sample.
     pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>) -> (f64, f64) {
-        // Hard latency clamp: raised from 4800→9600 frames (200ms) to reduce frequency of
-        // abrupt chunk-discontinuity spikes. The old 100ms threshold fired too often on Wi-Fi,
-        // causing hard time-splices audible as loud clicks.
-        // Hard latency clamp: raised to 9600 frames (200ms) to prevent it from constantly fighting
-        // the PLL target if the target reaches its 4800-frame (100ms) maximum clamp.
-        if self.buffered_frames.load(Ordering::Relaxed) > 9600 {
-            while self.buffered_frames.load(Ordering::Relaxed) > 9600 {
-                if let Some(chunk) = self.queue.pop() {
-                    let frames = chunk.len() / 2;
-                    self.buffered_frames.fetch_sub(frames, Ordering::Relaxed);
-                } else {
-                    break;
-                }
-            }
-            *guard = None; // Reset the current partial chunk
-        }
-
+        // With TCP transport, we completely disable the hard latency clamp.
+        // Dropping chunks causes severe audio spikes. Instead, we let the ASRC PLL
+        // slowly eat away the latency (which prevents pitch wobble and popping).
         if self.is_buffering.load(Ordering::Acquire) {
             // Return silence on underrun — not the last sample. Returning the last decoded sample
             // creates a "stuck sample" artifact (click/pop) when silence follows a loud transient.
