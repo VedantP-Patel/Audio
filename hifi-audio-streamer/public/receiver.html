@@ -4284,7 +4284,7 @@
             const hasFec2 = (headerView[0] & 0x40) !== 0;
             const hasPtp = (headerView[0] & 0x20) !== 0;
             const formatTag = headerView[0] & 0x1F;
-            const headerLen = hasPtp ? 16 : 8;
+            const headerLen = 16;
             const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
             const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
             if (!window._receiverSeenSeqRing) {

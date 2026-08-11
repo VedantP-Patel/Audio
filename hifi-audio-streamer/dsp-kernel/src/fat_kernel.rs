@@ -200,7 +200,7 @@ impl FatKernel {
         let format_tag = flags & 0x1F;
         
         let seq = u32::from_le_bytes([final_packet[4], final_packet[5], final_packet[6], final_packet[7]]);
-        let header_len = if has_ptp { 16 } else { 8 };
+        let header_len = 16;
         if final_packet.len() <= header_len { return; }
         
         let payload = &final_packet[header_len..];
@@ -231,15 +231,34 @@ impl FatKernel {
         
         while drained < max_drain {
             if let Some(slot) = self.jitter.take(expected) {
-                // Found next frame! Decode it.
-                self.decode_payload_to_dsp(slot.format_tag, &slot.payload[..slot.payload_len]);
+                // Found next frame! Decode primary payload (strip any trailing FEC parities)
+                let primary_len = match (slot.has_fec1, slot.has_fec2) {
+                    (true, true)  => slot.payload_len / 3,
+                    (true, false) => slot.payload_len / 2,
+                    _             => slot.payload_len,
+                };
+                self.decode_payload_to_dsp(slot.format_tag, &slot.payload[..primary_len]);
                 expected = expected.wrapping_add(1);
             } else {
                 // Check if we can do FEC recovery (Gap of exactly 1 missing frame)
                 // If expected + 1 is available and has FEC parity
                 if let Some(next_slot) = self.jitter.peek(expected.wrapping_add(1)) {
-                    if next_slot.has_fec1 {
-                        let p_len = next_slot.payload_len;
+                    let p_len = next_slot.payload_len;
+                    if next_slot.has_fec1 && next_slot.has_fec2 {
+                        if p_len % 3 == 0 {
+                            let third = p_len / 3;
+                            let mut recovered = alloc::vec![0u8; third];
+                            let primary = &next_slot.payload[0..third];
+                            let parity1 = &next_slot.payload[third..third * 2];
+                            for i in 0..third {
+                                recovered[i] = primary[i] ^ parity1[i];
+                            }
+                            self.decode_payload_to_dsp(next_slot.format_tag, &recovered);
+                            self.recovered_packets += 1;
+                            expected = expected.wrapping_add(1);
+                            continue;
+                        }
+                    } else if next_slot.has_fec1 {
                         if p_len % 2 == 0 {
                             let half = p_len / 2;
                             let mut recovered = alloc::vec![0u8; half];

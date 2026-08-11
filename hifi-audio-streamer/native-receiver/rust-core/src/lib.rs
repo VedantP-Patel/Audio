@@ -5,10 +5,11 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jlong, jint, jfloat, jboolean};
 use oboe::{AudioStream, AudioStreamBuilder, PerformanceMode, SharingMode, AudioOutputCallback, DataCallbackResult, Stereo, AudioOutputStream, AudioStreamBase, AudioStreamSafe};
+use hifi_core::codec::{FlacDecoderWrapper, OpusDecoderWrapper};
 use hifi_core::dsp::*;
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, AtomicU64, AtomicU8, Ordering};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::io::{Read, Write};
 use std::thread;
 use std::time::Duration;
@@ -82,73 +83,24 @@ impl AudioOutputCallback for MyAudioCallback {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AudioFormat {
-    Pcm16 = 0,
-    Float32 = 1,
-    Pcm32 = 2,
-    Float64 = 3,
-    Pcm24 = 4,
+fn decode_and_push(
+    payload: &[u8],
+    format: AudioFormat,
+    ring: &AudioRingBuffer,
+    opus_decoder: Option<&OpusDecoderWrapper>,
+    flac_decoder: Option<&FlacDecoderWrapper>,
+) {
+    // Delegate decoding to shared core decoder which handles Opus/Flac and
+    // all PCM formats consistently. We forward the Opus decoder if present.
+    hifi_core::dsp::decode_and_push(payload, Some(format), ring, opus_decoder);
 }
 
-impl AudioFormat {
-    fn from_tag(tag: u8) -> Self {
-        match tag & 0x0F {
-            0 => AudioFormat::Pcm16,
-            2 => AudioFormat::Pcm32,
-            3 => AudioFormat::Float64,
-            4 => AudioFormat::Pcm24,
-            _ => AudioFormat::Float32,
-        }
-    }
-}
-
-fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer) {
-    let mut decoded: Vec<f64> = ring.get_free_chunk(payload.len() / 4 * 2);
-
-    match format {
-        AudioFormat::Float32 => {
-            for chunk in payload.chunks_exact(8) {
-                decoded.push(f32::from_le_bytes(chunk[0..4].try_into().unwrap()) as f64);
-                decoded.push(f32::from_le_bytes(chunk[4..8].try_into().unwrap()) as f64);
-            }
-        },
-        AudioFormat::Pcm16 => {
-            for chunk in payload.chunks_exact(4) {
-                decoded.push(i16::from_le_bytes(chunk[0..2].try_into().unwrap()) as f64 / 32768.0);
-                decoded.push(i16::from_le_bytes(chunk[2..4].try_into().unwrap()) as f64 / 32768.0);
-            }
-        },
-        AudioFormat::Pcm24 => {
-            for chunk in payload.chunks_exact(6) {
-                let l = (chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i8 as i32) << 16);
-                let r = (chunk[3] as i32) | ((chunk[4] as i32) << 8) | ((chunk[5] as i8 as i32) << 16);
-                decoded.push(l as f64 / 8388608.0);
-                decoded.push(r as f64 / 8388608.0);
-            }
-        },
-        AudioFormat::Float64 => {
-            for chunk in payload.chunks_exact(16) {
-                decoded.push(f64::from_le_bytes(chunk[0..8].try_into().unwrap()));
-                decoded.push(f64::from_le_bytes(chunk[8..16].try_into().unwrap()));
-            }
-        },
-        AudioFormat::Pcm32 => {
-            for chunk in payload.chunks_exact(8) {
-                decoded.push(i32::from_le_bytes(chunk[0..4].try_into().unwrap()) as f64 / 2147483648.0);
-                decoded.push(i32::from_le_bytes(chunk[4..8].try_into().unwrap()) as f64 / 2147483648.0);
-            }
-        }
-    }
-
-    if !decoded.is_empty() {
-        ring.push_chunk(decoded);
-    } else {
-        let _ = ring.free_pool.push(decoded);
-    }
-}
-
-fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
+fn parse_audio_packet(
+    packet: &[u8],
+    ring: &AudioRingBuffer,
+    opus_decoder: Option<&OpusDecoderWrapper>,
+    flac_decoder: Option<&FlacDecoderWrapper>,
+) {
     ring.packets_recv.fetch_add(1, Ordering::Relaxed);
 
     if packet.len() < 16 {
@@ -158,7 +110,10 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
     let has_fec1 = flags & 0x80 != 0; // prev packet XOR parity appended
     let has_fec2 = flags & 0x40 != 0; // prev-prev packet XOR parity appended
     
-    let format = AudioFormat::from_tag(flags);
+    let format = match AudioFormat::from_tag(flags) {
+        Some(f) => f,
+        None => return, // Drop corrupted / unknown format packets immediately
+    };
     ring.stream_bit_depth.store(format as u8, Ordering::Relaxed);
     
     // Read 24-bit sample rate code (little-endian)
@@ -167,24 +122,29 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
         ring.stream_sample_rate.store(sample_rate, Ordering::Relaxed);
     }
     
-    let seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+    let _seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
     
     let payload_start = 16usize;
     if packet.len() <= payload_start { return; }
     let full_payload = &packet[payload_start..];
 
-    // Calculate primary payload length based on FEC sections
-    let payload_bytes = match (has_fec1, has_fec2) {
-        (true, true)  => full_payload.len() / 3,
-        (true, false) => full_payload.len() / 2,
-        _             => full_payload.len(),
-    };
-    let primary = &full_payload[..payload_bytes];
-    
-    // Extract PTS (Presentation Timestamp)
-    let pts = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+    let primary = extract_primary_payload(full_payload, format, has_fec1, has_fec2);
+    // Log packet arrival for on-device debugging
+    log::debug!(
+        "recv pkt fmt={:?} sr={} payload={} seq={}",
+        format,
+        sample_rate,
+        primary.len(),
+        _seq
+    );
 
-        decode_and_push(primary, format, ring);
+    decode_and_push(primary, format, ring, opus_decoder, flac_decoder);
+
+    // Log ring buffer fill level after decode
+    log::debug!(
+        "ring buffered_frames={}",
+        ring.buffered_frames.load(Ordering::Relaxed)
+    );
 }
 
 fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
@@ -205,6 +165,50 @@ fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) ->
     Ok(())
 }
 
+fn normalize_host(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+
+    if let Some((host, _)) = trimmed.rsplit_once(':') {
+        if host.contains('.') || host.contains(':') || host == "localhost" || host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+            return host.to_string();
+        }
+    }
+
+    trimmed.to_string()
+}
+
+fn decrypt_packet_if_needed(payload: &mut Vec<u8>, e2ee_key: &RwLock<Option<[u8; 32]>>, seq: u32) -> Option<usize> {
+    let mut size = payload.len();
+    if size >= 24 {
+        if let Ok(guard) = e2ee_key.read() {
+            if let Some(key_bytes) = &*guard {
+                let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
+
+                let mut nbuf = [0u8; 12];
+                let sv_u64 = seq as u64;
+                nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
+                let nonce = Nonce::from(nbuf);
+
+                let aad = &payload[0..8];
+                let ct = &payload[8..size];
+
+                match cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
+                    Ok(pt) => {
+                        payload[8..8 + pt.len()].copy_from_slice(&pt);
+                        size = 8 + pt.len();
+                        return Some(size);
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(size)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNative(
     mut env: JNIEnv,
@@ -214,7 +218,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let target_ip: String = env.get_string(&ip).map(|s| s.into()).unwrap_or_default();
     
     android_logger::init_once(
-        android_logger::Config::default().with_tag("HIFI_RUST").with_max_level(log::LevelFilter::Info),
+        android_logger::Config::default().with_tag("HIFI_RUST").with_max_level(log::LevelFilter::Debug),
     );
     log::info!("Starting HiFi Streamer Engine for IP: {}", target_ip);
 
@@ -245,11 +249,24 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             log::info!("OPT-7: UDP thread elevated to SCHED_FIFO priority 1");
         }
         let mut port = 41234;
-        let listener = loop {
+        let (listener, udp_socket) = loop {
             match TcpListener::bind(format!("0.0.0.0:{}", port)) {
                 Ok(l) => {
                     let _ = l.set_nonblocking(true); // check is_running
-                    break l;
+                    match UdpSocket::bind(format!("0.0.0.0:{}", port)) {
+                        Ok(sock) => {
+                            let _ = sock.set_nonblocking(true);
+                            break (l, sock);
+                        }
+                        Err(e) => {
+                            log::warn!("UDP bind failed on 0.0.0.0:{}, trying next port: {}", port, e);
+                            port += 1;
+                            if port > 42000 {
+                                log::error!("Failed to bind to any TCP/UDP port in range 41234-42000");
+                                return;
+                            }
+                        }
+                    }
                 }
                 Err(_) => {
                     port += 1;
@@ -261,7 +278,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             }
         };
 
-        log::info!("TCP Receiver listening on 0.0.0.0:{}", port);
+        log::info!("TCP/UDP Receiver listening on 0.0.0.0:{}", port);
         conn_state_clone.store(2, Ordering::Relaxed); // Listening
         
         let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(41234);
@@ -276,7 +293,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     if last_ka.elapsed().as_millis() >= 1000 {
                         last_ka = std::time::Instant::now();
                         for http_port in &[3001, 3002, 3000] {
-                            let clean_ip = target_ip_ka.trim();
+                            let clean_ip = normalize_host(target_ip_ka.trim());
                             if let Ok(server_addr) = format!("{}:{}", clean_ip, http_port).parse::<std::net::SocketAddr>() {
                                 if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(500)) {
                                     let req = format!("GET /api/register_receiver?port={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", local_port, clean_ip, http_port);
@@ -292,6 +309,38 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             });
         }
 
+        let udp_receiver = {
+            let udp_socket_for_thread = udp_socket.try_clone().unwrap();
+            let is_running_udp = is_running_clone.clone();
+            let ring_udp = ring_clone.clone();
+            let e2ee_key_udp = e2ee_key_clone.clone();
+            let conn_state_udp = conn_state_clone.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 16384];
+                let opus_decoder = OpusDecoderWrapper::new(48000).ok();
+                let flac_decoder = FlacDecoderWrapper::new();
+                while is_running_udp.load(Ordering::Relaxed) {
+                    match udp_socket_for_thread.recv_from(&mut buf) {
+                        Ok((len, _addr)) => {
+                            conn_state_udp.store(3, Ordering::Relaxed);
+                            let mut payload = buf[..len].to_vec();
+                            let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                            if let Some(size) = decrypt_packet_if_needed(&mut payload, &e2ee_key_udp, seq) {
+                                parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_ref(), Some(&flac_decoder));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => {
+                            log::warn!("UDP receive error: {}", e);
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })
+        };
+
         while is_running_clone.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, addr)) => {
@@ -303,6 +352,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     
                     
                     let mut len_buf = [0u8; 4];
+                    let opus_decoder = OpusDecoderWrapper::new(48000).ok();
+                    let flac_decoder = FlacDecoderWrapper::new();
                     while is_running_clone.load(Ordering::Relaxed) {
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
                             let packet_len = u32::from_le_bytes(len_buf) as usize;
@@ -313,41 +364,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             
                             let mut payload = vec![0u8; packet_len];
                             if read_full(&mut stream, &mut payload, &is_running_clone).is_ok() {
-                                // Phase 7 E2EE Decryption
-                                let mut is_decrypted = false;
-                                let mut decrypt_failed = false;
-                                let mut size = payload.len();
-                                
-                                if size >= 24 { // minimum size for 16-byte header + 16-byte Poly1305 MAC
-                                    if let Ok(guard) = e2ee_key_clone.read() {
-                                        if let Some(key_bytes) = &*guard {
-                                            let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
-                                            
-                                            let sv = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                                            let mut nbuf = [0u8; 12];
-                                            let sv_u64 = sv as u64;
-                                            nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                                            let nonce = Nonce::from(nbuf);
-                                            
-                                            let aad = &payload[0..8];
-                                            let ct = &payload[8..size];
-                                            
-                                            match cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
-                                                Ok(pt) => {
-                                                    payload[8..8+pt.len()].copy_from_slice(&pt);
-                                                    size = 8 + pt.len();
-                                                    is_decrypted = true;
-                                                }
-                                                Err(_) => {
-                                                    decrypt_failed = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                
-                                if !decrypt_failed {
-                                    parse_audio_packet(&payload[..size], &ring_clone);
+                                let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                                if let Some(size) = decrypt_packet_if_needed(&mut payload, &e2ee_key_clone, seq) {
+                                    parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_ref(), Some(&flac_decoder));
                                 }
                             } else {
                                 log::error!("TCP connection lost while reading payload");
@@ -370,7 +389,8 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 }
             }
         }
-        log::info!("TCP receiver thread stopped cleanly.");
+        let _ = udp_receiver.join();
+        log::info!("TCP/UDP receiver thread stopped cleanly.");
     });
 
     let callback = MyAudioCallback {
@@ -604,6 +624,23 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNa
                 let _ = env.set_float_array_region(&output, 0, &stats);
             }
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setMinBufferFrames(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    frames: jint,
+) {
+    if handle == 0 { return; }
+    unsafe {
+        let context = &*(handle as *const EngineContext);
+        // Convert frames -> ms. At 48kHz, 48 frames == 1 ms (frames are stereo pairs)
+        let ms = ((frames as f32) / 48.0).round() as usize;
+        context.ring.target_buffer_ms.store(ms, Ordering::Relaxed);
+        log::info!("Set target_buffer_ms={} ms from frames={}", ms, frames);
     }
 }
 

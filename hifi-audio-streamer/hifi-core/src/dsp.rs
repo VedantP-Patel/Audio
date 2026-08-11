@@ -244,7 +244,7 @@ impl LoudnessNormalizer {
 // Architecture:
 // 1. Network thread pushes decoded audio chunks into the queue (lock-free MPSC)
 // 2. Pre-buffering gate: playback doesn't start until buffer has enough data
-// 3. Audio callback pops chunks in FIFO order — ZERO syscalls, ZERO timestamps
+// 3. Audio callback pops chunks in FIFO order — Minimal locking, minimal overhead
 // 4. Drift correction: single-sample insert/delete (imperceptible at 48kHz)
 //
 // The stereo layout is interleaved: [L0, R0, L1, R1, ...].
@@ -274,7 +274,7 @@ pub struct AudioRingBuffer {
 }
 
 /// Check drift every N stereo frames (~21ms at 48kHz)
-const DRIFT_CHECK_INTERVAL: usize = 1024;
+const DRIFT_CHECK_INTERVAL: usize = 4800; // 100ms at 48kHz
 
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
@@ -294,8 +294,8 @@ impl AudioRingBuffer {
             dropped_frames: AtomicUsize::new(0),
             is_dsd_active: AtomicBool::new(false),
             stream_sample_rate: AtomicU32::new(48000),
-            stream_bit_depth: AtomicU8::new(1),
-            target_buffer_ms: AtomicUsize::new(250), // 250ms default for WiFi resilience
+            stream_bit_depth: AtomicU8::new(AudioFormat::Float32 as u8),
+            target_buffer_ms: AtomicUsize::new(20), // Start low at 20ms, ramp up if underrun
             buffered_frames: AtomicUsize::new(0),
             ema_buffered_frames: AtomicUsize::new(0),
             playback_started: AtomicBool::new(false),
@@ -318,10 +318,10 @@ impl AudioRingBuffer {
         }
     }
 
-    /// Push a decoded stereo chunk into the queue.
-    /// On overflow, evict the OLDEST chunk to preserve time ordering.
     pub fn push_chunk(&self, chunk: Vec<f64>) {
         let frames_in_chunk = chunk.len() / 2;
+        let mut pushed = false;
+        
         if let Err(rejected) = self.queue.push(chunk) {
             // Queue full — evict oldest
             if let Some(evicted) = self.queue.pop() {
@@ -330,28 +330,28 @@ impl AudioRingBuffer {
                 let _ = self.free_pool.push(evicted);
             }
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            let _ = self.queue.push(rejected);
-        }
-        let current_frames = self.buffered_frames.fetch_add(frames_in_chunk, Ordering::Relaxed) + frames_in_chunk;
-        
-        // Update EMA (alpha = 0.05 approx for pushing)
-        let mut ema = self.ema_buffered_frames.load(Ordering::Relaxed);
-        let scaled_current = current_frames * 1024;
-        if ema == 0 { ema = scaled_current; }
-        
-        let new_ema = if scaled_current > ema {
-            ema + (scaled_current - ema) / 16
+            
+            if self.queue.push(rejected).is_ok() {
+                pushed = true;
+            }
         } else {
-            ema - (ema - scaled_current) / 16
-        };
-        self.ema_buffered_frames.store(new_ema, Ordering::Relaxed);
-
-        self.jitter_level.store(current_frames, Ordering::Release);
+            pushed = true;
+        }
+        
+        if pushed {
+            let current_frames = self.buffered_frames.fetch_add(frames_in_chunk, Ordering::Relaxed) + frames_in_chunk;
+            let mut ema = self.ema_buffered_frames.load(Ordering::Relaxed);
+            let scaled_current = current_frames * 1024;
+            if ema == 0 { ema = scaled_current; }
+            let new_ema = ema as isize + (scaled_current as isize - ema as isize) * 50 / 1024;
+            self.ema_buffered_frames.store(new_ema as usize, Ordering::Relaxed);
+            self.jitter_level.store(current_frames, Ordering::Release);
+        }
     }
 
     /// Pop one stereo sample pair from the buffer.
     ///
-    /// Design: ZERO syscalls, ZERO timestamps. Just FIFO with:
+    /// Design: Minimal locking, minimal overhead. Just FIFO with:
     /// - Pre-buffering gate (don't start until buffer is sufficiently full)
     /// - Snapcast-style drift correction (single-sample insert/delete)
     pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>, last_sample: &mut (f64, f64)) -> (f64, f64) {
@@ -367,11 +367,19 @@ impl AudioRingBuffer {
             // Use EMA of buffered frames instead of instantaneous queue length
             let ema_frames = self.ema_buffered_frames.load(Ordering::Relaxed) / 1024;
             
-            if ema_frames > target_frames + (target_frames / 4) {
-                // Buffer growing too much → speed up (skip 1 sample)
+            if ema_frames > target_frames * 10 {
+                // Buffer is massively delayed. Bulk flush to catch up instantly instead of buzzing for minutes.
+                let drop_frames = ema_frames - target_frames;
+                for _ in 0..drop_frames {
+                    let _ = self.pop_stereo_inner(guard);
+                }
+                self.ema_buffered_frames.store(target_frames * 1024, Ordering::Relaxed);
+                self.drift_correction.store(0, Ordering::Relaxed);
+            } else if ema_frames > target_frames + target_frames / 4 {
+                // Buffer growing too much (> 125% target) -> speed up (skip 1 sample every 100ms)
                 self.drift_correction.store(-1, Ordering::Relaxed);
-            } else if ema_frames < target_frames / 2 && self.playback_started.load(Ordering::Relaxed) {
-                // Buffer draining too fast → slow down (duplicate 1 sample)
+            } else if ema_frames < target_frames * 3 / 4 && self.playback_started.load(Ordering::Relaxed) {
+                // Buffer draining too fast (< 75% target) -> slow down (duplicate 1 sample every 100ms)
                 self.drift_correction.store(1, Ordering::Relaxed);
             } else {
                 self.drift_correction.store(0, Ordering::Relaxed);
@@ -435,6 +443,15 @@ impl AudioRingBuffer {
             // Queue empty — underrun
             // Reset playback_started so we re-buffer before resuming
             self.playback_started.store(false, Ordering::Relaxed);
+            
+            // Adaptive Buffer Sizing: if we drain completely, increase target buffer slightly
+            let current_target = self.target_buffer_ms.load(Ordering::Relaxed);
+            if current_target < 250 {
+                let new_target = (current_target + 10).min(250);
+                self.target_buffer_ms.store(new_target, Ordering::Relaxed);
+                log::warn!("Underrun! Adaptive sizing: increased target_buffer_ms from {} to {}", current_target, new_target);
+            }
+            
             return (0.0, 0.0);
         }
     }
@@ -644,7 +661,8 @@ impl DspEngine {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum AudioFormat {
     Pcm16 = 0,
     Float32 = 1,
@@ -656,20 +674,49 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    pub fn from_tag(tag: u8) -> Self {
+    pub fn from_tag(tag: u8) -> Option<Self> {
         match tag & 0x0F {
-            0 => AudioFormat::Pcm16,
-            2 => AudioFormat::Pcm32,
-            3 => AudioFormat::Float64,
-            4 => AudioFormat::Pcm24,
-            5 => AudioFormat::Opus,
-            6 => AudioFormat::Flac,
-            _ => AudioFormat::Float32,
+            0 => Some(AudioFormat::Pcm16),
+            1 => Some(AudioFormat::Float32),
+            2 => Some(AudioFormat::Pcm32),
+            3 => Some(AudioFormat::Float64),
+            4 => Some(AudioFormat::Pcm24),
+            5 => Some(AudioFormat::Opus),
+            6 => Some(AudioFormat::Flac),
+            _ => None,
         }
     }
 }
 
-pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer, opus_decoder: Option<&crate::codec::OpusDecoderWrapper>) {
+pub fn extract_primary_payload(full_payload: &[u8], format: AudioFormat, has_fec1: bool, has_fec2: bool) -> &[u8] {
+    match format {
+        AudioFormat::Opus => {
+            if full_payload.len() >= 2 {
+                let encoded_len = u16::from_le_bytes([full_payload[0], full_payload[1]]) as usize;
+                if encoded_len <= full_payload.len().saturating_sub(2) {
+                    return &full_payload[2..2 + encoded_len];
+                }
+            }
+            &[]
+        },
+        _ => {
+            let payload_bytes = match (has_fec1, has_fec2) {
+                (true, true) => full_payload.len() / 3,
+                (true, false) => full_payload.len() / 2,
+                _ => full_payload.len(),
+            };
+            let payload_bytes = payload_bytes.min(full_payload.len());
+            &full_payload[..payload_bytes]
+        }
+    }
+}
+
+pub fn decode_and_push(payload: &[u8], format_opt: Option<AudioFormat>, ring: &AudioRingBuffer, opus_decoder: Option<&crate::codec::OpusDecoderWrapper>) {
+    let format = match format_opt {
+        Some(f) => f,
+        None => return, // Drop packet if format is unknown/corrupt
+    };
+
     let mut decoded: Vec<f64> = ring.get_free_chunk(payload.len() / 4 * 2);
 
     match format {
@@ -700,6 +747,8 @@ pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuff
             }
         },
         AudioFormat::Pcm32 => {
+            // Note: Division by 2147483648.0 instead of 2147483647.0 is intentional to 
+            // prevent +1.0 positive full-scale clipping during expansion.
             for chunk in payload.chunks_exact(8) {
                 decoded.push(i32::from_le_bytes(chunk[0..4].try_into().unwrap()) as f64 / 2147483648.0);
                 decoded.push(i32::from_le_bytes(chunk[4..8].try_into().unwrap()) as f64 / 2147483648.0);
@@ -708,7 +757,8 @@ pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuff
         AudioFormat::Opus => {
             if let Some(decoder) = opus_decoder {
                 // Typical Opus packet contains 960 frames per channel (20ms @ 48kHz)
-                let mut pcm = vec![0.0f32; 960 * 2];
+                // We use 5760 to support the max Opus frame size (120ms @ 48kHz)
+                let mut pcm = vec![0.0f32; 5760 * 2];
                 if let Ok(len) = decoder.decode_float(payload, &mut pcm, false) {
                     for &sample in &pcm[..len * 2] {
                         decoded.push(sample as f64);
@@ -717,9 +767,12 @@ pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuff
             }
         },
         AudioFormat::Flac => {
+            // TODO: Avoid creating a FlacDecoderWrapper (and claxon::FlacReader) 
+            // per packet. This introduces significant framing overhead.
             let decoder = crate::codec::FlacDecoderWrapper::new();
             // FLAC chunks are typically 4096 frames max per channel
             let mut pcm = vec![0.0f32; 4096 * 2];
+            // Note: FlacDecoderWrapper scales by 32768.0 intentionally to avoid +1.0 clipping
             if let Ok(frames) = decoder.decode_float(payload, &mut pcm) {
                 for &sample in &pcm[..frames * 2] {
                     decoded.push(sample as f64);
@@ -740,6 +793,13 @@ pub fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuff
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn test_opus_payload_extraction_strips_length_prefix() {
+        let payload = [4u8, 0u8, 0xAA, 0xBB, 0xCC, 0xDD];
+        let extracted = extract_primary_payload(&payload, AudioFormat::Opus, false, false);
+        assert_eq!(extracted, &[0xAA, 0xBB, 0xCC, 0xDD]);
+    }
 
     #[test]
     fn test_pre_buffering_gate() {

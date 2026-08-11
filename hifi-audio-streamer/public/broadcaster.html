@@ -2488,7 +2488,14 @@
                 // ADDED: Actually listen to the audio worklet messages!
                 extractorNode.port.onmessage = (event) => {
                     if (event.data) {
-                        sendAudioPacketToListeners(event.data);
+                        // Worklet might send objects like { type: 'WASM_LOADED' }
+                        if (event.data instanceof ArrayBuffer) {
+                            sendAudioPacketToListeners(event.data);
+                        } else if (event.data.byteLength && event.data.buffer) {
+                            sendAudioPacketToListeners(event.data.buffer);
+                        } else if (event.data.type === 'WAKE') {
+                            // WAKE not supported in standard broadcaster without shared buffer
+                        }
                     }
                 };
 

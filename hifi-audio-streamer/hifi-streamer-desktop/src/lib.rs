@@ -36,6 +36,31 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 mod e2e_test;
 
+fn build_receiver_tcp_candidates(target_ip: &str, preferred_port: u16) -> Vec<String> {
+    let trimmed = target_ip.trim();
+    let (host, base_port) = if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        (addr.ip().to_string(), addr.port())
+    } else if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if let Ok(parsed_port) = port.parse::<u16>() {
+            (host.to_string(), parsed_port)
+        } else {
+            (trimmed.to_string(), preferred_port)
+        }
+    } else {
+        (trimmed.to_string(), preferred_port)
+    };
+
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for port in std::iter::once(base_port).chain((41234..=42000).into_iter()) {
+        if !seen.insert(port) {
+            continue;
+        }
+        candidates.push(format!("{}:{}", host, port));
+    }
+    candidates
+}
+
 /// Global WASAPI bypass state: the background capture thread's stop flag and join handle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static WASAPI_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
@@ -124,7 +149,7 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let mut target_ip = "127.0.0.1:41234".to_string();
                 
                 if !pin.is_empty() && pin != "auto" {
-                    target_ip = format!("{}:41234", pin);
+                    target_ip = pin.to_string();
                 } else {
                     log::info!("Scanning for mDNS receivers...");
                     if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
@@ -180,13 +205,26 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 } else { None };
 
                 let tcp_stream = if !use_udp {
-                    match std::net::TcpStream::connect_timeout(&target_ip.parse().unwrap(), std::time::Duration::from_secs(3)) {
-                        Ok(s) => {
+                    let mut connected_stream = None;
+                    for candidate in build_receiver_tcp_candidates(&target_ip, 41234) {
+                        match std::net::TcpStream::connect_timeout(&candidate.parse().unwrap(), std::time::Duration::from_millis(800)) {
+                            Ok(s) => {
+                                connected_stream = Some(s);
+                                target_ip = candidate;
+                                break;
+                            }
+                            Err(e) => {
+                                log::debug!("OPT-4: TCP probe to {} failed: {}", candidate, e);
+                            }
+                        }
+                    }
+                    match connected_stream {
+                        Some(s) => {
                             let _ = s.set_nodelay(true); // Disable Nagle's algorithm for low latency
                             Some(s)
                         }
-                        Err(e) => {
-                            log::error!("OPT-4: TCP connection failed to {}: {}", target_ip, e);
+                        None => {
+                            log::error!("OPT-4: TCP connection failed to {}", target_ip);
                             // Retry after waiting, user might not have app open yet
                             std::thread::sleep(std::time::Duration::from_secs(1));
                             continue;
@@ -230,26 +268,37 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let tx_clone = tx.clone();
                 
                 let stop_net = stop_flag.clone();
-                let target_addr: std::net::SocketAddr = target_ip.parse().unwrap();
+                let normalized_target = build_receiver_tcp_candidates(&target_ip, 41234)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("{}:41234", target_ip));
+                let target_addr: std::net::SocketAddr = normalized_target.parse().unwrap();
                 std::thread::spawn(move || {
                     use std::io::Write;
                     while stop_net.load(Ordering::Relaxed) {
                         if let Ok(packet) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                            if use_udp {
-                                if let Some(ref sock) = udp_socket {
-                                    let _ = sock.send_to(&packet, target_addr);
-                                }
-                            } else {
-                                if let Ok(mut stream_guard) = tcp_arc.lock() {
-                                    if let Some(ref mut stream) = *stream_guard {
-                                        if stream.write_all(&packet).is_err() {
-                                            log::error!("TCP connection broken");
-                                            stop_net.store(false, Ordering::Relaxed);
-                                            break;
+                                if use_udp {
+                                    if let Some(ref sock) = udp_socket {
+                                        let sent = sock.send_to(&packet, target_addr);
+                                        match sent {
+                                            Ok(n) => log::debug!("UDP send {} bytes -> {}", n, target_addr),
+                                            Err(e) => log::warn!("UDP send to {} failed: {}", target_addr, e),
+                                        }
+                                    } else {
+                                        log::warn!("UDP socket missing while trying to send");
+                                    }
+                                } else {
+                                    if let Ok(mut stream_guard) = tcp_arc.lock() {
+                                        if let Some(ref mut stream) = *stream_guard {
+                                            log::debug!("TCP write {} bytes -> {}", packet.len(), target_addr);
+                                            if stream.write_all(&packet).is_err() {
+                                                log::error!("TCP connection broken");
+                                                stop_net.store(false, Ordering::Relaxed);
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                            }
                         }
                     }
                 });
@@ -502,8 +551,8 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         if use_udp && !prev_payload2.is_empty() { flags |= 0x40; }
                         
                         let mut packet_size = header_size + payload_bytes;
-                        if flags & 0x80 != 0 { packet_size += prev_payload1.len(); }
-                        if flags & 0x40 != 0 { packet_size += prev_payload2.len(); }
+                        if flags & 0x80 != 0 { packet_size += payload_bytes; }
+                        if flags & 0x40 != 0 { packet_size += payload_bytes; }
                     
                     if packet_buf.len() < packet_size + 16 { // +16 for potential MAC
                         packet_buf.resize(packet_size + 16, 0);
@@ -585,18 +634,16 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     
                     let mut current_offset = primary_end;
                     if flags & 0x80 != 0 {
-                        let len = prev_payload1.len();
-                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload1);
-                        let min_len = payload_bytes.min(len);
+                        let min_len = payload_bytes.min(prev_payload1.len());
+                        packet_buf[current_offset..current_offset + min_len].copy_from_slice(&prev_payload1[..min_len]);
                         for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
-                        current_offset += len;
+                        current_offset += payload_bytes; // Advance by exactly payload_bytes to ensure alignment
                     }
                     if flags & 0x40 != 0 {
-                        let len = prev_payload2.len();
-                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload2);
-                        let min_len = payload_bytes.min(len);
+                        let min_len = payload_bytes.min(prev_payload2.len());
+                        packet_buf[current_offset..current_offset + min_len].copy_from_slice(&prev_payload2[..min_len]);
                         for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
-                        current_offset += len;
+                        current_offset += payload_bytes; // Advance by exactly payload_bytes to ensure alignment
                     }
                     
                     prev_payload2 = std::mem::take(&mut prev_payload1);
@@ -607,7 +654,7 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     // Phase 7 E2EE Encryption
                     if let Some(c) = &cipher {
                         let aad = &packet_buf[0..8];
-                        let pt = &packet_buf[8..packet_size];
+                        let pt = &packet_buf[8..final_size];
                         
                         let sv = sv as u64;
                         let mut nbuf = [0u8; 12];
@@ -683,6 +730,19 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
     {
         let _ = pin;
         Ok("Native audio bypass not supported on mobile".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_receiver_tcp_candidates;
+
+    #[test]
+    fn builds_candidate_ports_for_android_receiver() {
+        let candidates = build_receiver_tcp_candidates("192.168.1.50", 41234);
+        assert_eq!(candidates.first().unwrap(), "192.168.1.50:41234");
+        assert!(candidates.contains(&"192.168.1.50:41235".to_string()));
+        assert!(candidates.contains(&"192.168.1.50:42000".to_string()));
     }
 }
 
@@ -780,16 +840,29 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     }
 
                     let flags = buf[0];
-                    let has_ptp = (flags & 0x20) != 0;
-                    let header_len = if has_ptp { 16 } else { 8 };
+                    let has_fec1 = (flags & 0x80) != 0;
+                    let has_fec2 = (flags & 0x40) != 0;
+                    let header_len = 16;
                     
                     if packet_size <= header_len { continue; }
-                    let payload_bytes = &buf[header_len..packet_size];
+                    let full_payload = &buf[header_len..packet_size];
+                    
+                    let payload_bytes = match (has_fec1, has_fec2) {
+                        (true, true)  => full_payload.len() / 3,
+                        (true, false) => full_payload.len() / 2,
+                        _             => full_payload.len(),
+                    };
+                    let primary_payload = &full_payload[..payload_bytes];
+                    
+                    let sr = (buf[1] as u32) | ((buf[2] as u32) << 8) | ((buf[3] as u32) << 16);
+                    if sr > 0 {
+                        ring_clone.stream_sample_rate.store(sr, Ordering::Relaxed);
+                    }
                     
                     let _seq = u32::from_le_bytes(buf[4..8].try_into().unwrap());
                     
                     let format = dsp::AudioFormat::from_tag(flags);
-                    dsp::decode_and_push(payload_bytes, format, &ring_clone, None);
+                    dsp::decode_and_push(primary_payload, format, &ring_clone, None);
                 }
             }
         });

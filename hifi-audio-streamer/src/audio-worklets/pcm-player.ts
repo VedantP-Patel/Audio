@@ -64,8 +64,8 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         const data = e.data;
         if (!data) return;
 
-        if (data.type === 'init-dsp-kernel') {
-            if (data.wasmBytes) {
+        if (data.type === 'init-dsp-kernel' || data.command === 'init-dsp-kernel') {
+            if (data.wasmBytes || data.command === 'init-dsp-kernel') {
                 try {
                     const wasmModule = initSync(data.wasmBytes);
                     this.dspMemory = wasmModule.memory;
@@ -84,11 +84,15 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                     this.useWasm = false;
                 }
             }
-        } else if (data.type === 'sab-handoff') {
+        } else if (data.type === 'set-e2ee-key' || data.command === 'set-e2ee-key') {
+            if (data.key) {
+                this.fatKernel?.set_crypto_key(data.key);
+            }
+        } else if (data.type === 'sab-handoff' || data.type === 'INIT_SHARED_BUFFER') {
             this.sharedBuffer = data.sharedBuffer;
             this.sharedPointers = new Uint32Array(this.sharedBuffer, 0, 64);
             this.sharedPayload = new Uint8Array(this.sharedBuffer, 256);
-        } else if (data.type === 'set-profile') {
+        } else if (data.type === 'set-profile' || data.command === 'set-profile') {
             this.profile = data.profile;
             const rates = {
                 'studio': 240,       // 5ms
@@ -101,12 +105,31 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             if (this.useWasm && this.fatKernel && data.key) {
                 this.fatKernel.set_crypto_key(data.key);
             }
+        } else if (data.type === 'reset' || data.command === 'reset') {
+            this.fatKernel?.reset?.();
+        } else if (data.type === 'reset-sequence' || data.command === 'reset-sequence') {
+            this.pathCoordinator?.resetSequence?.();
         } else if (data.type === 'room-correction' || data.type === 'fir-correction') {
             if (this.useWasm && this.fatKernel) {
                 this.fatKernel.set_fir_enabled(data.enabled || data.firEnabled);
                 if (data.tapsL && data.tapsR) {
                     this.fatKernel.set_fir_taps(data.tapsL, data.tapsR);
                 }
+            }
+        } else if (data.type === 'ab' || data.command === 'ab' || data.buffer) {
+            // Direct network packet fallback if not using IPC
+            const packet = data.ab || data.buffer;
+            if (this.useWasm && this.fatKernel && packet) {
+                const u8 = new Uint8Array(packet);
+                this.fatKernel.push_packet(u8);
+            }
+        } else if (data.type === 'set-room-sync-offset' || data.command === 'set-room-sync-offset') {
+            this.pathCoordinator?.setRoomSyncOffset?.(data.offsetMs || 0);
+        } else if (data.type === 'set-clock-offset' || data.command === 'set-clock-offset') {
+            this.pathCoordinator?.setClockOffset?.(data.offsetMs || 0, data.rttMs || 0);
+        } else if (data.type === 'set-gain' || data.command === 'set-gain') {
+            if (this.fatKernel?.set_gain) {
+                this.fatKernel.set_gain(data.gain ?? 1.0);
             }
         } else if (data.type === 'ab') {
             // Direct network packet fallback if not using IPC

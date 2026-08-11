@@ -1457,7 +1457,7 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 		this.idxReadTail = 16;
 		this.pathCoordinator = new PathCoordinator();
 		this.profile = "auto";
-		this.TARGET_HEADROOM = 2400 * this.scale;
+		this.TARGET_HEADROOM = 1440 * this.scale;
 		this.smoothedCount = this.TARGET_HEADROOM;
 		this.framesSinceReport = 0;
 		this._prefixScratch = /* @__PURE__ */ new Uint8Array(4);
@@ -1503,7 +1503,7 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 				"low_latency": 960,
 				"standard": 2400,
 				"robust": 7200,
-				"auto": 2400
+				"auto": 1440
 			};
 			this.TARGET_HEADROOM = (rates[this.profile] || 2400) * this.scale;
 			if (this.useWasm && this.fatKernel && data.key) this.fatKernel.set_crypto_key(data.key);
@@ -1567,7 +1567,7 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 		const outR = hasStereoOutput ? output[1] : output[0];
 		if (this.useWasm && this.fatKernel && this.outViewL && this.outViewR) {
 			const buffered = this.fatKernel.get_buffered_samples();
-			this.smoothedCount = .95 * this.smoothedCount + .05 * buffered;
+			this.smoothedCount = .988 * this.smoothedCount + .012 * buffered;
 			let ratio = 1;
 			const isStudio = this.profile === "studio";
 			this.fatKernel.read_audio_block(frameCount, this.smoothedCount, this.TARGET_HEADROOM, ratio, isStudio);

@@ -5,6 +5,7 @@ import { io } from 'socket.io-client';
 import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
 import pcmPlayerWorkletUrl from './audio-worklets/pcm-player.ts?worker&url';
 import VisualizerWorker from './workers/visualizer.worker?worker';
+import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protocol.js';
 
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
@@ -1407,12 +1408,12 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
             }
             if (playerNode && playerNode.port) {
                 const savedProfile = localStorage.getItem('audio_buffer_mode') || 'auto';
-                playerNode.port.postMessage({ command: 'set-profile', profile: savedProfile });
+                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile: savedProfile }));
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (playerNode && playerNode.port) {
-                        playerNode.port.postMessage({ command: 'init-dsp-kernel', wasmBytes });
+                        playerNode.port.postMessage(normalizeWorkletMessage({ command: 'init-dsp-kernel', wasmBytes }));
                         if (activeRoomKey) {
-                            playerNode.port.postMessage({ command: 'set-e2ee-key', key: activeRoomKey });
+                            playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-e2ee-key', key: activeRoomKey }));
                         }
                     }
                 }).catch(e => console.warn('dsp-kernel.wasm fetch failed:', e));
@@ -1582,7 +1583,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
             const hasFec2 = (headerView[0] & 0x40) !== 0;
             const hasPtp = (headerView[0] & 0x20) !== 0;
             const formatTag = headerView[0] & 0x1F;
-            const headerLen = hasPtp ? 16 : 8;
+            const headerLen = 16;
             const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
             const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
             if (!window._receiverSeenSeqRing) {
@@ -1629,7 +1630,8 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
                     (window as any)._playerRingBuffer.push(pktBytes);
                     return;
                 }
-                playerNode.port.postMessage({ buffer: ab }, [ab]);
+                const normalized = normalizeWorkletMessage({ buffer: ab });
+                playerNode.port.postMessage(normalized, [ab]);
                 return;
             }
 
@@ -1756,7 +1758,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
                         });
                         return; // Native receiver doesn't need WebRTC peer connection
                     } else if (playerNode && playerNode.port) {
-                        playerNode.port.postMessage({ command: 'set-e2ee-key', key: sessionMasterKeyHex });
+                        playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-e2ee-key', key: sessionMasterKeyHex }));
                     }
                     console.log("ECDH handshake successful, session key decrypted.");
                 } catch(e) {
@@ -1817,7 +1819,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
                 elDrift.textContent = `${sign}${(ppm * 0.005).toFixed(2)} ms (${sign}${ppm} PPM)  ${rtt} ms RTT`;
             }
             if (playerNode && playerNode.port) {
-                playerNode.port.postMessage({ command: 'set-clock-offset', offsetMs: offset, rttMs: rtt });
+                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-clock-offset', offsetMs: offset, rttMs: rtt }));
             }
         });
 
@@ -1834,7 +1836,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
 
         socket.on('profile-update', ({ profile }) => {
             if (playerNode && playerNode.port) {
-                playerNode.port.postMessage({ command: 'set-profile', profile });
+                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile }));
             }
             const pill = document.getElementById('readyPillText');
             if (pill && profile === 'multi-room') {
@@ -1867,7 +1869,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
                     slider.value = Math.round(data.gain * 100);
                     handleGainSlider(slider.value);
                 } else if (playerNode && playerNode.port) {
-                    playerNode.port.postMessage({ command: 'set-gain', gain: data.gain });
+                    playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-gain', gain: data.gain }));
                 }
             }
             if (data.profile && data.profile !== 'auto') {
@@ -1877,7 +1879,7 @@ import VisualizerWorker from './workers/visualizer.worker?worker';
                     slider.value = targetMs;
                     handleBufferSlider(targetMs);
                 } else if (playerNode && playerNode.port) {
-                    playerNode.port.postMessage({ command: 'set-profile', profile: data.profile, targetMs: targetMs });
+                    playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile: data.profile, targetMs: targetMs }));
                 }
             }
             logEvent('INFO', `Broadcaster override applied: Gain ${data.gain !== undefined ? data.gain.toFixed(2) + 'x' : 'unchanged'}, Profile ${data.profile || 'auto'}`);

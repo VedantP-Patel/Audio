@@ -68,6 +68,18 @@ val EQ_PRESETS = mapOf(
     "Vocal Boost" to floatArrayOf(-2f, -1f, 0f, 3f, 5f, 5f, 4f, 2f, 0f, -1f)
 )
 
+private fun normalizeReceiverAddress(input: String): String {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty()) return trimmed
+
+    val hostPart = trimmed.substringBeforeLast(":", trimmed)
+    val portPart = trimmed.substringAfterLast(":", "")
+    if (hostPart.isEmpty()) return trimmed
+
+    val hasExplicitPort = portPart.isNotEmpty() && portPart.toIntOrNull() != null
+    return if (hasExplicitPort) hostPart else trimmed
+}
+
 class MainActivity : ComponentActivity() {
     private val audioEngine = AudioEngine()
     private var engineHandle: Long = 0L
@@ -370,10 +382,11 @@ fun MainUI(
                                             onKeyChange = { e2eeKey = it; prefs.edit().putString("lastKey", it).apply(); if (engineHandle != 0L) audioEngine.setEncryptionKey(engineHandle, it) },
                                             onToggleConnection = {
                                                 if (!isConnected) {
-                                                    val ipValid = ipAddress.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))
+                                                    val normalizedIp = normalizeReceiverAddress(ipAddress)
+                                                    val ipValid = normalizedIp.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || normalizedIp.matches(Regex("""^[A-Za-z0-9.-]+$"""))
                                                     if (!ipValid) { connectError = true; return@ListenNowTab }
                                                     connectError = false
-                                                    val h = audioEngine.startEngine(ipAddress)
+                                                    val h = audioEngine.startEngine(normalizedIp)
                                                     if (h != 0L) {
                                                         engineHandle = h; onEngineHandleChange(h)
                                                         audioEngine.setEncryptionKey(h, e2eeKey)
@@ -381,7 +394,7 @@ fun MainUI(
                                                         audioEngine.setEqGains(h, eqGains, eqEnabled)
                                                         audioEngine.setSpatializerEnabled(h, spatializerOn)
                                                         audioEngine.setLoudnessNormalizerEnabled(h, normalizerOn)
-                                                        onStartService(ipAddress, "Dynamic")
+                                                        onStartService(normalizedIp, "Dynamic")
                                                     } else { connectError = true }
                                                 } else {
                                                     audioEngine.stopEngine(engineHandle)
@@ -411,9 +424,9 @@ fun MainUI(
                                                     withContext(Dispatchers.Main) {
                                                         isDiscovering = false
                                                         if (found.isNotEmpty()) {
-                                                            ipAddress = found
+                                                            ipAddress = normalizeReceiverAddress(found)
                                                             connectError = false
-                                                            prefs.edit().putString("lastIp", found).apply()
+                                                            prefs.edit().putString("lastIp", ipAddress).apply()
                                                         } else {
                                                             connectError = true
                                                         }
