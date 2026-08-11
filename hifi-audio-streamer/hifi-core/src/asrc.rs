@@ -29,6 +29,7 @@ pub struct AsrcPllEngine {
     poly_table: Vec<f64>,
     pub in_rate: f32,
     is_1_to_1: bool,
+    pending_inputs: Vec<(f64, f64)>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -46,27 +47,38 @@ impl AsrcPllEngine {
             poly_table: vec![0.0; ASRC_PHASES * ASRC_TAPS],
             in_rate: 48000.0,
             is_1_to_1: false,
+            pending_inputs: Vec::with_capacity(4096),
         };
         engine.init_sinc_table();
         engine
     }
 
-    /// Initialize high-precision windowed sinc polyphase filter table (`ASRC_PHASES * ASRC_TAPS`).
     fn init_sinc_table(&mut self) {
         use core::f64::consts::PI;
+        let cutoff = if self.in_rate > self.sample_rate {
+            (self.sample_rate as f64) / (self.in_rate as f64)
+        } else {
+            1.0
+        };
+
         for p in 0..ASRC_PHASES {
             let frac = p as f64 / ASRC_PHASES as f64;
             let mut sum = 0.0f64;
             for t in 0..ASRC_TAPS {
                 let x = (t as f64) - ((ASRC_TAPS as f64) / 2.0 - 1.0) - frac;
-                let sinc = if x.abs() < 1e-6 {
+                let x_c = x * cutoff;
+                let sinc = if x_c.abs() < 1e-6 {
                     1.0
                 } else {
-                    (PI * x).sin() / (PI * x)
-                };
-                // Blackman window for maximum stopband attenuation (> 110 dB)
-                let window = 0.42 - 0.5 * (2.0 * PI * (t as f64) / (ASRC_TAPS as f64 - 1.0)).cos()
-                    + 0.08 * (4.0 * PI * (t as f64) / (ASRC_TAPS as f64 - 1.0)).cos();
+                    (PI * x_c).sin() / (PI * x_c)
+                } * cutoff;
+                
+                // Blackman-Nuttall window for maximum stopband attenuation (> 114 dB)
+                let window = 0.3635819 
+                    - 0.4891775 * (2.0 * PI * (t as f64) / (ASRC_TAPS as f64 - 1.0)).cos()
+                    + 0.1365995 * (4.0 * PI * (t as f64) / (ASRC_TAPS as f64 - 1.0)).cos()
+                    - 0.0106411 * (6.0 * PI * (t as f64) / (ASRC_TAPS as f64 - 1.0)).cos();
+                
                 let coeff = sinc * window;
                 self.poly_table[p * ASRC_TAPS + t] = coeff;
                 sum += coeff;
@@ -98,11 +110,19 @@ impl AsrcPllEngine {
         self.phase_increment
     }
 
-    /// Set base resampling ratio (e.g., input 48000.0, output 44100.0)
     pub fn set_ratio(&mut self, input_rate: f32, output_rate: f32) {
+        let old_cutoff = if self.in_rate > self.sample_rate { self.sample_rate / self.in_rate } else { 1.0 };
+        let new_cutoff = if input_rate > output_rate { output_rate / input_rate } else { 1.0 };
+        let needs_reinit = (old_cutoff - new_cutoff).abs() > 0.001;
+
         self.in_rate = input_rate;
+        self.sample_rate = output_rate;
         self.phase_increment = (input_rate as f64) / (output_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
         self.is_1_to_1 = (input_rate - output_rate).abs() < 1.0;
+        
+        if needs_reinit {
+            self.init_sinc_table();
+        }
     }
 
     /// Process a single output sample by dynamically pulling input samples from a closure.
@@ -140,5 +160,120 @@ impl AsrcPllEngine {
 
         self.current_phase += self.phase_increment;
         (sum_l, sum_r)
+    }
+
+    /// Process a chunk of input samples and return a vector of output samples.
+    pub fn process_chunk(&mut self, input: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        // Append all new inputs to our lossless pending buffer
+        for &(l, r) in input {
+            self.pending_inputs.push((l as f64, r as f64));
+        }
+        
+        let mut temp_inputs = Vec::new();
+        core::mem::swap(&mut self.pending_inputs, &mut temp_inputs);
+        
+        let mut output = Vec::new();
+        let mut input_idx = 0;
+        
+        loop {
+            // Check if we need to pull more inputs to generate the next output
+            let pulls_needed = self.current_phase.floor() as usize;
+            if input_idx + pulls_needed > temp_inputs.len() {
+                break; // Not enough input to generate the next output frame
+            }
+            
+            let (l, r) = self.process_sample(|| {
+                let (il, ir) = temp_inputs[input_idx];
+                input_idx += 1;
+                (il, ir)
+            });
+            output.push((l as f32, r as f32));
+        }
+        
+        // Remove strictly the samples we consumed, preserving any remainder!
+        temp_inputs.drain(..input_idx);
+        core::mem::swap(&mut self.pending_inputs, &mut temp_inputs);
+        
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_asrc_downsample_aliasing() {
+        // Test downsampling from 192kHz to 48kHz (4x downsample)
+        // We will generate a signal with a 10kHz tone (audible) and a 40kHz tone (ultrasonic)
+        // Without the Nyquist cutoff, the 40kHz tone would alias down to 8kHz (48k - 40k)
+        
+        let mut asrc = AsrcPllEngine::new(48000.0);
+        asrc.set_ratio(192000.0, 48000.0); // This triggers the new Nyquist cutoff
+        
+        let in_rate = 192000.0;
+        let num_samples = 192000; // 1 second
+        
+        let mut input = Vec::new();
+        for i in 0..num_samples {
+            let t = i as f32 / in_rate as f32;
+            // 10kHz (audible)
+            let s1 = (t * 10000.0 * 2.0 * core::f32::consts::PI).sin();
+            // 40kHz (ultrasonic noise, should be obliterated)
+            let s2 = (t * 40000.0 * 2.0 * core::f32::consts::PI).sin();
+            input.push((s1 + s2, s1 + s2));
+        }
+        
+        let mut output = Vec::new();
+        for chunk in input.chunks(1024) {
+            output.extend(asrc.process_chunk(chunk));
+        }
+        
+        // A simpler and phase-agnostic way to measure Aliasing THD is by analyzing the total RMS energy.
+        // Input: sin(10k) + sin(40k). RMS = sqrt(0.5 + 0.5) = 1.0.
+        // If 40k is filtered, output RMS = sqrt(0.5) = 0.707.
+        // If 40k aliases to 8k, output RMS = sqrt(0.5 + 0.5) = 1.0.
+        
+        let mut total_sq = 0.0_f32;
+        
+        // Skip first 1000 samples to let the PLL and Sinc filter settle
+        for &(l, _) in output.iter().skip(1000) {
+            total_sq += l * l;
+        }
+        
+        let n = (output.len() - 1000) as f32;
+        let rms = (total_sq / n).sqrt();
+        
+        println!("Output RMS: {}", rms);
+        
+        // The 10kHz tone survives (RMS ~0.707). If aliasing survived, RMS would be ~1.0.
+        assert!(rms > 0.65 && rms < 0.75, "Aliasing THD failed! RMS = {}", rms);
+    }
+
+    #[test]
+    fn test_asrc_no_dropped_samples() {
+        let mut asrc = AsrcPllEngine::new(48000.0);
+        // Resample 44100 -> 48000
+        asrc.set_ratio(44100.0, 48000.0);
+
+        let mut total_inputs = 0;
+        let mut total_outputs = 0;
+
+        // Feed it 100 chunks of 512 samples
+        for _ in 0..100 {
+            let chunk = vec![(1.0_f32, -1.0_f32); 512];
+            total_inputs += chunk.len();
+            let out = asrc.process_chunk(&chunk);
+            total_outputs += out.len();
+        }
+
+        let expected_outputs = ((total_inputs as f64) / asrc.get_phase_increment()).floor() as usize;
+        
+        assert!((total_outputs as isize - expected_outputs as isize).abs() <= 2);
+        
+        assert!(asrc.pending_inputs.len() < 4);
+        
+        let out = asrc.process_chunk(&[]);
+        assert_eq!(out.len(), 0);
     }
 }

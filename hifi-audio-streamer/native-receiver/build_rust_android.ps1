@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Release
 )
 
@@ -18,6 +18,12 @@ rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-andro
 $Profile = if ($Release) { "--release" } else { "" }
 
 Write-Host "Compiling with cargo-ndk..."
+$env:PATH = "C:\Users\Vedan\AppData\Local\Android\Sdk\cmake\3.22.1\bin;" + $env:PATH
+$env:ANDROID_NDK_HOME = "C:\Users\Vedan\AppData\Local\Android\Sdk\ndk\28.2.13676358"
+$env:ANDROID_NDK_ROOT = $env:ANDROID_NDK_HOME
+$env:ANDROID_NDK = $env:ANDROID_NDK_HOME
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_MAKE_PROGRAM = "C:\Users\Vedan\AppData\Local\Android\Sdk\cmake\3.22.1\bin\ninja.exe"
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build $Profile
 
 Write-Host "Build Complete! .so files placed in jniLibs." -ForegroundColor Green

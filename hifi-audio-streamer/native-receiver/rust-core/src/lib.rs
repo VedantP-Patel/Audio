@@ -39,7 +39,7 @@ struct MyAudioCallback {
     dsp: DspEngine,
     pending_params: Arc<PendingDspParams>,
     visualizer_data: Arc<AtomicU32>,
-    current_chunk: Option<(Vec<f64>, u64, usize)>,
+    current_chunk: Option<(Vec<f64>, usize)>,
 }
 
 impl AudioOutputCallback for MyAudioCallback {
@@ -64,7 +64,7 @@ impl AudioOutputCallback for MyAudioCallback {
         let mut max_amp: f32 = 0.0;
         
         for frame in audio_data.iter_mut() {
-            let (l_f64, r_f64) = self.ring.pop_stereo(&mut self.current_chunk);
+            let (l_f64, r_f64) = self.ring.pop_stereo(&mut self.current_chunk, &mut (0.0, 0.0));
             let (proc_l, proc_r) = self.dsp.process_64bit(l_f64, r_f64);
             
             frame.0 = proc_l as f32;
@@ -103,7 +103,7 @@ impl AudioFormat {
     }
 }
 
-fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer, pts: u64) {
+fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer) {
     let mut decoded: Vec<f64> = ring.get_free_chunk(payload.len() / 4 * 2);
 
     match format {
@@ -142,7 +142,7 @@ fn decode_and_push(payload: &[u8], format: AudioFormat, ring: &AudioRingBuffer, 
     }
 
     if !decoded.is_empty() {
-        ring.push_chunk(decoded, pts);
+        ring.push_chunk(decoded);
     } else {
         let _ = ring.free_pool.push(decoded);
     }
@@ -168,8 +168,7 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
     }
     
     let seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
-    let last_seq = ring.last_seq.load(Ordering::Relaxed);
-
+    
     let payload_start = 16usize;
     if packet.len() <= payload_start { return; }
     let full_payload = &packet[payload_start..];
@@ -185,8 +184,7 @@ fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer) {
     // Extract PTS (Presentation Timestamp)
     let pts = u64::from_le_bytes(packet[8..16].try_into().unwrap());
 
-    ring.last_seq.store(seq, Ordering::Relaxed);
-    decode_and_push(primary, format, ring, pts);
+        decode_and_push(primary, format, ring);
 }
 
 fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
@@ -196,8 +194,7 @@ fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) ->
             Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")),
             Ok(n) => total += n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                // Yield to prevent CPU spinning on timeout
-                std::thread::sleep(Duration::from_millis(5));
+                continue;
             }
             Err(e) => return Err(e),
         }
@@ -269,7 +266,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
         
         let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(41234);
 
-        if let Some(target_addr) = target_addr_opt {
+        if !target_ip_clone.is_empty() {
             // Spawn HTTP keepalive thread to bypass Windows Firewall
             let is_running_ka = is_running_clone.clone();
             let target_ip_ka = target_ip_clone.clone();
@@ -302,38 +299,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     conn_state_clone.store(3, Ordering::Relaxed); // Connected
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                     let _ = stream.set_nodelay(true); // Disable Nagle's algorithm for low latency
+                    let _ = stream.set_nonblocking(false); // Ensure blocking mode for read_timeout
                     
-                    // Phase 1 (Clock Sync): Spawn PTP-Lite UDP Client
-                    let target_ip_for_ptp = addr.ip().to_string();
-                    let ring_ptp = ring_clone.clone();
-                    let is_running_ptp = is_running_clone.clone();
-                    std::thread::spawn(move || {
-                        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-                            let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                            while is_running_ptp.load(Ordering::Relaxed) {
-                                let t1 = hifi_core::dsp::get_time_us();
-                                let server_addr = format!("{}:41235", target_ip_for_ptp);
-                                if socket.send_to(&t1.to_le_bytes(), &server_addr).is_ok() {
-                                    let mut buf = [0u8; 24];
-                                    if let Ok(24) = socket.recv(&mut buf) {
-                                        let t4 = hifi_core::dsp::get_time_us();
-                                        let t2 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                                        let t3 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-                                        
-                                        // Calculate clock offset
-                                        let offset = ((t2 as i64 - t1 as i64) + (t3 as i64 - t4 as i64)) / 2;
-                                        
-                                        // Smooth with EMA
-                                        let current_offset = ring_ptp.clock_offset.load(Ordering::Relaxed);
-                                        let new_offset = if current_offset == 0 { offset } else { current_offset + (offset - current_offset) / 10 };
-                                        ring_ptp.clock_offset.store(new_offset, Ordering::Relaxed);
-                                    }
-                                }
-                                std::thread::sleep(std::time::Duration::from_secs(1));
-                            }
-                        }
-                    });
-
+                    
                     let mut len_buf = [0u8; 4];
                     while is_running_clone.load(Ordering::Relaxed) {
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
@@ -564,18 +532,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNorma
     }
 }
 
-// H7 FIX: New JNI function to configure the jitter buffer minimum at runtime.
-#[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setMinBufferFrames(
-    _env: JNIEnv, _class: JClass, handle: jlong, frames: jint,
-) {
-    if handle != 0 && frames > 0 {
-        unsafe {
-            let context = &*(handle as *const EngineContext);
-            context.ring.min_buffer_frames.store(frames as usize, Ordering::Relaxed);
-        }
-    }
-}
+
 
 #[no_mangle]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActiveNative(
@@ -786,3 +743,6 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKey
         }
     }
 }
+
+
+

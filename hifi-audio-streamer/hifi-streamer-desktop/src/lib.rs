@@ -1,4 +1,3 @@
-use hifi_core::asrc;
 use hifi_core::dsp;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -35,6 +34,8 @@ use std::sync::Arc;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+mod e2e_test;
+
 /// Global WASAPI bypass state: the background capture thread's stop flag and join handle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static WASAPI_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
@@ -53,7 +54,7 @@ use chacha20poly1305::{
 /// Volume is controlled via the Android app or physical amplifier — Windows volume slider has no
 /// effect on the captured stream.
 #[tauri::command]
-async fn start_native_audio(pin: String, format: String, key_hex: Option<String>) -> Result<String, String> {
+async fn start_native_audio(window: tauri::Window, pin: String, format: String, transport: String, key_hex: Option<String>) -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -121,23 +122,49 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     default_config.channels());
 
                 let mut target_ip = "127.0.0.1:41234".to_string();
-                if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:3000") {
-                    use std::io::{Write, Read};
-                    let _ = stream.write_all(b"GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
-                    let mut resp = String::new();
-                    if stream.read_to_string(&mut resp).is_ok() {
-                        if let Some(json_start) = resp.find("\r\n\r\n") {
-                            let json_str = &resp[json_start + 4..];
-                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
-                                    if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
-                                        // TCP target uses port 41234 on Android
-                                        if let Some(ip_only) = first.split(':').next() {
-                                            target_ip = format!("{}:41234", ip_only);
-                                        } else {
-                                            target_ip = first.to_string();
+                
+                if !pin.is_empty() && pin != "auto" {
+                    target_ip = format!("{}:41234", pin);
+                } else {
+                    log::info!("Scanning for mDNS receivers...");
+                    if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
+                        let service_type = "_hifi-streamer._udp.local.";
+                        if let Ok(receiver) = mdns.browse(service_type) {
+                            let start_time = std::time::Instant::now();
+                            while start_time.elapsed().as_millis() < 1500 { // 1.5s timeout
+                                if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                                    if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                                        if let Some(addr) = info.get_addresses().iter().next() {
+                                            target_ip = format!("{}:41234", addr);
+                                            log::info!("Discovered mDNS receiver: {}", target_ip);
+                                            break;
                                         }
-                                        log::info!("Discovered direct Android TCP listener: {}", target_ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    // Fallback to signaling server if mDNS failed (e.g., across subnets)
+                    if target_ip == "127.0.0.1:41234" {
+                        if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:3000") {
+                            use std::io::{Write, Read};
+                            let _ = stream.write_all(b"GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+                            let mut resp = String::new();
+                            if stream.read_to_string(&mut resp).is_ok() {
+                                if let Some(json_start) = resp.find("\r\n\r\n") {
+                                    let json_str = &resp[json_start + 4..];
+                                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                        if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
+                                            if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
+                                                if let Some(ip_only) = first.split(':').next() {
+                                                    target_ip = format!("{}:41234", ip_only);
+                                                } else {
+                                                    target_ip = first.to_string();
+                                                }
+                                                log::info!("Discovered WebRTC signaling receiver: {}", target_ip);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -145,24 +172,50 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     }
                 }
 
-                let tcp_stream = match std::net::TcpStream::connect_timeout(&target_ip.parse().unwrap(), std::time::Duration::from_secs(3)) {
-                    Ok(s) => {
-                        let _ = s.set_nodelay(true); // Disable Nagle's algorithm for low latency
-                        s
+                let transport_str = transport.clone();
+                let use_udp = transport_str == "udp";
+                
+                let udp_socket = if use_udp {
+                    std::net::UdpSocket::bind("0.0.0.0:0").ok()
+                } else { None };
+
+                let tcp_stream = if !use_udp {
+                    match std::net::TcpStream::connect_timeout(&target_ip.parse().unwrap(), std::time::Duration::from_secs(3)) {
+                        Ok(s) => {
+                            let _ = s.set_nodelay(true); // Disable Nagle's algorithm for low latency
+                            Some(s)
+                        }
+                        Err(e) => {
+                            log::error!("OPT-4: TCP connection failed to {}: {}", target_ip, e);
+                            // Retry after waiting, user might not have app open yet
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
                     }
-                    Err(e) => {
-                        log::error!("OPT-4: TCP connection failed to {}: {}", target_ip, e);
-                        // Retry after waiting, user might not have app open yet
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        continue;
-                    }
-                };
+                } else { None };
 
                 let sample_rate = default_config.sample_rate().0;
                 let channels    = default_config.channels() as usize;
                 
+                // Opus strictly requires 48kHz, so we use ASRC only for Opus.
+                // FLAC and raw PCM will use the bit-perfect native sample rate.
+                let mut asrc = hifi_core::asrc::AsrcPllEngine::new(48000.0);
+                asrc.set_ratio(sample_rate as f32, 48000.0);
+                
                 let mut config: cpal::StreamConfig = default_config.into();
                 config.buffer_size = cpal::BufferSize::Default;
+
+                let mut opus_accumulator = Vec::<f32>::with_capacity(4096 * 4);
+                let opus_encoder = if format_str == "opus" {
+                    hifi_core::codec::OpusEncoderWrapper::new(48000).ok()
+                } else { None };
+                
+                let flac_encoder = if format_str == "flac" {
+                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate).ok()
+                } else { None };
+                
+                // Emit the live tracking frequency to the UI
+                let _ = window.emit("live-sample-rate", sample_rate);
 
                 // Sequence number for our packet header
                 let seq = Arc::new(AtomicU32::new(0));
@@ -177,42 +230,32 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 let tx_clone = tx.clone();
                 
                 let stop_net = stop_flag.clone();
+                let target_addr: std::net::SocketAddr = target_ip.parse().unwrap();
                 std::thread::spawn(move || {
                     use std::io::Write;
                     while stop_net.load(Ordering::Relaxed) {
                         if let Ok(packet) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                            if let Ok(mut stream) = tcp_arc.lock() {
-                                if stream.write_all(&packet).is_err() {
-                                    log::error!("TCP connection broken");
-                                    stop_net.store(false, Ordering::Relaxed);
-                                    break;
+                            if use_udp {
+                                if let Some(ref sock) = udp_socket {
+                                    let _ = sock.send_to(&packet, target_addr);
+                                }
+                            } else {
+                                if let Ok(mut stream_guard) = tcp_arc.lock() {
+                                    if let Some(ref mut stream) = *stream_guard {
+                                        if stream.write_all(&packet).is_err() {
+                                            log::error!("TCP connection broken");
+                                            stop_net.store(false, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 });
 
-                // Phase 1 (Clock Sync): Spawn PTP-Lite UDP Server on port 41235
-                let stop_ptp = stop_flag.clone();
-                std::thread::spawn(move || {
-                    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:41235") {
-                        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(100)));
-                        let mut buf = [0u8; 8];
-                        while stop_ptp.load(Ordering::Relaxed) {
-                            if let Ok((len, src)) = socket.recv_from(&mut buf) {
-                                if len == 8 {
-                                    let t2 = hifi_core::dsp::get_time_us();
-                                    let mut reply = [0u8; 24];
-                                    reply[0..8].copy_from_slice(&buf); // Client's T1
-                                    reply[8..16].copy_from_slice(&t2.to_le_bytes()); // Server's T2
-                                    let t3 = hifi_core::dsp::get_time_us();
-                                    reply[16..24].copy_from_slice(&t3.to_le_bytes()); // Server's T3
-                                    let _ = socket.send_to(&reply, src);
-                                }
-                            }
-                        }
-                    }
-                });
+                // Phase 1: PTP-Lite UDP Server removed.
+                // The receiver now uses a jitter buffer to handle timing and drift without external clock sync.
 
                 let format_str = format_str.clone();
 
@@ -244,25 +287,206 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                 }
                 let mut dither_idx = 0usize;
 
-                let mut total_frames_sent: u64 = 0;
-                let mut stream_start_time_us: u64 = 0;
+                let _total_frames_sent: u64 = 0;
+                let _stream_start_time_us: u64 = 0;
 
                 let stream = device.build_input_stream(
                     &config,
-                move |data: &[f32], _| {
+                {
+                    let mut prev_payload1 = Vec::<u8>::new();
+                    let mut prev_payload2 = Vec::<u8>::new();
+                    
+                    move |data: &[f32], _| {
                     if !stop.load(Ordering::Relaxed) { return; }
 
-                    let total_frames = data.len() / channels.max(1);
-                    // For TCP, we can use larger chunk sizes since we don't worry about MTU fragmentation
-                    // Let's use 128 frames (2.6ms @ 48kHz) to slightly reduce TCP overhead
-                    let chunk_size = 128; 
-                    
                     let (bytes_per_sample, format_flag) = match format_str.as_str() {
                         "float64" => (8, 3u8),
                         "int24"   => (6, 4u8),
                         "int16"   => (2, 0u8),
+                        "opus"    => (4, 5u8),
+                        "flac"    => (4, 6u8),
+                        "int32"   => (4, 2u8),
                         _         => (4, 1u8), // default float32
                     };
+                    
+                    if format_flag == 5 || format_flag == 6 {
+                        let frames_in = data.len() / channels.max(1);
+                        let mut input_chunk = Vec::with_capacity(frames_in);
+                        for i in 0..frames_in {
+                            let l = data[i * channels];
+                            let r = if channels > 1 { data[i * channels + 1] } else { l };
+                            input_chunk.push((l, r));
+                        }
+                        
+                        if format_flag == 5 {
+                            // Opus requires 48kHz resampled chunk
+                            let resampled = asrc.process_chunk(&input_chunk);
+                            for (l, r) in resampled {
+                                opus_accumulator.push(l);
+                                opus_accumulator.push(r);
+                            }
+                        } else {
+                            // FLAC passes native chunk perfectly
+                            for (l, r) in input_chunk {
+                                opus_accumulator.push(l);
+                                opus_accumulator.push(r);
+                            }
+                        }
+                        
+                        let chunk_size = if format_flag == 6 { 4096 } else { 960 };
+                        while opus_accumulator.len() >= chunk_size * 2 {
+                            let frame_data: Vec<f32> = opus_accumulator.drain(..chunk_size * 2).collect();
+                            let encoded_opt = if format_flag == 6 {
+                                flac_encoder.as_ref().and_then(|enc| enc.encode_vec_float(&frame_data).ok())
+                            } else {
+                                opus_encoder.as_ref().and_then(|enc| enc.encode_vec_float(&frame_data, 7680).ok())
+                            };
+                            
+                            if let Some(encoded) = encoded_opt {
+                                if format_flag == 5 { // Only Opus does FEC over UDP for now
+                                    let mut flags = format_flag;
+                                    if use_udp && !prev_payload1.is_empty() { flags |= 0x80; }
+                                    if use_udp && !prev_payload2.is_empty() { flags |= 0x40; }
+                                    
+                                    let payload_bytes = encoded.len();
+                                    let mut packet_size = 16 + 2 + payload_bytes;
+                                    if flags & 0x80 != 0 { packet_size += 2 + prev_payload1.len(); }
+                                    if flags & 0x40 != 0 { packet_size += 2 + prev_payload2.len(); }
+                                    
+                                    if packet_buf.len() < packet_size + 16 {
+                                        packet_buf.resize(packet_size + 16, 0);
+                                    }
+                                    packet_buf[0] = flags;
+                                    let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
+                                    packet_buf[1] = (sr & 0xFF) as u8;
+                                    packet_buf[2] = ((sr >> 8) & 0xFF) as u8;
+                                    packet_buf[3] = ((sr >> 16) & 0xFF) as u8;
+                                    
+                                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
+                                    packet_buf[4] = (sv & 0xFF) as u8;
+                                    packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
+                                    packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
+                                    packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
+                                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+                                    
+                                    packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
+                                    
+                                    let mut current_offset = 16;
+                                    packet_buf[current_offset..current_offset + 2].copy_from_slice(&(payload_bytes as u16).to_le_bytes());
+                                    current_offset += 2;
+                                    
+                                    packet_buf[current_offset..current_offset + payload_bytes].copy_from_slice(&encoded);
+                                    let primary_payload_offset = current_offset;
+                                    current_offset += payload_bytes;
+                                    
+                                    if flags & 0x80 != 0 {
+                                        let len = prev_payload1.len();
+                                        packet_buf[current_offset..current_offset + 2].copy_from_slice(&(len as u16).to_le_bytes());
+                                        current_offset += 2;
+                                        
+                                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload1);
+                                        let min_len = payload_bytes.min(len);
+                                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_payload_offset + i]; }
+                                        current_offset += len;
+                                    }
+                                    if flags & 0x40 != 0 {
+                                        let len = prev_payload2.len();
+                                        packet_buf[current_offset..current_offset + 2].copy_from_slice(&(len as u16).to_le_bytes());
+                                        current_offset += 2;
+                                        
+                                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload2);
+                                        let min_len = payload_bytes.min(len);
+                                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_payload_offset + i]; }
+                                        current_offset += len;
+                                    }
+                                    
+                                    prev_payload2 = std::mem::take(&mut prev_payload1);
+                                    prev_payload1 = encoded;
+                                    
+                                    let mut final_size = current_offset;
+                                    if let Some(c) = &cipher {
+                                        let aad = &packet_buf[0..8];
+                                        let pt = &packet_buf[8..packet_size];
+                                        let sv_u64 = sv as u64;
+                                        let mut nbuf = [0u8; 12];
+                                        nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
+                                        let nonce = Nonce::from(nbuf);
+                                        if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
+                                            packet_buf[8..8+ct.len()].copy_from_slice(&ct);
+                                            final_size = 8 + ct.len();
+                                        }
+                                    }
+                                    
+                                    let mut final_packet = Vec::with_capacity(4 + final_size);
+                                    if !use_udp {
+                                        final_packet.extend_from_slice(&(final_size as u32).to_le_bytes());
+                                    }
+                                    final_packet.extend_from_slice(&packet_buf[..final_size]);
+                                    
+                                    let _ = tx_clone.try_send(final_packet);
+                                } else {
+                                    // FLAC or other compressed formats over TCP
+                                    let flags = format_flag;
+                                    let payload_bytes = encoded.len();
+                                    let packet_size = 16 + payload_bytes;
+                                    
+                                    if packet_buf.len() < packet_size + 16 {
+                                        packet_buf.resize(packet_size + 16, 0);
+                                    }
+                                    packet_buf[0] = flags;
+                                    let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
+                                    packet_buf[1] = (sr & 0xFF) as u8;
+                                    packet_buf[2] = ((sr >> 8) & 0xFF) as u8;
+                                    packet_buf[3] = ((sr >> 16) & 0xFF) as u8;
+                                    
+                                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
+                                    packet_buf[4] = (sv & 0xFF) as u8;
+                                    packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
+                                    packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
+                                    packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
+                                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+                                    
+                                    packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
+                                    
+                                    let mut final_size = 16 + payload_bytes;
+                                    if let Some(c) = &cipher {
+                                        let aad = &packet_buf[0..8];
+                                        let pt = &packet_buf[8..packet_size];
+                                        let sv_u64 = sv as u64;
+                                        let mut nbuf = [0u8; 12];
+                                        nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
+                                        let nonce = Nonce::from(nbuf);
+                                        if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
+                                            packet_buf[8..8+ct.len()].copy_from_slice(&ct);
+                                            final_size = 8 + ct.len();
+                                        }
+                                    }
+                                    
+                                    let mut final_packet = Vec::with_capacity(4 + final_size);
+                                    if !use_udp {
+                                        final_packet.extend_from_slice(&(final_size as u32).to_le_bytes());
+                                    }
+                                    final_packet.extend_from_slice(&packet_buf[..final_size]);
+                                    
+                                    let _ = tx_clone.try_send(final_packet);
+                                }
+                            }
+
+                        }
+                        return;
+                    }
+
+                    let total_frames = data.len() / channels.max(1);
+                    // For TCP, we can use larger chunk sizes since we don't worry about MTU fragmentation
+                    // 480 frames ≈ 10ms at 48kHz. Reduces packet rate over WiFi compared to 128 frames.
+                    let mut chunk_size = 480;
+                    if use_udp {
+                        // UDP MTU is ~1400 bytes. 
+                        // With 2 FEC parities, worst case payload multiplier is 3.
+                        // 16 (header) + 3 * (chunk_size * 2 * bytes_per_sample) + 16 (MAC) <= 1400
+                        // chunk_size * bytes_per_sample <= 228
+                        chunk_size = 228 / bytes_per_sample.max(1);
+                    }
                     
                     let header_size = 16;
                     
@@ -273,16 +497,17 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         
                         let payload_bytes = frames * 2 * bytes_per_sample; // stereo
                         
-                        // TCP has no FEC requirement!
-                        let packet_size = header_size + payload_bytes;
+                        let mut flags = format_flag;
+                        if use_udp && !prev_payload1.is_empty() { flags |= 0x80; }
+                        if use_udp && !prev_payload2.is_empty() { flags |= 0x40; }
+                        
+                        let mut packet_size = header_size + payload_bytes;
+                        if flags & 0x80 != 0 { packet_size += prev_payload1.len(); }
+                        if flags & 0x40 != 0 { packet_size += prev_payload2.len(); }
                     
                     if packet_buf.len() < packet_size + 16 { // +16 for potential MAC
                         packet_buf.resize(packet_size + 16, 0);
                     }
-                    
-                    // Flags: 1 = float32, 0 = int16, 3 = float64, 4 = int24
-                    // (FEC bits 0x80 and 0x40 are no longer set)
-                    let flags = format_flag;
                     
                     packet_buf[0] = flags;
                     let sr = sample_rate;
@@ -296,22 +521,9 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                     packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
                     packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
                     
-                    // Phase 2 (Presentation Timestamps): Assign absolute playout time
-                    if stream_start_time_us == 0 {
-                        stream_start_time_us = hifi_core::dsp::get_time_us();
-                    }
-                    
-                    // Periodically re-sync to system time if hardware drift gets too large (>200ms)
-                    let expected_time = stream_start_time_us + (total_frames_sent * 1_000_000 / sample_rate as u64);
-                    let now = hifi_core::dsp::get_time_us();
-                    if (now as i64 - expected_time as i64).abs() > 200_000 {
-                        stream_start_time_us = now;
-                        total_frames_sent = 0;
-                    }
-                    
-                    let pts = stream_start_time_us + 500_000 + (total_frames_sent * 1_000_000 / sample_rate as u64);
-                    packet_buf[8..16].copy_from_slice(&pts.to_le_bytes());
-                    total_frames_sent += frames as u64;
+                    // PTS (Presentation Timestamps) removed in Phase 1
+                    // Receiver now uses a jitter buffer, so we just pad the PTS bytes with 0
+                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
                     
                     // Write primary payload
                     let primary_start = header_size;
@@ -335,8 +547,8 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                                 let dither_r = tpdf_table[(dither_idx + 1) & 0xFFFF];
                                 dither_idx = dither_idx.wrapping_add(2);
                                 
-                                let l_i = (l.clamp(-1.0, 1.0) * 8388607.0 + dither_l) as i32;
-                                let r_i = (r.clamp(-1.0, 1.0) * 8388607.0 + dither_r) as i32;
+                                let l_i = ((l * 8388607.0) + dither_l).clamp(-8388608.0, 8388607.0).round() as i32;
+                                let r_i = ((r * 8388607.0) + dither_r).clamp(-8388608.0, 8388607.0).round() as i32;
                                 let lb = l_i.to_le_bytes();
                                 let rb = r_i.to_le_bytes();
                                 primary_slice[i * 6] = lb[0]; primary_slice[i * 6 + 1] = lb[1]; primary_slice[i * 6 + 2] = lb[2];
@@ -347,12 +559,20 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                                 let dither_r = tpdf_table[(dither_idx + 1) & 0xFFFF];
                                 dither_idx = dither_idx.wrapping_add(2);
 
-                                let l_i = (l.clamp(-1.0, 1.0) * 32767.0 + dither_l) as i16;
-                                let r_i = (r.clamp(-1.0, 1.0) * 32767.0 + dither_r) as i16;
+                                let l_i = (l.clamp(-1.0, 1.0) as f64 * 32767.0 + dither_l as f64).round() as i16;
+                                let r_i = (r.clamp(-1.0, 1.0) as f64 * 32767.0 + dither_r as f64).round() as i16;
                                 let lb = l_i.to_le_bytes();
                                 let rb = r_i.to_le_bytes();
                                 primary_slice[i * 4..i * 4 + 2].copy_from_slice(&lb);
                                 primary_slice[i * 4 + 2..i * 4 + 4].copy_from_slice(&rb);
+                            },
+                            2 => { // Int32
+                                let l_i = (l.clamp(-1.0, 1.0) * 2147483647.0).round() as i32;
+                                let r_i = (r.clamp(-1.0, 1.0) * 2147483647.0).round() as i32;
+                                let lb = l_i.to_le_bytes();
+                                let rb = r_i.to_le_bytes();
+                                primary_slice[i * 8..i * 8 + 4].copy_from_slice(&lb);
+                                primary_slice[i * 8 + 4..i * 8 + 8].copy_from_slice(&rb);
                             },
                             _ => { // Float32
                                 let lb = l.to_le_bytes();
@@ -363,7 +583,26 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         }
                     }
                     
-                                      let mut final_size = packet_size;
+                    let mut current_offset = primary_end;
+                    if flags & 0x80 != 0 {
+                        let len = prev_payload1.len();
+                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload1);
+                        let min_len = payload_bytes.min(len);
+                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
+                        current_offset += len;
+                    }
+                    if flags & 0x40 != 0 {
+                        let len = prev_payload2.len();
+                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload2);
+                        let min_len = payload_bytes.min(len);
+                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
+                        current_offset += len;
+                    }
+                    
+                    prev_payload2 = std::mem::take(&mut prev_payload1);
+                    prev_payload1 = packet_buf[primary_start..primary_end].to_vec();
+                    
+                    let mut final_size = current_offset;
                     
                     // Phase 7 E2EE Encryption
                     if let Some(c) = &cipher {
@@ -381,16 +620,19 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
                         }
                     }
 
-                    // For TCP, prefix packet with its 4-byte length
-                    let mut tcp_packet = Vec::with_capacity(4 + final_size);
-                    tcp_packet.extend_from_slice(&(final_size as u32).to_le_bytes());
-                    tcp_packet.extend_from_slice(&packet_buf[..final_size]);
+                    // Prefix packet with its 4-byte length if TCP
+                    let mut final_packet = Vec::with_capacity(4 + final_size);
+                    if !use_udp {
+                        final_packet.extend_from_slice(&(final_size as u32).to_le_bytes());
+                    }
+                    final_packet.extend_from_slice(&packet_buf[..final_size]);
                     
-                    if tx_clone.try_send(tcp_packet).is_err() {
+                    if tx_clone.try_send(final_packet).is_err() {
                         // Queue full, drop packet
                     }
                     
                     } // end chunk loop
+                    } // end closure block
                 },
                 move |e| {
                     log::error!("OPT-4: WASAPI stream error: {} (device might have changed, triggering restart)", e);
@@ -443,6 +685,8 @@ async fn start_native_audio(pin: String, format: String, key_hex: Option<String>
         Ok("Native audio bypass not supported on mobile".to_string())
     }
 }
+
+
 
 #[tauri::command]
 async fn stop_native_audio() -> Result<String, String> {
@@ -542,8 +786,10 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     if packet_size <= header_len { continue; }
                     let payload_bytes = &buf[header_len..packet_size];
                     
+                    let _seq = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    
                     let format = dsp::AudioFormat::from_tag(flags);
-                    dsp::decode_and_push(payload_bytes, format, &ring_clone, 0);
+                    dsp::decode_and_push(payload_bytes, format, &ring_clone, None);
                 }
             }
         });
@@ -592,7 +838,8 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             log::info!("OPT-4 Receiver: Started Native Audio output on {:?}", device.name().unwrap_or_default());
 
-            let mut current_chunk: Option<(Vec<f64>, u64, usize)> = None;
+            let mut current_chunk: Option<(Vec<f64>, usize)> = None;
+            let mut last_sample = (0.0, 0.0);
             let stream = device.build_output_stream(
                 &conf,
                 move |data: &mut [f32], _| {
@@ -612,7 +859,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         let frames = data.len() / channels;
 
                         for i in 0..frames {
-                            let (l_f64, r_f64) = ring_clone2.pop_stereo(&mut current_chunk);
+                            let (l_f64, r_f64) = ring_clone2.pop_stereo(&mut current_chunk, &mut last_sample);
                             let (proc_l, proc_r) = dsp_engine.process_64bit(l_f64, r_f64);
                             
                             data[i * channels] = proc_l as f32;
@@ -624,7 +871,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         let channels = conf.channels as usize;
                         let frames = data.len() / channels;
                         for i in 0..frames {
-                            let (l, r) = ring_clone2.pop_stereo(&mut current_chunk);
+                            let (l, r) = ring_clone2.pop_stereo(&mut current_chunk, &mut last_sample);
                             data[i * channels] = l as f32;
                             if channels > 1 {
                                 data[i * channels + 1] = r as f32;
@@ -749,7 +996,13 @@ pub fn run() {
     log::info!("Starting Hi-Fi Lossless Studio Desktop App v8.0.0");
 
     let builder = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![toggle_hud_mode, start_native_audio, stop_native_audio, start_native_receiver, stop_native_receiver])
+        .invoke_handler(tauri::generate_handler![
+            toggle_hud_mode, 
+            start_native_audio, 
+            stop_native_audio, 
+            start_native_receiver, 
+            stop_native_receiver
+        ])
         .plugin(tauri_plugin_shell::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

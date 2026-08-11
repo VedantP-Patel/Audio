@@ -1445,16 +1445,23 @@
                         style="margin-top:0.8rem; background:rgba(255,255,255,0.02); border:1px solid var(--border); border-radius:8px; padding:0.6rem 0.8rem;">
                         <summary
                             style="cursor:pointer; font-size:0.78rem; font-weight:700; color:var(--text2); user-select:none;">
-                            Ã¢Å¡â„¢Ã¯Â¸Â Advanced Format &amp; Clock Overrides</summary>
+                            ⚙️ Advanced Format &amp; Clock Overrides</summary>
                         <div style="margin-top:0.7rem;">
                             <div class="form-group">
                                 <label class="form-label" for="audioFormat">Bit-Depth / Format</label>
                                 <select id="audioFormat" class="sb-select">
-                                    <option value="float32" selected>Ã¢Â­Â 32-Bit Float (Native Bit-Perfect & Zero Loss)
-                                    </option>
-                                    <option value="float64">Ã°Å¸Â§Âª 64-Bit Float (Oversampled / 2x Bandwidth)</option>
-                                    <option value="int24">Ã°Å¸â€™Å½ 24-Bit Studio PCM</option>
-                                    <option value="int16">Ã¢Å¡Â¡ 16-Bit PCM</option>
+                                    <option value="float32" selected>⭐ 32-Bit Float (Native Bit-Perfect & Zero Loss)</option>
+                                    <option value="float64">🧠 64-Bit Float (Oversampled / 2x Bandwidth)</option>
+                                    <option value="int24">💎 24-Bit Studio PCM</option>
+                                    <option value="int16">⚡ 16-Bit PCM</option>
+                                    <option value="opus">🌐 Opus (Low Bandwidth / Lossy)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="transportType">Network Transport (Desktop Native Only)</label>
+                                <select id="transportType" class="sb-select">
+                                    <option value="udp" selected>🚀 UDP (Resilient / Low Latency + FEC)</option>
+                                    <option value="tcp">🔒 TCP (Reliable / Lossless)</option>
                                 </select>
                             </div>
                             <div class="form-group">

@@ -149,6 +149,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         function saveBroadcasterPrefs() {
             try {
                 localStorage.setItem('hifi_tx_format', document.getElementById('audioFormat')?.value || 'float32');
+                localStorage.setItem('hifi_tx_transport', document.getElementById('transportType')?.value || 'udp');
                 localStorage.setItem('hifi_tx_profile', document.getElementById('sampleRateMode')?.value || 'native');
                 localStorage.setItem('hifi_tx_pin', document.getElementById('customPinInput')?.value || '');
             } catch (e) { }
@@ -159,6 +160,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 if (pin && document.getElementById('customPinInput')) document.getElementById('customPinInput').value = pin;
                 const fmt = localStorage.getItem('hifi_tx_format');
                 if (fmt && document.getElementById('audioFormat')) document.getElementById('audioFormat').value = fmt;
+                const trans = localStorage.getItem('hifi_tx_transport');
+                if (trans && document.getElementById('transportType')) document.getElementById('transportType').value = trans;
                 const prof = localStorage.getItem('hifi_tx_profile');
                 if (prof && document.getElementById('sampleRateMode')) {
                     document.getElementById('sampleRateMode').value = prof;
@@ -190,6 +193,9 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
         document.getElementById('audioFormat')?.addEventListener('change', (e) => {
             if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: e.target.value, sampleRate: audioCtx.sampleRate, profile: document.getElementById('sampleRateMode').value });
+            saveBroadcasterPrefs();
+        });
+        document.getElementById('transportType')?.addEventListener('change', (e) => {
             saveBroadcasterPrefs();
         });
         document.getElementById('sampleRateMode')?.addEventListener('change', (e) => {
@@ -685,8 +691,9 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 try {
                     const pin = (document.getElementById('roomPin') as HTMLInputElement).value;
                     const format = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'float32';
+                    const transport = (document.getElementById('transportType') as HTMLSelectElement)?.value || 'udp';
                     const activeKey = sessionMasterKeyHex;
-                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { pin: pin, format: format, keyHex: activeKey });
+                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { pin: pin, format: format, transport: transport, keyHex: activeKey });
                     console.log("[Native] Started:", result);
                     isStreaming = true;
                     if (b) { b.textContent = 'NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
@@ -1572,6 +1579,20 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
 
 
+
+// --- Tauri Native Frequency Tracking ---
+        if (typeof window !== 'undefined' && (window as any).__TAURI__ && (window as any).__TAURI__.event) {
+            (window as any).__TAURI__.event.listen('live-sample-rate', (event: any) => {
+                const liveRate = event.payload;
+                const metricFormat = document.getElementById('metricFormat');
+                if (metricFormat) {
+                    metricFormat.innerHTML = `🔴 Live: ${liveRate} Hz`;
+                    metricFormat.style.color = '#ef4444';
+                    metricFormat.style.fontWeight = 'bold';
+                    metricFormat.style.textShadow = '0 0 8px rgba(239, 68, 68, 0.5)';
+                }
+            });
+        }
 
 // Expose for HTML onclick handlers
 window.copyUrl = copyUrl;

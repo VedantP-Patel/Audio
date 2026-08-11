@@ -1,7 +1,2 @@
-[build]
-target-dir = "target"
-
-[target.wasm32-unknown-unknown]
-rustflags = [
-    "-C", "opt-level=3"
-]
+[env]
+CMAKE_POLICY_VERSION_MINIMUM="3.5"
