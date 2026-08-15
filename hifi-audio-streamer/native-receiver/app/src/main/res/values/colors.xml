@@ -1,18 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Premium Audiophile Dark Studio Palette -->
-    <color name="bg_cream">#0B0F19</color>
-    <color name="card_white">#111827</color>
-    <color name="surface_card">#1A2338</color>
+    <!-- Premium Audiophile Studio Dark Palette -->
+    <color name="bg_studio">#090D16</color>
+    <color name="bg_cream">#090D16</color>
+    <color name="card_white">#111726</color>
+    <color name="surface_card">#111726</color>
+    <color name="surface_elevated">#162035</color>
+    <color name="accent_cyan">#06B6D4</color>
+    <color name="accent_teal">#14B8A6</color>
+    <color name="accent_indigo">#6366F1</color>
+    <color name="accent_violet">#8B5CF6</color>
+    <color name="accent_amber">#F59E0B</color>
     <color name="accent_yellow">#06B6D4</color>
     <color name="accent_yellow_dark">#0891B2</color>
-    <color name="accent_cyan">#22D3EE</color>
-    <color name="accent_violet">#8B5CF6</color>
-    <color name="accent_indigo">#6366F1</color>
-    <color name="text_dark">#F8FAFC</color>
-    <color name="text_muted">#94A3B8</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_muted">#64748B</color>
     <color name="text_subtle">#64748B</color>
-    <color name="divider">#1E293B</color>
+    <color name="text_dark">#F8FAFC</color>
+    <color name="divider">#14FFFFFF</color>
     <color name="border_glow">#003451</color>
     <color name="status_green">#10B981</color>
     <color name="status_amber">#F59E0B</color>

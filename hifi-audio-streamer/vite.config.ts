@@ -7,9 +7,10 @@ export default defineConfig({
   publicDir: '../public',
   plugins: [
     VitePWA({
+      selfDestroying: true,
       registerType: 'autoUpdate',
       devOptions: {
-        enabled: false
+        enabled: true
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,png,svg,json,wasm}'],
@@ -45,6 +46,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'src/index.html'),
+        receiver: resolve(__dirname, 'src/receiver.html'),
         broadcaster: resolve(__dirname, 'src/broadcaster.html'),
       }
     }

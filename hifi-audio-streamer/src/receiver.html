@@ -1,0 +1,2825 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta name="theme-color" content="#05070e">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="HiFi Receiver">
+    <link rel="manifest" href="/manifest.json">
+    <link rel="stylesheet" href="/css/theme.css">
+    <title>HiFi Studio Receiver v8.0.0 — Live Telemetry & Wasm DSP</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700&display=swap"
+        rel="stylesheet">
+    <script>(function () { const s = localStorage.getItem('hifi-theme') || 'dark'; document.documentElement.setAttribute('data-theme', s); })();</script>
+    <style>
+        *,
+        *::before,
+        *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        :root {
+            /* Dark Studio Glassmorphic Tokens */
+            --bg: #090d16;
+            --bg2: #0E1422;
+            --bg3: #131B2E;
+            --surface: #111726;
+            --surface2: #162035;
+            --surface-hover: #1C2842;
+            --surface-inset: #070a11;
+
+            --border: rgba(255, 255, 255, 0.08);
+            --border-a: rgba(34, 211, 238, 0.5);
+            --border-focus: rgba(34, 211, 238, 0.8);
+
+            /* Glassmorphic & Glowing elevation shadows */
+            --shadow-raised: 0 10px 30px -10px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            --shadow-raised-sm: 0 4px 16px -4px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            --shadow-raised-lg: 0 20px 40px -15px rgba(0, 0, 0, 0.7), 0 0 30px rgba(34, 211, 238, 0.15);
+            --shadow-inset: inset 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+            --shadow-inset-sm: inset 0 2px 4px rgba(0, 0, 0, 0.5);
+            --shadow-glow: 0 0 28px rgba(34, 211, 238, 0.25);
+
+            --teal: #14b8a6;
+            --cyan: #22d3ee;
+            --indigo: #6366f1;
+            --green: #10b981;
+            --amber: #f59e0b;
+            --coral: #f43f5e;
+            --pink: #ec4899;
+            --violet: #8b5cf6;
+
+            --text: #f8fafc;
+            --text2: #94a3b8;
+            --text3: #64748b;
+
+            --sidebar-w: 255px;
+            --header-h: 70px;
+            --footer-h: 42px;
+            --radius: 20px;
+            --radius-sm: 12px;
+
+            --orb-c1: rgba(34, 211, 238, 0.22);
+            --orb-c2: rgba(99, 102, 241, 0.22);
+            --orb-c3: rgba(139, 92, 246, 0.18);
+            --orb-c4: rgba(16, 185, 129, 0.16);
+            --orb-c5: rgba(236, 72, 153, 0.16);
+        }
+
+        [data-combo="aurora"] {
+            --orb-c1: rgba(0, 242, 254, 0.2);
+            --orb-c2: rgba(79, 172, 254, 0.22);
+            --orb-c3: rgba(139, 92, 246, 0.18);
+            --orb-c4: rgba(236, 72, 153, 0.16);
+            --orb-c5: rgba(56, 249, 215, 0.18);
+        }
+
+        [data-combo="prism"] {
+            --orb-c1: rgba(244, 63, 94, 0.22);
+            --orb-c2: rgba(168, 85, 247, 0.2);
+            --orb-c3: rgba(59, 130, 246, 0.2);
+            --orb-c4: rgba(34, 211, 238, 0.18);
+            --orb-c5: rgba(234, 179, 8, 0.16);
+        }
+
+        [data-combo="cosmos"] {
+            --orb-c1: rgba(99, 102, 241, 0.25);
+            --orb-c2: rgba(30, 27, 75, 0.35);
+            --orb-c3: rgba(192, 132, 252, 0.2);
+            --orb-c4: rgba(14, 165, 233, 0.18);
+            --orb-c5: rgba(168, 85, 247, 0.16);
+        }
+
+        [data-combo="emerald"] {
+            --orb-c1: rgba(16, 185, 129, 0.24);
+            --orb-c2: rgba(6, 182, 212, 0.2);
+            --orb-c3: rgba(5, 150, 105, 0.18);
+            --orb-c4: rgba(250, 204, 21, 0.14);
+            --orb-c5: rgba(52, 211, 153, 0.2);
+        }
+
+        [data-combo="gold"] {
+            --orb-c1: rgba(245, 158, 11, 0.25);
+            --orb-c2: rgba(239, 68, 68, 0.2);
+            --orb-c3: rgba(217, 119, 6, 0.22);
+            --orb-c4: rgba(168, 85, 247, 0.16);
+            --orb-c5: rgba(251, 191, 36, 0.18);
+        }
+
+/* Light Mode Neumorphic Tokens  */
+        [data-theme="light"] {
+            --bg: #e6ebf4;
+            --bg2: #dde3f0;
+            --bg3: #d4dceb;
+            --surface: #e6ebf4;
+            --surface2: #dde3f0;
+            --surface-hover: #eceef8;
+            --surface-inset: #d9dfea;
+
+            --border: rgba(255, 255, 255, 0.7);
+            --border-a: rgba(14, 165, 233, 0.55);
+            --border-focus: rgba(14, 165, 233, 0.8);
+
+            --shadow-raised: -8px -8px 18px #ffffff, 8px 8px 18px rgba(163, 177, 198, 0.65);
+            --shadow-raised-sm: -4px -4px 10px #ffffff, 4px 4px 10px rgba(163, 177, 198, 0.6);
+            --shadow-raised-lg: -12px -12px 26px #ffffff, 12px 12px 26px rgba(163, 177, 198, 0.7);
+            --shadow-inset: inset -4px -4px 8px #ffffff, inset 4px 4px 8px rgba(163, 177, 198, 0.65);
+            --shadow-inset-sm: inset -2px -2px 5px #ffffff, inset 2px 2px 5px rgba(163, 177, 198, 0.6);
+            --shadow-glow: 0 0 24px rgba(14, 165, 233, 0.18);
+
+            --text: #0f172a;
+            --text2: #334155;
+            --text3: #64748b;
+        }
+
+        .sidebar:not(.open) {
+            box-shadow: none !important;
+        }
+
+        [data-theme="light"] .sidebar.open {
+            box-shadow: 20px 0 60px rgba(163, 177, 198, 0.45) !important;
+        }
+
+        html,
+        body {
+            height: 100%;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            transition: background 0.4s ease, color 0.4s ease;
+        }
+
+        /* HUD Mode Styles */
+        body.hud-mode { background: transparent !important; }
+        body.hud-mode .sidebar, body.hud-mode .top-bar, body.hud-mode .bg-layer, 
+        body.hud-mode .status-bar, body.hud-mode .metrics-grid, body.hud-mode .advanced-settings-accordion,
+        body.hud-mode .mob-nav, body.hud-mode .card-header, body.hud-mode .card-subtitle { display: none !important; }
+        body.hud-mode .main-content { padding: 0 !important; margin: 0 !important; border: none !important; background: transparent !important; }
+        body.hud-mode .dashboard-card { background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+        body.hud-mode .vu-row { margin-top: 5px !important; }
+        
+        .exit-hud-hint {
+            position: absolute; top: 10px; right: 10px; z-index: 10;
+            background: rgba(0,0,0,0.5); color: #fff; padding: 4px 8px; border-radius: 4px;
+            font-size: 0.7rem; display: none; pointer-events: none;
+        }
+        body.hud-mode .exit-hud-hint { display: block; }
+
+
+        /* Background Layer */
+        .bg-layer {
+            position: fixed;
+            inset: 0;
+            z-index: -2;
+            overflow: hidden;
+            pointer-events: none;
+        }
+
+        .bg-orb {
+            position: absolute;
+            border-radius: 50%;
+            will-change: transform;
+            transform: translateZ(0);
+            transition: background 0.8s ease;
+        }
+
+        .bg-orb-1 {
+            width: 65vw;
+            height: 65vw;
+            top: -20%;
+            left: -10%;
+            background: radial-gradient(circle at center, var(--orb-c1) 0%, transparent 65%);
+            animation: ob1 26s ease-in-out infinite;
+        }
+
+        .bg-orb-2 {
+            width: 55vw;
+            height: 55vw;
+            bottom: -20%;
+            right: -10%;
+            background: radial-gradient(circle at center, var(--orb-c2) 0%, transparent 65%);
+            animation: ob2 30s ease-in-out infinite reverse;
+        }
+
+        .bg-orb-3 {
+            width: 45vw;
+            height: 45vw;
+            top: 35%;
+            left: 30%;
+            background: radial-gradient(circle at center, var(--orb-c3) 0%, transparent 65%);
+            animation: ob1 36s ease-in-out infinite 4s;
+        }
+
+        .bg-orb-4 {
+            width: 40vw;
+            height: 40vw;
+            top: 60%;
+            left: 5%;
+            background: radial-gradient(circle at center, var(--orb-c4) 0%, transparent 65%);
+            animation: ob2 40s ease-in-out infinite 7s;
+        }
+
+        .bg-orb-5 {
+            width: 48vw;
+            height: 48vw;
+            top: 15%;
+            right: 15%;
+            background: radial-gradient(circle at center, var(--orb-c5) 0%, transparent 65%);
+            animation: ob1 32s ease-in-out infinite 12s;
+        }
+
+        @keyframes ob1 {
+
+            0%,
+            100% {
+                transform: scale(1) translate3d(0, 0, 0);
+            }
+
+            50% {
+                transform: scale(1.06) translate3d(3%, -4%, 0);
+            }
+        }
+
+        @keyframes ob2 {
+
+            0%,
+            100% {
+                transform: scale(1) translate3d(0, 0, 0);
+            }
+
+            50% {
+                transform: scale(1.08) translate3d(-4%, 5%, 0);
+            }
+        }
+
+        /* App Shell  */
+        .app-shell {
+            display: grid;
+            grid-template-columns: var(--sidebar-w) 1fr;
+            grid-template-rows: var(--header-h) 1fr var(--footer-h);
+            height: 100vh;
+            width: 100vw;
+            overflow: hidden;
+        }
+
+        /* Left Sidebar Navigation  */
+        .sidebar {
+            grid-column: 1;
+            grid-row: 1 / -1;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            z-index: 20;
+            overflow: hidden;
+            transition: background 0.4s ease, box-shadow 0.4s ease;
+        }
+
+        .sidebar-header {
+            height: var(--header-h);
+            padding: 0 1.25rem;
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            border-bottom: 1px solid var(--border);
+            flex-shrink: 0;
+        }
+
+        .logo-icon {
+            width: 36px;
+            height: 36px;
+            border-radius: var(--radius-sm);
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--cyan);
+            font-weight: 800;
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 0.85rem;
+            flex-shrink: 0;
+        }
+
+        .logo-text {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: var(--text);
+            line-height: 1.15;
+        }
+
+        .logo-text span {
+            color: var(--cyan);
+        }
+
+        .logo-ver {
+            display: block;
+            font-size: 0.58rem;
+            color: var(--text3);
+            font-family: 'JetBrains Mono', monospace;
+            letter-spacing: 0.05em;
+            font-weight: 600;
+            margin-top: 0.15rem;
+        }
+
+        .sidebar-nav {
+            flex: 1;
+            overflow-y: auto;
+            padding: 1.25rem 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.45rem;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+        }
+
+        .sidebar-nav::-webkit-scrollbar {
+            width: 5px;
+        }
+
+        .sidebar-nav::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 5px;
+        }
+
+        .nav-group-title {
+            font-size: 0.63rem;
+            font-weight: 800;
+            color: var(--text3);
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            margin: 0.5rem 0 0.4rem 0.4rem;
+        }
+
+        .nav-item {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            padding: 0.75rem 0.9rem;
+            border-radius: var(--radius-sm);
+            color: var(--text2);
+            text-decoration: none;
+            font-size: 0.84rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+            border: 1px solid transparent;
+        }
+
+        .nav-icon {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text3);
+            transition: color 0.25s;
+        }
+
+        .nav-item:hover {
+            color: var(--text);
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border-color: var(--border);
+            transform: translateX(3px);
+        }
+
+        .nav-item:hover .nav-icon {
+            color: var(--cyan);
+        }
+
+        .nav-item.active {
+            color: var(--text);
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset);
+            border-color: var(--border-a);
+        }
+
+        .nav-item.active .nav-icon {
+            color: var(--cyan);
+        }
+
+        /* Quick Presets in Navigation */
+        .sb-presets {
+            display: flex;
+            flex-direction: column;
+            gap: 0.6rem;
+        }
+
+        .sb-preset-card {
+            border-radius: var(--radius-sm);
+            padding: 0.75rem 0.9rem;
+            cursor: pointer;
+            transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+            position: relative;
+            overflow: hidden;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            opacity: 0.8;
+        }
+
+        .sb-preset-card:hover {
+            opacity: 1;
+            box-shadow: var(--shadow-raised);
+            transform: translateY(-2px);
+        }
+
+        .sb-preset-card.active {
+            opacity: 1;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset);
+            border-color: var(--border-a);
+            transform: translateY(1px);
+        }
+
+        .sidebar-footer {
+            padding: 1rem;
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            gap: 0.45rem;
+            flex-shrink: 0;
+        }
+
+        /* Top Header Bar  */
+        .top-header {
+            grid-column: 2;
+            grid-row: 1;
+            height: var(--header-h);
+            padding: 0 1.75rem;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1.25rem;
+            z-index: 15;
+        }
+
+        .mobile-menu-btn {
+            display: none;
+            width: 40px;
+            height: 40px;
+            border-radius: var(--radius-sm);
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            color: var(--text);
+            font-size: 1.15rem;
+            cursor: pointer;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            transition: all 0.2s;
+        }
+
+        .mobile-menu-btn:active {
+            box-shadow: var(--shadow-inset);
+        }
+
+        .breadcrumbs {
+            display: flex;
+            align-items: center;
+            gap: 0.55rem;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: var(--text3);
+        }
+
+        .breadcrumbs span {
+            color: var(--text);
+            font-weight: 700;
+        }
+
+        .header-controls {
+            display: flex;
+            align-items: center;
+            gap: 0.85rem;
+        }
+
+        .search-box {
+            position: relative;
+            width: 220px;
+        }
+
+        .search-icon {
+            position: absolute;
+            left: 0.85rem;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text3);
+            pointer-events: none;
+            display: flex;
+        }
+
+        .search-input {
+            width: 100%;
+            height: 38px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 0 1rem 0 2.3rem;
+            font-size: 0.8rem;
+            font-family: 'Inter', sans-serif;
+            color: var(--text);
+            outline: none;
+            transition: all 0.25s;
+        }
+
+        .search-input:focus {
+            border-color: var(--cyan);
+            box-shadow: var(--shadow-inset), 0 0 0 2px rgba(34, 211, 238, 0.2);
+        }
+
+        .search-input::placeholder {
+            color: var(--text3);
+        }
+
+        .sync-status-pill {
+            display: flex;
+            align-items: center;
+            gap: 0.55rem;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 0.45rem 1rem;
+            font-size: 0.78rem;
+            font-weight: 700;
+            color: var(--text2);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--amber);
+            box-shadow: 0 0 8px var(--amber);
+        }
+
+        .sync-status-pill.sync-active .status-dot {
+            background: var(--green);
+            box-shadow: 0 0 10px var(--green);
+            animation: pulse 1.5s infinite;
+        }
+
+        .sync-status-pill.sync-active {
+            color: var(--green);
+            border-color: rgba(16, 185, 129, 0.3);
+        }
+
+        .icon-btn {
+            width: 38px;
+            height: 38px;
+            border-radius: 50%;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            color: var(--text2);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.25s;
+            flex-shrink: 0;
+        }
+
+        .icon-btn:hover {
+            color: var(--text);
+            box-shadow: var(--shadow-raised);
+            transform: translateY(-2px);
+            border-color: var(--border-a);
+        }
+
+        .icon-btn:active {
+            box-shadow: var(--shadow-inset);
+            transform: translateY(1px);
+        }
+
+        /* Main Workspace  */
+        .main-workspace {
+            grid-column: 2;
+            grid-row: 2;
+            overflow-y: auto;
+            padding: 1.75rem;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1.75rem;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+        }
+
+        .main-workspace::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .main-workspace::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 6px;
+        }
+
+        .col-left,
+        .col-right {
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+            min-width: 0;
+        }
+
+        /* Neumorphic Module Cards */
+        .dashboard-card,
+        .sync-action-card,
+        .wave-deck {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 1.5rem;
+            position: relative;
+            overflow: hidden;
+            transition: all 0.3s ease;
+        }
+
+        .card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 0.4rem;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+        }
+
+        .card-title {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .card-subtitle {
+            font-size: 0.76rem;
+            color: var(--text3);
+            margin-bottom: 1.2rem;
+        }
+
+        /* Parameter Rows */
+        .param-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.85rem 0;
+            border-bottom: 1px solid var(--border);
+            gap: 1rem;
+        }
+
+        .param-row:last-of-type {
+            border-bottom: none;
+        }
+
+        .param-info {
+            display: flex;
+            flex-direction: column;
+            gap: 0.15rem;
+        }
+
+        .param-label {
+            font-size: 0.84rem;
+            font-weight: 700;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+        }
+
+        .param-desc {
+            font-size: 0.68rem;
+            font-weight: 600;
+            color: var(--text3);
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        /* Toggle Switches (Recessed Track + Raised Knob) */
+        .toggle-switch {
+            position: relative;
+            display: inline-block;
+            width: 48px;
+            height: 26px;
+            flex-shrink: 0;
+        }
+
+        .toggle-switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .toggle-slider {
+            position: absolute;
+            cursor: pointer;
+            inset: 0;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border-radius: 999px;
+            border: 1px solid var(--border);
+            transition: 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .toggle-slider::before {
+            position: absolute;
+            content: "";
+            height: 18px;
+            width: 18px;
+            left: 3px;
+            bottom: 3px;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border-radius: 50%;
+            border: 1px solid var(--border);
+            transition: 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .toggle-switch input:checked+.toggle-slider {
+            background: var(--surface-inset);
+            border-color: var(--cyan);
+            box-shadow: var(--shadow-inset), 0 0 10px rgba(34, 211, 238, 0.25);
+        }
+
+        .toggle-switch input:checked+.toggle-slider::before {
+            transform: translateX(22px);
+            background: var(--cyan);
+            box-shadow: 0 0 10px var(--cyan);
+            border-color: transparent;
+        }
+
+        /* Sliders (Recessed Track + Raised Neumorphic Knob) */
+        .slider-control-wrap {
+            width: 100%;
+            padding: 0.5rem 0 0.2rem;
+        }
+
+        .slider-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.6rem;
+        }
+
+        .param-slider {
+            width: 100%;
+            height: 8px;
+            border-radius: 4px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            outline: none;
+            accent-color: var(--cyan);
+            cursor: pointer;
+            margin-bottom: 0.5rem;
+            -webkit-appearance: none;
+            appearance: none;
+        }
+
+        .param-slider::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 2px solid var(--cyan);
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+
+        .param-slider::-webkit-slider-thumb:hover {
+            transform: scale(1.15);
+            box-shadow: var(--shadow-raised), 0 0 10px var(--cyan);
+        }
+
+        .slider-marks {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.64rem;
+            font-weight: 700;
+            color: var(--text3);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        /* Studio Master DSP Suite */
+        .dsp-deck-card {
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 1.1rem;
+        }
+
+        .dsp-preset-btn {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            color: var(--text2);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 0.74rem;
+            font-weight: 700;
+            padding: 0.55rem 0.5rem;
+            cursor: pointer;
+            transition: all 0.25s;
+            text-align: center;
+        }
+
+        .dsp-preset-btn:hover {
+            box-shadow: var(--shadow-raised);
+            color: var(--cyan);
+            transform: translateY(-2px);
+        }
+
+        .dsp-preset-btn:active {
+            box-shadow: var(--shadow-inset);
+            transform: translateY(1px);
+        }
+
+        .dsp-preset-btn.active {
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset);
+            color: var(--cyan);
+            border-color: var(--border-a);
+        }
+
+        .eq-band-col {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 0.75rem 0.45rem;
+        }
+
+        .eq-label {
+            font-size: 0.65rem;
+            font-weight: 700;
+            color: var(--text3);
+            margin-bottom: 0.25rem;
+            text-align: center;
+        }
+
+        .eq-val {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.76rem;
+            font-weight: 700;
+            color: var(--cyan);
+            margin-bottom: 0.6rem;
+        }
+
+        .eq-vertical-slider {
+            width: 100%;
+            height: 6px;
+            border-radius: 3px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            accent-color: var(--cyan);
+            cursor: pointer;
+        }
+
+        /* Hardware Unit Box inside Parameters */
+        .unit-box {
+            margin-top: 1.25rem;
+            padding: 1rem 1.2rem;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .unit-title {
+            font-family: 'Space Grotesk', sans-serif;
+            font-weight: 700;
+            font-size: 0.9rem;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .unit-status {
+            font-size: 0.68rem;
+            font-weight: 600;
+            color: var(--text3);
+            text-transform: uppercase;
+            display: block;
+            margin-top: 0.15rem;
+        }
+
+        .unit-fw {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.74rem;
+            font-weight: 700;
+            color: var(--cyan);
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            padding: 0.35rem 0.7rem;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+        }
+
+        /* Responsive Grid Containers for DSP Suite */
+        .quick-presets-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 0.45rem;
+            margin-bottom: 0.9rem;
+        }
+
+        .subsonic-crossfeed-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.6rem;
+            margin-bottom: 0.9rem;
+        }
+
+        .eq-sliders-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 0.5rem;
+        }
+
+        /* Setup Guide Accordion */
+        .accordion-item {
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            margin-bottom: 0.7rem;
+            overflow: hidden;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            transition: all 0.25s;
+        }
+
+        .accordion-item.open {
+            border-color: var(--border-a);
+            box-shadow: var(--shadow-inset);
+        }
+
+        .accordion-hdr {
+            padding: 0.9rem 1.15rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            cursor: pointer;
+            font-size: 0.84rem;
+            font-weight: 700;
+            color: var(--text);
+        }
+
+        .step-num {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            color: var(--cyan);
+            font-size: 0.72rem;
+            margin-right: 0.65rem;
+            font-family: 'Space Grotesk', sans-serif;
+            border: 1px solid var(--border);
+        }
+
+        .accordion-body {
+            padding: 0 1.15rem 1rem;
+            font-size: 0.76rem;
+            color: var(--text2);
+            line-height: 1.65;
+            display: none;
+        }
+
+        .accordion-item.open .accordion-body {
+            display: block;
+        }
+
+        .chevron {
+            transition: transform 0.3s;
+            color: var(--text3);
+        }
+
+        .accordion-item.open .chevron {
+            transform: rotate(180deg);
+            color: var(--cyan);
+        }
+
+        /* Live Sync Action Card */
+        .sync-action-card {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised);
+            border: 1px solid var(--border-a);
+            border-radius: var(--radius);
+            padding: 1.6rem;
+        }
+
+        .ready-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+            padding: 0.45rem 1rem;
+            border-radius: 999px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            font-size: 0.72rem;
+            font-weight: 700;
+            color: var(--cyan);
+            margin-bottom: 1.25rem;
+        }
+
+        .visily-sync-btn {
+            width: 100%;
+            padding: 1rem;
+            border-radius: 999px;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised);
+            border: 1px solid var(--border-a);
+            color: var(--cyan);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 0.96rem;
+            font-weight: 700;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.65rem;
+            transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .visily-sync-btn:hover {
+            box-shadow: var(--shadow-raised-lg), 0 0 15px rgba(34, 211, 238, 0.3);
+            transform: translateY(-2px);
+            color: var(--text);
+        }
+
+        .visily-sync-btn:active {
+            box-shadow: var(--shadow-inset);
+            transform: translateY(1px);
+        }
+
+        .visily-sync-btn.connected {
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset);
+            border-color: rgba(244, 63, 94, 0.5);
+            color: #f87171;
+        }
+
+        /* Oscilloscope Deck */
+        .wave-deck {
+            padding: 1.5rem;
+        }
+
+        .canvas-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 1.1rem;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+        }
+
+        .canvas-wrap {
+            background: #03050a;
+            box-shadow: inset 5px 5px 14px rgba(0, 0, 0, 0.88), inset -5px -5px 14px rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.07);
+            border-radius: 14px;
+            overflow: hidden;
+            position: relative;
+            height: 250px;
+            margin-bottom: 1.25rem;
+        }
+
+        [data-theme="light"] .canvas-wrap {
+            background: #0f172a;
+            box-shadow: inset 4px 4px 12px rgba(0, 0, 0, 0.7), inset -4px -4px 12px rgba(255, 255, 255, 0.1);
+            border-color: rgba(15, 23, 42, 0.25);
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        .canvas-overlay-legend {
+            position: absolute;
+            top: 12px;
+            left: 14px;
+            right: 14px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            pointer-events: none;
+        }
+
+        .legend-chips {
+            display: flex;
+            gap: 1.2rem;
+            font-size: 0.68rem;
+            font-weight: 600;
+            color: var(--text2);
+            text-transform: uppercase;
+        }
+
+        .leg-chip {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+        }
+
+        .leg-dot {
+            width: 9px;
+            height: 9px;
+            border-radius: 3px;
+            box-shadow: 0 0 6px currentColor;
+        }
+
+        .live-metrics-chips {
+            display: flex;
+            gap: 0.65rem;
+        }
+
+        .live-chip {
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.35rem 0.75rem;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.74rem;
+            font-weight: 700;
+            color: var(--text);
+        }
+
+        .live-chip span {
+            color: var(--cyan);
+        }
+
+        .vu-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1rem;
+        }
+
+        .vu-box {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 0.8rem 1rem;
+        }
+
+        .vu-hdr {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.72rem;
+            font-weight: 700;
+            color: var(--text3);
+            text-transform: uppercase;
+            margin-bottom: 0.5rem;
+        }
+
+        .vu-hdr span {
+            font-variant-numeric: tabular-nums;
+        }
+
+        .vu-track {
+            width: 100%;
+            height: 8px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        .vu-fill {
+            height: 100%;
+            width: 0%;
+            border-radius: 4px;
+            transition: width 0.15s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.15s ease, box-shadow 0.15s ease;
+            box-shadow: 0 0 8px currentColor;
+        }
+
+        .vu-l {
+            background: linear-gradient(90deg, var(--indigo), var(--cyan));
+            color: var(--cyan);
+        }
+
+        .vu-r {
+            background: linear-gradient(90deg, var(--indigo), var(--amber));
+            color: var(--amber);
+        }
+
+        /* 6-Card Telemetry Grid */
+        .telemetry-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 1rem;
+        }
+
+        .telemetry-card {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 1.15rem;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            transition: all 0.25s;
+        }
+
+        .telemetry-card:hover {
+            box-shadow: var(--shadow-raised);
+            transform: translateY(-3px);
+            border-color: var(--border-a);
+        }
+
+        .tel-hdr {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 0.68rem;
+            font-weight: 800;
+            color: var(--text3);
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            margin-bottom: 0.65rem;
+        }
+
+        .tel-val {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 1.35rem;
+            font-weight: 700;
+            color: var(--text);
+            line-height: 1.1;
+            margin-bottom: 0.5rem;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .tel-status {
+            font-size: 0.72rem;
+            font-weight: 600;
+            color: var(--text2);
+            display: flex;
+            align-items: center;
+            gap: 0.35rem;
+        }
+
+        /* Event Log & Hardware Panel */
+        .event-log-card {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.4rem;
+        }
+
+        .terminal-box {
+            background: #02060d;
+            box-shadow: inset 4px 4px 12px rgba(0, 0, 0, 0.9), inset -4px -4px 12px rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
+            padding: 1.1rem;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.76rem;
+            color: #a7f3d0;
+            height: 140px;
+            overflow-y: auto;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+        }
+
+        [data-theme="light"] .terminal-box {
+            background: #0f172a;
+        }
+
+        .terminal-box::-webkit-scrollbar {
+            width: 5px;
+        }
+
+        .terminal-box::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 5px;
+        }
+
+        .log-entry {
+            margin-bottom: 0.45rem;
+            line-height: 1.45;
+        }
+
+        .log-time {
+            color: var(--text3);
+            margin-right: 0.5rem;
+        }
+
+        .log-info {
+            color: #38bdf8;
+            font-weight: 600;
+            margin-right: 0.4rem;
+        }
+
+        .log-warn {
+            color: #f59e0b;
+            font-weight: 600;
+            margin-right: 0.4rem;
+        }
+
+        .log-err {
+            color: #f43f5e;
+            font-weight: 600;
+            margin-right: 0.4rem;
+        }
+
+        .hw-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 1rem;
+            margin-bottom: 1rem;
+        }
+
+        .hw-item {
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 0.85rem 1rem;
+        }
+
+        .hw-label {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.72rem;
+            font-weight: 700;
+            color: var(--text2);
+            margin-bottom: 0.5rem;
+        }
+
+        .hw-track {
+            width: 100%;
+            height: 8px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        .hw-fill {
+            height: 100%;
+            border-radius: 4px;
+            transition: width 0.3s;
+            box-shadow: 0 0 6px currentColor;
+        }
+
+        .hw-status-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.65rem;
+        }
+
+        .hw-pill {
+            padding: 0.4rem 0.85rem;
+            border-radius: 999px;
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid var(--border);
+            font-size: 0.72rem;
+            font-weight: 600;
+            color: var(--text2);
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
+        }
+
+        .hw-pill.active {
+            border-color: rgba(34, 211, 238, 0.35);
+            color: var(--cyan);
+        }
+
+        .security-banner {
+            background: var(--surface-inset);
+            box-shadow: var(--shadow-inset-sm);
+            border: 1px solid rgba(16, 185, 129, 0.25);
+            border-radius: var(--radius-sm);
+            padding: 0.95rem 1.2rem;
+            display: flex;
+            align-items: center;
+            gap: 0.85rem;
+            font-size: 0.76rem;
+            color: var(--text2);
+            line-height: 1.55;
+        }
+
+        .sec-icon {
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: var(--surface);
+            box-shadow: var(--shadow-raised-sm);
+            border: 1px solid rgba(16, 185, 129, 0.3);
+            color: var(--green);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            font-weight: 800;
+        }
+
+        /* Hidden DOM hooks required by pcm-player & old engine */
+        .engine-hooks-hidden {
+            display: none !important;
+        }
+
+        /* Bottom Status Bar  */
+        .bottom-bar {
+            grid-column: 1 / -1;
+            grid-row: 3;
+            background: var(--surface);
+            box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.3);
+            border-top: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 1.75rem;
+            z-index: 60;
+            font-size: 0.76rem;
+            font-weight: 600;
+            color: var(--text2);
+        }
+
+        [data-theme="light"] .bottom-bar {
+            box-shadow: 0 -4px 18px rgba(163, 177, 198, 0.25);
+        }
+
+        .bar-section {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+        }
+
+        .bar-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--text3);
+        }
+
+        .bar-dot.active {
+            background: var(--green);
+            box-shadow: 0 0 10px var(--green);
+        }
+
+        .bar-clock {
+            font-family: 'JetBrains Mono', monospace;
+            color: var(--text);
+        }
+
+        .sidebar-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.65);
+            z-index: 95;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .sidebar-overlay.open {
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        @keyframes mobileTabFadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(14px) scale(0.985);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        @keyframes desktopTabFadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(12px) scale(0.99);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .fade-in-section {
+            animation: desktopTabFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+        }
+
+        @keyframes temptGlow {
+
+            0%,
+            100% {
+                box-shadow: 0 6px 24px rgba(6, 182, 212, 0.35), 0 0 0 0 rgba(34, 211, 238, 0.4);
+            }
+
+            50% {
+                box-shadow: 0 8px 32px rgba(6, 182, 212, 0.65), 0 0 0 10px rgba(34, 211, 238, 0);
+            }
+        }
+
+        .mobile-tab-bar {
+            display: none;
+        }
+
+        /* Responsive */
+        @media (max-width: 1250px) {
+            .main-workspace {
+                grid-template-columns: 1fr;
+            }
+
+            .telemetry-grid {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
+        @media (max-width: 768px) {
+
+            html,
+            body {
+                overflow-x: hidden !important;
+                width: 100%;
+                max-width: 100vw;
+            }
+
+            .app-shell {
+                grid-template-columns: 1fr;
+                display: flex;
+                flex-direction: column;
+                height: 100vh;
+                height: 100dvh;
+                max-height: 100dvh;
+                width: 100%;
+                max-width: 100vw;
+                overflow: hidden;
+            }
+
+            .sidebar {
+                position: fixed;
+                top: 0;
+                left: 0;
+                bottom: 0;
+                width: 270px;
+                transform: translateX(-100%);
+                transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+                z-index: 100;
+                box-shadow: none;
+            }
+
+            .sidebar.open {
+                transform: translateX(0);
+                box-shadow: 20px 0 60px rgba(0, 0, 0, 0.85);
+            }
+
+            .mobile-menu-btn {
+                display: flex;
+            }
+
+            .top-header {
+                width: 100%;
+                max-width: 100vw;
+                padding: 0 0.8rem;
+                padding-top: env(safe-area-inset-top, 0px);
+                height: calc(var(--header-h) + env(safe-area-inset-top, 0px));
+                flex-shrink: 0;
+                gap: 0.5rem;
+                box-sizing: border-box;
+            }
+
+            .breadcrumbs {
+                font-size: 0.8rem;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                max-width: 120px;
+                display: flex;
+                align-items: center;
+                gap: 0.4rem;
+            }
+
+            .breadcrumbs svg {
+                display: none;
+            }
+
+            .search-box {
+                display: none;
+            }
+
+            .header-controls {
+                gap: 0.4rem;
+                margin-left: auto;
+                flex-shrink: 0;
+                display: flex;
+                align-items: center;
+            }
+
+            .quick-profile-bar {
+                display: none !important;
+            }
+
+            .sync-status-pill {
+                padding: 0.3rem 0.6rem;
+                font-size: 0.72rem;
+                max-width: 160px;
+            }
+
+            .icon-btn {
+                width: 48px;
+                height: 48px;
+                min-width: 48px;
+                min-height: 48px;
+            }
+
+            .main-workspace {
+                width: 100%;
+                max-width: 100vw;
+                padding: 0.85rem 0.85rem 30px 0.85rem !important;
+                overflow-y: auto;
+                overflow-x: hidden;
+                display: flex;
+                flex-direction: column;
+                gap: 1.2rem;
+                flex: 1;
+                min-height: 0;
+                box-sizing: border-box;
+            }
+
+            /* Explicit 125px spacer block so flex container scrollbar never clips padding-bottom behind fixed tab bar */
+            .main-workspace::after {
+                content: "";
+                display: block;
+                height: 125px;
+                min-height: 125px;
+                width: 100%;
+                flex-shrink: 0;
+            }
+
+            .col-left,
+            .col-right {
+                width: 100%;
+                max-width: 100%;
+                min-width: 0;
+                display: flex;
+                flex-direction: column;
+                gap: 1.2rem;
+            }
+
+            .dashboard-card,
+            .sync-action-card,
+            .wave-deck {
+                width: 100%;
+                max-width: 100%;
+                min-width: 0;
+                padding: 1.1rem;
+                box-sizing: border-box;
+            }
+
+            .param-row {
+                flex-wrap: wrap;
+                gap: 0.6rem;
+            }
+
+            .param-row>div:last-child {
+                flex-wrap: wrap;
+                max-width: 100%;
+            }
+
+            .param-info {
+                flex: 1;
+                min-width: 0;
+            }
+
+            .unit-box {
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 0.55rem;
+            }
+
+            .ready-pill {
+                white-space: normal;
+                text-align: center;
+                line-height: 1.4;
+                height: auto;
+                width: 100%;
+                justify-content: center;
+                padding: 0.6rem 0.85rem;
+            }
+
+            .canvas-header {
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 0.7rem;
+            }
+
+            .live-metrics-chips {
+                flex-wrap: wrap;
+                gap: 0.45rem;
+            }
+
+            .canvas-overlay-legend {
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 0.4rem;
+                font-size: 0.65rem;
+            }
+
+            .telemetry-grid,
+            .vu-row,
+            .hw-grid {
+                grid-template-columns: 1fr;
+                gap: 0.85rem;
+            }
+
+            .quick-presets-grid {
+                grid-template-columns: repeat(2, 1fr);
+                gap: 0.55rem;
+            }
+
+            .subsonic-crossfeed-grid {
+                grid-template-columns: 1fr;
+                gap: 0.6rem;
+            }
+
+            .eq-sliders-grid {
+                grid-template-columns: repeat(2, 1fr);
+                gap: 0.75rem;
+                row-gap: 1.25rem;
+            }
+
+            .bottom-bar {
+                display: none !important;
+            }
+
+            .visily-sync-btn:not(.connected) {
+                animation: temptGlow 2.5s ease-in-out infinite;
+            }
+
+            /* Mobile 4-Tab Navigation & Filtering System */
+            .mobile-tab-bar {
+                display: grid !important;
+                grid-template-columns: repeat(4, 1fr);
+                position: fixed;
+                bottom: 0;
+                left: 0;
+                right: 0;
+                height: calc(68px + env(safe-area-inset-bottom));
+                padding-bottom: env(safe-area-inset-bottom);
+                background: var(--surface2);
+                backdrop-filter: blur(20px);
+                -webkit-backdrop-filter: blur(20px);
+                border-top: 1px solid var(--border);
+                z-index: 150;
+                box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.5);
+                padding-top: 0.35rem;
+                padding-left: 0.5rem;
+                padding-right: 0.5rem;
+                gap: 0.2rem;
+            }
+
+            .mobile-tab-item {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 0.2rem;
+                border-radius: 12px;
+                color: var(--text3);
+                font-size: 0.66rem;
+                font-weight: 700;
+                cursor: pointer;
+                transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+                border: 1px solid transparent;
+                text-decoration: none;
+                user-select: none;
+                -webkit-tap-highlight-color: transparent;
+            }
+
+            .mobile-tab-item.active {
+                color: var(--cyan);
+                background: var(--surface-inset);
+                box-shadow: var(--shadow-inset-sm);
+                border-color: rgba(34, 211, 238, 0.35);
+            }
+
+            .mobile-tab-icon {
+                width: 20px;
+                height: 20px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+            }
+
+            .mobile-tab-item.active .mobile-tab-icon {
+                transform: scale(1.15);
+            }
+
+            [data-mobile-panel] {
+                display: none !important;
+                opacity: 0;
+            }
+
+            body[data-mobile-tab="live"] [data-mobile-panel="live"],
+            body[data-mobile-tab="params"] [data-mobile-panel="params"],
+            body[data-mobile-tab="guide"] [data-mobile-panel="guide"] {
+                display: block !important;
+                opacity: 1;
+                animation: mobileTabFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+            }
+
+            body[data-mobile-tab="stats"] [data-mobile-panel="stats"] {
+                display: grid !important;
+                opacity: 1;
+                animation: mobileTabFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+            }
+        }
+
+        @media (max-width: 420px) {
+            .breadcrumbs {
+                max-width: 80px;
+                font-size: 0.72rem;
+            }
+
+            .sync-status-pill span {
+                max-width: 70px;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                display: inline-block;
+                vertical-align: middle;
+            }
+
+            .top-header {
+                padding: 0 0.5rem;
+                gap: 0.35rem;
+            }
+
+            .header-controls {
+                gap: 0.3rem;
+            }
+
+            .main-workspace {
+                padding: 0.65rem 0.65rem 80px 0.65rem !important;
+                gap: 1rem;
+            }
+
+            .dashboard-card,
+            .sync-action-card,
+            .wave-deck {
+                padding: 0.85rem;
+            }
+
+            .quick-presets-grid {
+                grid-template-columns: 1fr;
+            }
+
+            /* Reduce sync-status-pill further on very small screens */
+            .sync-status-pill {
+                max-width: 110px;
+                font-size: 0.65rem;
+            }
+        }
+
+        /* Mobile: reduce background orb count to save GPU/battery */
+        @media (max-width: 768px) {
+            .bg-orb-3, .bg-orb-4, .bg-orb-5 {
+                display: none;
+            }
+            .bg-orb-1, .bg-orb-2 {
+                animation-duration: 60s;
+            }
+        }
+
+        /* Respect user motion preferences */
+        @media (prefers-reduced-motion: reduce) {
+            .bg-orb { animation: none !important; }
+        }
+    </style>
+
+<script>
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function(registrations) {
+      for(let registration of registrations) {
+        registration.unregister();
+      }
+    });
+  }
+</script>
+</head>
+
+<body data-mobile-tab="live">
+    <div class="bg-layer" id="bgLayer">
+        <div class="bg-orb bg-orb-1" id="bgOrb1"></div>
+        <div class="bg-orb bg-orb-2" id="bgOrb2"></div>
+        <div class="bg-orb bg-orb-3" id="bgOrb3"></div>
+        <div class="bg-orb bg-orb-4" id="bgOrb4"></div>
+        <div class="bg-orb bg-orb-5" id="bgOrb5"></div>
+    </div>
+
+    <!-- Hidden KeepAlive & Audio Engine elements -->
+    <audio id="audioOutputEl" playsinline style="display:none;"></audio>
+    <audio id="bgKeepAliveAudio" playsinline loop style="display:none;" src="/silence.wav"></audio>
+
+    <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
+
+    <div class="app-shell">
+        <!--  Left Sidebar Navigation  -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="logo-icon">((</div>
+                <div class="logo-text">
+                    Receiver <span>Dashboard</span>
+                    <span class="logo-ver">RX-820  V.8.0.0-STABLE</span>
+                </div>
+            </div>
+
+            <div class="sidebar-nav">
+                <div class="nav-group-title">Main Navigation</div>
+                <a class="nav-item active" onclick="switchNavTab('dashboard', this)">
+                    <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2">
+                            <rect x="3" y="3" width="7" height="7" />
+                            <rect x="14" y="3" width="7" height="7" />
+                            <rect x="14" y="14" width="7" height="7" />
+                            <rect x="3" y="14" width="7" height="7" />
+                        </svg></span>
+                    Dashboard
+                </a>
+                <a class="nav-item" onclick="switchNavTab('telemetry', this)">
+                    <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2">
+                            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                        </svg></span>
+                    Telemetry
+                </a>
+                <a class="nav-item" onclick="switchNavTab('hardware', this)">
+                    <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2">
+                            <rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
+                            <rect x="2" y="14" width="20" height="8" rx="2" ry="2" />
+                            <line x1="6" y1="6" x2="6.01" y2="6" />
+                            <line x1="6" y1="18" x2="6.01" y2="18" />
+                        </svg></span>
+                    Hardware
+                </a>
+                <a class="nav-item" onclick="switchNavTab('security', this)">
+                    <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        </svg></span>
+                    Security
+                </a>
+                <a class="nav-item" onclick="switchNavTab('settings', this)">
+                    <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2">
+                            <circle cx="12" cy="12" r="3" />
+                            <path
+                                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                        </svg></span>
+                    Settings
+                </a>
+
+                <div class="nav-group-title" style="margin-top:1.5rem;">Quick Presets</div>
+                <div class="sb-presets" style="display:flex;flex-direction:column;gap:0.45rem;">
+                    <div class="sb-preset-card active" onclick="applySyncPreset('native', 'float32', 'auto-max', this)"
+                        style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
+                        <div style="font-size:0.6rem;font-weight:800;color:var(--cyan);text-transform:uppercase;">
+                            Bit-Perfect Studio</div>
+                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">40ms Locked Quartz Sync</div>
+                    </div>
+                    <div class="sb-preset-card" onclick="applySyncPreset('esports', 'float32', 'auto-max', this)"
+                        style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
+                        <div style="font-size:0.6rem;font-weight:800;color:#f43f5e;text-transform:uppercase;"> Esports
+                            Ultra-Fast</div>
+                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">15ms Direct Low Latency</div>
+                    </div>
+                    <div class="sb-preset-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
+                        style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
+                        <div style="font-size:0.6rem;font-weight:800;color:var(--amber);text-transform:uppercase;">
+                            Double Precision</div>
+                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">64-Bit Float Container</div>
+                    </div>
+                    <div class="sb-preset-card" onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', this)"
+                        style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
+                        <div style="font-size:0.6rem;font-weight:800;color:#a855f7;text-transform:uppercase;">
+                            Bluetooth Wireless</div>
+                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">200ms Jitter Shield + Wide
+                            Deadband</div>
+                    </div>
+                </div>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="3" width="7" height="7" />
+                    <rect x="14" y="3" width="7" height="7" />
+                    <rect x="14" y="14" width="7" height="7" />
+                    <rect x="3" y="14" width="7" height="7" />
+                </svg>
+                <span id="breadcrumbText">Dashboard</span>
+            </div>
+            <div class="header-controls">
+                <div class="quick-profile-bar" style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                    <button class="quick-pill-btn"
+                        onclick="applySyncPreset('instant', 'float32', 'instant', null); setActiveQuickPill(this)"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
+                        title="1.5ms Ultra-Fast"> Instant</button>
+                    <button class="quick-pill-btn"
+                        onclick="applySyncPreset('esports', 'float32', 'auto-max', null); setActiveQuickPill(this)"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
+                        title="3.5ms Low Latency"> Esports</button>
+                    <button class="quick-pill-btn active"
+                        onclick="applySyncPreset('native', 'float32', 'auto-max', null); setActiveQuickPill(this)"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--cyan); background:rgba(34,211,238,0.15); color:var(--cyan); font-weight:700; font-size:0.72rem; cursor:pointer;"
+                        title="5ms Studio Bit-Perfect (Note: OS-mixer mediated, ensure OS sample rate matches for literal 1:1 exclusive pass-through)">
+                        Studio</button>
+                    <button class="quick-pill-btn"
+                        onclick="applySyncPreset('double', 'float64', 'auto-max', null); setActiveQuickPill(this)"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
+                        title="40ms High Stability"> Stability</button>
+                    <button class="quick-pill-btn"
+                        onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', null); setActiveQuickPill(this)"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
+                        title="200ms Wireless Shield"> Bluetooth</button>
+                </div>
+
+                <div class="room-sync-box" style="display:flex; align-items:center; gap:0.4rem; padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-size:0.72rem; font-weight:600;" title="Multi-Device Room Sync Delay Offset (-50ms to +50ms)">
+                    <span> Room Sync:</span>
+                    <input type="range" id="roomSyncSlider" min="-50" max="50" value="0" step="1" style="width:70px; cursor:pointer;" oninput="updateRoomSyncOffset(this.value)">
+                    <span id="roomSyncVal" style="min-width:32px; color:var(--cyan); font-weight:700;">0 ms</span>
+                </div>
+
+                <div class="sync-status-pill" id="npBadge">
+                    <div class="status-dot" id="npDot"></div>
+                    <span id="topStatusText">Waiting for Sync</span>
+                </div>
+
+                <button class="icon-btn" title="Toggle Color Combo" onclick="cycleColorCombo()">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="12" cy="12" r="10" />
+                        <circle cx="12" cy="12" r="4" />
+                        <line x1="21.17" y1="8" x2="12" y2="8" />
+                        <line x1="3.95" y1="6.06" x2="8.54" y2="14" />
+                        <line x1="10.88" y1="21.94" x2="15.46" y2="14" />
+                    </svg>
+                </button>
+
+                <button class="icon-btn" title="System Settings" onclick="switchNavTab('settings', null)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="12" cy="12" r="3" />
+                        <path
+                            d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                    </svg>
+                </button>
+            </div>
+        </header>
+
+        <!-- Mobile Tab Navigation Bar (< 768px) -->
+        <div class="mob-tab-bar" id="mobTabBar"
+            style="display:none; padding:0.45rem 0.65rem; background:var(--surface2); border-bottom:1px solid var(--border); gap:0.35rem; overflow-x:auto; flex-shrink:0;">
+            <button class="mob-nav-tab active" onclick="switchNavTab('dashboard', this)"
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--cyan); background:var(--cyan); color:#000; font-weight:700; font-size:0.75rem; cursor:pointer;">
+                Dashboard</button>
+            <button class="mob-nav-tab" onclick="switchNavTab('telemetry', this)"
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
+                Telemetry</button>
+            <button class="mob-nav-tab" onclick="switchNavTab('hardware', this)"
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
+                Runtime Logs</button>
+            <button class="mob-nav-tab" onclick="switchNavTab('settings', this)"
+                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
+                Settings</button>
+        </div>
+
+        <!--  Main Workspace  -->
+        <main class="main-workspace" id="mainWorkspace">
+            <!-- Left Column: Parameters & Setup Guide -->
+            <div class="col-left">
+                <!-- Wi-Fi Power Save & Jitter Notice Banner -->
+                <div id="wifiPowerSaveBanner"
+                    style="display:none; background:linear-gradient(135deg, rgba(34,211,238,0.12), rgba(99,102,241,0.15)); border:1px solid rgba(34,211,238,0.35); border-radius:var(--radius-sm); padding:0.9rem 1.1rem; margin-bottom:1.25rem; box-shadow:0 8px 24px rgba(0,0,0,0.4);">
+                    <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:1rem;">
+                        <div style="display:flex; align-items:flex-start; gap:0.75rem;">
+                            <span style="font-size:1.35rem; line-height:1;"></span>
+                            <div>
+                                <div
+                                    style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:0.88rem; color:var(--cyan); margin-bottom:0.25rem;">
+                                    Wi-Fi Power Saving &amp; Jitter Notice</div>
+                                <div style="font-size:0.76rem; color:var(--text2); line-height:1.45;">For sub-10ms
+                                    esports or instant latency on mobile devices and laptops, disable Wi-Fi Power Saving
+                                    Mode (WMM-PS) or keep your device plugged into power. Power saving introduces
+                                    50 of sleep-wake jitter to incoming UDP delivery.</div>
+                            </div>
+                        </div>
+                        <button onclick="dismissWifiBanner()"
+                            style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:0.4rem 0.8rem; font-size:0.74rem; font-weight:700; cursor:pointer; flex-shrink:0; transition:all 0.2s;">Got
+                            It </button>
+                    </div>
+                </div>
+
+                <!-- Receiver Parameters Card -->
+                <div class="dashboard-card" data-section="settings" data-mobile-panel="params">
+                    <div class="card-header">
+                        <div class="card-title"> RECEIVER PARAMETERS</div>
+                    </div>
+                    <div class="card-subtitle">Adjust real-time processing and synchronization settings.</div>
+
+                    <!-- Tier-1 Preset Cards Grid (Up Front) -->
+                    <div class="tier1-presets-grid"
+                        style="display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:0.65rem; margin:1rem 0 1.25rem;">
+                        <button class="t1-card" onclick="applySyncPreset('instant', 'float32', 'instant', this)"
+                            style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
+                            <div
+                                style="font-size:0.68rem; font-weight:800; color:#f43f5e; text-transform:uppercase; margin-bottom:0.2rem;">
+                                 Instant</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">&lt; 2 ms</div>
+                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Zero Buffer
+                                Pass-Through</div>
+                        </button>
+                        <button class="t1-card" onclick="applySyncPreset('esports', 'float32', 'auto-max', this)"
+                            style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
+                            <div
+                                style="font-size:0.68rem; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:0.2rem;">
+                                 Esports</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~3.5 ms</div>
+                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Ultra-Low Gaming Sync
+                            </div>
+                        </button>
+                        <button class="t1-card active" onclick="applySyncPreset('native', 'float32', 'auto-max', this)"
+                            style="padding:0.75rem; border:1px solid var(--cyan); border-radius:10px; background:rgba(34,211,238,0.12); text-align:left; cursor:pointer; transition:all 0.25s;">
+                            <div
+                                style="font-size:0.68rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
+                                 Studio</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~5 ms</div>
+                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Bit-Perfect Wasm DSP
+                            </div>
+                        </button>
+                        <button class="t1-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
+                            style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
+                            <div
+                                style="font-size:0.68rem; font-weight:800; color:#a855f7; text-transform:uppercase; margin-bottom:0.2rem;">
+                                 Stability</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~150 ms</div>
+                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Wireless &amp; Flaky
+                                Wi-Fi</div>
+                        </button>
+                    </div>
+
+                    <!-- Tier-2 Advanced Manual Controls Accordion -->
+                    <details class="advanced-settings-accordion"
+                        style="background:var(--surface-inset); border:1px solid var(--border); border-radius:10px; padding:0.8rem 1rem;">
+                        <summary
+                            style="cursor:pointer; font-size:0.82rem; font-weight:700; color:var(--cyan); user-select:none;">
+                             Advanced Tuning &amp; Routing Controls (Manual Buffer, DAC Output, Wake Lock)</summary>
+                        <div style="margin-top:1rem; padding-top:0.8rem; border-top:1px solid rgba(255,255,255,0.05);">
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">LOSSLESS SYNC</span>
+                                    <span class="param-desc">Enable bit-perfect transmission</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="losslessToggle" checked
+                                        onchange="handleLosslessToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">TRANSPARENT HUD MODE</span>
+                                    <span class="param-desc">Pin visualizer always-on-top (Double-click or ESC to exit)</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="hudToggle" onchange="toggleHudMode()">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">4096-TAP FIR CORRECTION <span style="font-size:0.6rem; background:rgba(6,182,212,0.2); color:var(--cyan); padding:0.1rem 0.3rem; border-radius:4px; margin-left:0.3rem;">PRO</span></span>
+                                    <span class="param-desc">Phase-linear room acoustic calibration via Wasm SIMD</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="firToggle" onchange="handleFirToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">DSD BITSTREAM PASS-THROUGH <span style="font-size:0.6rem; background:rgba(139,92,246,0.2); color:var(--purple); padding:0.1rem 0.3rem; border-radius:4px; margin-left:0.3rem;">AUDIOPHILE</span></span>
+                                    <span class="param-desc">Enable DSD64/128/256 over DoP. Bypasses all DSP.</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="dopToggle" onchange="handleDopToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">KEEP SCREEN ON</span>
+                                    <span class="param-desc">Opt-in Screen Wake Lock during active sync</span>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="mobileBehaviorToggle"
+                                        onchange="handleMobileToggle(this.checked)">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-info">
+                                    <span class="param-label">AUDIO OUTPUT ROUTING</span>
+                                    <span class="param-desc" id="activeSinkDesc">Target USB DAC or dedicated audio
+                                        interface directly</span>
+                                </div>
+                                <div style="display:flex; align-items:center; gap:0.5rem;">
+                                    <select id="audioSinkSelector" onchange="handleSinkChange(this.value)"
+                                        style="background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); padding:0.4rem 0.6rem; font-size:0.75rem; font-family:'Inter',sans-serif; max-width:150px; outline:none;">
+                                        <option value="">OS Default Output</option>
+                                    </select>
+                                    <button id="selectSinkBtn" onclick="triggerAudioOutputSelection()"
+                                        style="background:var(--surface); border:1px solid var(--border-a); border-radius:var(--radius-sm); color:var(--cyan); padding:0.4rem 0.7rem; font-size:0.75rem; font-weight:600; cursor:pointer; transition:all 0.2s;"
+                                        title="Select Output Device"> Select DAC</button>
+                                </div>
+                            </div>
+
+                            <div class="slider-control-wrap"
+                                style="margin-top:0.8rem; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:0.7rem 0.9rem;">
+                                <div class="slider-header">
+                                    <span class="param-label" style="font-size:0.85rem;">RAW BUFFER OVERRIDE
+                                        (1</span>
+                                    <span id="audioBufferText"
+                                        style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">5ms</span>
+                                </div>
+                                <input type="range" id="audioBufferSlider" class="param-slider" min="1" max="256"
+                                    step="1" value="5" oninput="handleBufferSlider(this.value, true)">
+                                <div class="slider-marks">
+                                    <span>INSTANT (1MS)</span>
+                                    <span>STABILITY (256MS)</span>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <!-- SQ10: Studio Master DSP Suite -->
+                    <div class="dsp-deck-card" data-section="dashboard"
+                        style="margin-top:1.25rem; background:var(--surface2); border:1px solid rgba(34,211,238,0.25); border-radius:var(--radius-sm); padding:1rem;">
+                        <div
+                            style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.8rem; border-bottom:1px solid rgba(255,255,255,0.06); padding-bottom:0.6rem;">
+                            <span
+                                style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:0.85rem; color:var(--cyan); display:flex; align-items:center; gap:0.4rem;">
+                                 STUDIO MASTER DSP SUITE
+                            </span>
+                            <span id="dspPresetBadge"
+                                style="font-family:'JetBrains Mono',monospace; font-size:0.68rem; background:rgba(34,211,238,0.12); color:var(--cyan); padding:0.2rem 0.5rem; border-radius:4px; font-weight:700; cursor:help;"
+                                title="Bit-perfect up to the OS audio mixer boundary. For literal exclusive bit-perfection, ensure your OS sample rate matches the broadcast stream exactly.">FLAT
+                                (BIT-PERFECT*)</span>
+                        </div>
+
+                        <!-- SQ11: Quick One-Click Presets -->
+                        <div class="quick-presets-grid">
+                            <button class="dsp-preset-btn active" aria-pressed="true"
+                                onclick="applyDspPreset('flat', this)">Studio Flat</button>
+                            <button class="dsp-preset-btn" aria-pressed="false"
+                                onclick="applyDspPreset('3d', this)">Headphone 3D</button>
+                            <button class="dsp-preset-btn" aria-pressed="false"
+                                onclick="applyDspPreset('punch', this)">Deep Bass & Punch</button>
+                            <button class="dsp-preset-btn" aria-pressed="false"
+                                onclick="applyDspPreset('vocal', this)">Vocal Clarity</button>
+                        </div>
+
+                        <!-- Subsonic & Crossfeed Row -->
+                        <div class="subsonic-crossfeed-grid">
+                            <div
+                                style="background:var(--surface-inset); border:1px solid var(--border); border-radius:6px; padding:0.55rem 0.7rem; display:flex; align-items:center; justify-content:space-between;">
+                                <div>
+                                    <span
+                                        style="font-size:0.72rem; font-weight:700; color:var(--text); display:block;">SUBSONIC
+                                        (20Hz)</span>
+                                    <span style="font-size:0.62rem; color:var(--text3);">Protect Speakers</span>
+                                </div>
+                                <input type="checkbox" id="dspSubsonicCheck" onchange="handleDspSubsonic(this.checked)"
+                                    style="accent-color:var(--cyan); width:16px; height:16px; cursor:pointer;">
+                            </div>
+                            <div
+                                style="background:var(--surface-inset); border:1px solid var(--border); border-radius:6px; padding:0.55rem 0.7rem;">
+                                <div style="display:flex; justify-content:space-between; margin-bottom:0.25rem;">
+                                    <span
+                                        style="font-size:0.72rem; font-weight:700; color:var(--text);">CROSSFEED</span>
+                                    <span id="crossfeedValText"
+                                        style="font-family:'JetBrains Mono',monospace; font-size:0.72rem; color:var(--cyan); font-weight:700;">0%</span>
+                                </div>
+                                <input type="range" id="dspCrossfeedSlider" class="param-slider" min="0" max="100"
+                                    step="5" value="0" oninput="handleDspCrossfeed(this.value)"
+                                    style="margin-bottom:0;">
+                            </div>
+                        </div>
+
+                        <!-- SQ13: Sonar Room Acoustic Calibration Button -->
+                        <div style="margin-top:0.65rem; margin-bottom:0.65rem;">
+                            <button onclick="openSonarCalibrationModal()"
+                                style="width:100%; background:linear-gradient(135deg, rgba(34,211,238,0.15), rgba(99,102,241,0.15)); border:1px solid var(--cyan); border-radius:8px; padding:0.65rem; color:var(--cyan); font-weight:700; font-size:0.78rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:0.5rem; box-shadow:0 4px 12px rgba(34,211,238,0.1); transition:all 0.2s;">
+                                 Sonar Room Acoustic Calibration & Auto-EQ
+                            </button>
+                        </div>
+
+                        <!-- 4-Band Parametric EQ Visual Curve -->
+                        <canvas id="eqCurveCanvas" width="500" height="90"
+                            style="width:100%; height:90px; background:var(--surface-inset); border:1px solid var(--border); border-radius:6px; margin-bottom:0.75rem; display:block; box-sizing:border-box;"></canvas>
+
+                        <!-- 4-Band Parametric EQ Sliders -->
+                        <div class="eq-sliders-grid">
+                            <div class="eq-band-col">
+                                <span class="eq-label">PUNCH (60Hz)</span>
+                                <span id="eqPunchText" class="eq-val">0 dB</span>
+                                <input type="range" id="eqPunchSlider" class="eq-vertical-slider" min="-12" max="12"
+                                    step="0.5" value="0" oninput="handleDspEq('punch', this.value)">
+                            </div>
+                            <div class="eq-band-col">
+                                <span class="eq-label">BODY (250Hz)</span>
+                                <span id="eqBodyText" class="eq-val">0 dB</span>
+                                <input type="range" id="eqBodySlider" class="eq-vertical-slider" min="-12" max="12"
+                                    step="0.5" value="0" oninput="handleDspEq('body', this.value)">
+                            </div>
+                            <div class="eq-band-col">
+                                <span class="eq-label">VOCAL (2.5kHz)</span>
+                                <span id="eqVocalText" class="eq-val">0 dB</span>
+                                <input type="range" id="eqVocalSlider" class="eq-vertical-slider" min="-12" max="12"
+                                    step="0.5" value="0" oninput="handleDspEq('vocal', this.value)">
+                            </div>
+                            <div class="eq-band-col">
+                                <span class="eq-label">AIR (10kHz)</span>
+                                <span id="eqAirText" class="eq-val">0 dB</span>
+                                <input type="range" id="eqAirSlider" class="eq-vertical-slider" min="-12" max="12"
+                                    step="0.5" value="0" oninput="handleDspEq('air', this.value)">
+                            </div>
+                        </div>
+
+                        <!-- SQ12: Acoustic Metrics Footer -->
+                        <div
+                            style="margin-top:0.85rem; padding-top:0.55rem; border-top:1px solid rgba(255,255,255,0.06); display:flex; justify-content:space-between; font-size:0.65rem; color:var(--text3); font-family:'JetBrains Mono',monospace;">
+                            <span>TPDF DITHER: <b style="color:#10b981;">ACTIVE (114dB DR)</b></span>
+                            <span>DRIFT: <b id="dspDriftReadout" style="color:var(--cyan);">0 PPM</b></span>
+                            <span>CLIPPER: <b style="color:var(--cyan);">TANH SAFE</b></span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- System Setup Guide Accordion -->
+                <div class="dashboard-card" data-section="settings" data-mobile-panel="guide">
+                    <div class="card-header">
+                        <div class="card-title"> SYSTEM SETUP GUIDE</div>
+                    </div>
+                    <div class="card-subtitle" style="margin-bottom:0.8rem;">Follow step-by-step handshake protocols to
+                        verify hardware.</div>
+
+                    <div class="accordion-item open" onclick="toggleAccordion(this)">
+                        <div class="accordion-hdr">
+                            <div><span class="step-num">01</span> CONNECT HARDWARE</div>
+                            <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                    stroke="currentColor" stroke-width="2.5">
+                                    <polyline points="6 9 12 15 18 9" />
+                                </svg></span>
+                        </div>
+                        <div class="accordion-body">
+                            Ensure the Receiver RX-720 is connected via high-speed USB-C or Wi-Fi 6/Ethernet LAN. The
+                            link indicator LED should remain amber during initial handshake check.
+                        </div>
+                    </div>
+
+                    <div class="accordion-item" onclick="toggleAccordion(this)">
+                        <div class="accordion-hdr">
+                            <div><span class="step-num">02</span> INITIATE HANDSHAKE</div>
+                            <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                    stroke="currentColor" stroke-width="2.5">
+                                    <polyline points="6 9 12 15 18 9" />
+                                </svg></span>
+                        </div>
+                        <div class="accordion-body">
+                            Select Quartz Lock or Studio Master mode. Peer discovery runs automatically over local
+                            WebRTC UDP DataChannel with instant fallback to Direct TCP pipe.
+                        </div>
+                    </div>
+
+                    <div class="accordion-item" onclick="toggleAccordion(this)">
+                        <div class="accordion-hdr">
+                            <div><span class="step-num">03</span> VERIFY STREAM</div>
+                            <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                    stroke="currentColor" stroke-width="2.5">
+                                    <polyline points="6 9 12 15 18 9" />
+                                </svg></span>
+                        </div>
+                        <div class="accordion-body">
+                            Verify bit-perfect 32/64-bit IEEE 754 float telemetry in real time. Oscilloscope L/R
+                            waveforms will render with zero clipping across all channels.
+                        </div>
+                    </div>
+
+                    <button onclick="window.open('DOCUMENTATION.md','_blank')"
+                        style="width:100%;margin-top:0.5rem;padding:0.7rem;border-radius:var(--radius-sm);background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text2);font-size:0.78rem;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:0.45rem;transition:all 0.2s;">
+                         Troubleshooting &amp; Protocol Manual
+                    </button>
+                </div>
+
+                <!-- Live Sync Action Deck -->
+                <div class="sync-action-card" data-section="dashboard" data-mobile-panel="live">
+                    <div class="ready-pill" id="syncReadyPill">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2.5">
+                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                        </svg>
+                        <span id="readyPillText">READY TO SYNC? ESTIMATED LATENCY: 5MS</span>
+                    </div>
+
+                    <div id="pinInputContainer" style="display:flex;gap:0.6rem;margin-bottom:0.8rem;width:100%;">
+                        <input type="text" id="roomPinInput" maxlength="6" placeholder="Enter 6-Digit PIN (or scan QR)"
+                            style="flex:1;background:var(--surface-inset);border:1px solid var(--border);border-radius:12px;padding:0.65rem 1rem;color:var(--text);font-family:monospace;font-size:1.05rem;font-weight:700;letter-spacing:2px;text-align:center;outline:none;box-shadow:var(--shadow-inset-sm);" />
+                    </div>
+
+                    <div id="pinErrorBanner"
+                        style="display:none;background:rgba(244,63,94,0.15);border:1px solid var(--rose);color:var(--rose);padding:0.6rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;margin-bottom:0.8rem;text-align:center;">
+                    </div>
+
+                    <button id="mainActionBtn" class="visily-sync-btn" onclick="toggleSyncAction()">
+                        <svg id="syncBtnIcon" width="18" height="18" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2.5">
+                            <polygon points="5 3 19 12 5 21 5 3" />
+                        </svg>
+                        <span id="syncBtnLabel">ESTABLISH LIVE SYNC</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Right Column: Oscilloscope & Telemetry Grid -->
+            <div class="col-right">
+                <!-- Oscilloscope Deck -->
+                <div class="dashboard-card wave-deck" data-section="dashboard" data-mobile-panel="live">
+                    <div class="canvas-header">
+                        <div style="display:flex;align-items:center;gap:0.75rem;">
+                            <span class="card-title" style="font-size:0.95rem;">LIVE TELEMETRY MONITOR</span>
+                            <span id="systemStateTag"
+                                style="font-size:0.68rem;font-weight:700;color:var(--text3);background:rgba(255,255,255,0.05);padding:0.25rem 0.6rem;border-radius:6px;border:1px solid var(--border);">
+                                SYSTEM IDLE</span>
+                            <span id="unitStateText" style="display:none;">IDLE / NO SOURCE</span>
+                        </div>
+
+                        <div class="live-metrics-chips">
+                            <div class="live-chip">BUFFER: <span id="chipBuffer">-- ms</span></div>
+                            <div class="live-chip">STATUS: <span id="chipStatus">IDLE</span></div>
+                            <div class="live-chip">DRIFT: <span id="chipDrift">0 PPM</span></div>
+                            <div class="live-chip">CPU BUDGET: <span id="chipCpuBudget">--%</span></div>
+                            <div class="live-chip">TRUE-PEAK: <span id="chipTruePeak">- dBTP</span></div>
+                            <div class="live-chip">LUFS: <span id="chipLufs">-- LUFS</span></div>
+                            <div class="live-chip">PHASE: <span id="chipPhase">+1.0</span></div>
+                            <div class="live-chip">LISTENERS: <span id="networkCountBadge">1</span></div>
+                            <div class="live-chip" id="e2eeBadge" style="display:none;color:var(--fuchsia);font-weight:700;"> E2EE SECURED</div>
+                        </div>
+                    </div>
+
+                    <div class="canvas-wrap">
+                        <div class="canvas-overlay-legend">
+                            <div class="legend-chips">
+                                <span class="leg-chip"><span class="leg-dot"
+                                        style="background:var(--indigo)"></span>Left CH (Primary)</span>
+                                <span class="leg-chip"><span class="leg-dot" style="background:var(--cyan)"></span>Right
+                                    CH (Auxiliary)</span>
+                                <button onclick="toggleWaterfallMode(this)" id="btnWaterfallToggle"
+                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">
+                                    Mode: Spectrum</button>
+                                <button onclick="toggleTimelineMode(this)" id="btnTimelineToggle"
+                                    style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; transition:all 0.2s;">
+                                    Network Timeline</button>
+                            </div>
+                            <span id="canvasStatusLabel"
+                                style="font-size:0.7rem;font-weight:700;color:var(--cyan);">(( WAITING FOR
+                                SIGNAL</span>
+                        </div>
+                        <div style="position:relative; width:800px; height:250px;">
+                            <canvas id="visualizerCanvas" width="800" height="250" style="position:absolute; top:0; left:0; width:100%; height:100%; z-index:1; transition: opacity 0.3s;"></canvas>
+                            <canvas id="webgpuCanvas" width="800" height="250" style="position:absolute; top:0; left:0; width:100%; height:100%; z-index:2; pointer-events:none; display:none;"></canvas>
+                            <div class="exit-hud-hint">Double-click or press ESC to exit HUD mode</div>
+                        </div>
+                    </div>
+
+                    <div class="vu-row">
+                        <div class="vu-box">
+                            <div class="vu-hdr"><span>Left Channel (0)</span><span id="vuTextLeft">- dB</span></div>
+                            <div class="vu-track">
+                                <div id="vuBarLeft" class="vu-fill vu-l"></div>
+                            </div>
+                        </div>
+                        <div class="vu-box">
+                            <div class="vu-hdr"><span>Right Channel (1)</span><span id="vuTextRight">- dB</span></div>
+                            <div class="vu-track">
+                                <div id="vuBarRight" class="vu-fill vu-r"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Output Volume Trim control moved into monitor deck for live access -->
+                    <div class="slider-control-wrap"
+                        style="margin-top:1.2rem; padding-top:1rem; border-top:1px solid rgba(255,255,255,0.06);">
+                        <div class="slider-header">
+                            <span class="param-label" style="font-size:0.85rem;"> OUTPUT VOLUME</span>
+                            <span id="gainReadoutText"
+                                style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">0.0
+                                dB</span>
+                        </div>
+                        <input type="range" id="gainSliderVisible" class="param-slider" min="0" max="200" step="1"
+                            value="100" oninput="handleGainSlider(this.value)">
+                        <div class="slider-marks">
+                            <span>MUTE</span>
+                            <span>UNITY</span>
+                            <span>+6 dB</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 6-Card Telemetry Grid -->
+                <div class="telemetry-grid" data-section="telemetry" data-mobile-panel="stats">
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>SAMPLING CLOCK</span> <span
+                                    style="color:var(--cyan)">((</span></div>
+                            <div class="tel-val" id="visilyFreqVal">48.0 kHz Quartz</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--text3)"><span id="visilySampleRateText"> 32-Bit
+                                Float Engine</span></div>
+                    </div>
+
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>WORKLET BUFFER</span> <span style="color:var(--amber)"></span>
+                            </div>
+                            <div class="tel-val" id="visilySignalVal">20 ms Locked</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--green)"> LOW LATENCY DIRECT</div>
+                    </div>
+
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>PACKET HEALTH</span> <span style="color:var(--green)"></span>
+                            </div>
+                            <div class="tel-val" id="metricHealth" style="color:var(--green)">100% Bit-Perfect</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--text3)"> 0 UNDERRUNS</div>
+                    </div>
+
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>BANDWIDTH</span> <span></span></div>
+                            <div class="tel-val" id="metricBitrate">0 kbps</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--cyan)" id="metricFormat"> Waiting...</div>
+                    </div>
+
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>FRAME DELAY</span> <span style="color:var(--teal)"></span></div>
+                            <div class="tel-val" id="metricLatency" style="color:var(--teal)">0 ms</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--text3)" id="targetDepthText"> 40 ms Target</div>
+                    </div>
+
+                    <div class="telemetry-card">
+                        <div>
+                            <div class="tel-hdr"><span>CLOCK DRIFT</span> <span></span></div>
+                            <div class="tel-val" id="driftReadout">+0.00 ms (0 PPM)</div>
+                        </div>
+                        <div class="tel-status" style="color:var(--green)" id="underrunCount"> 0 Realigns</div>
+                    </div>
+                </div>
+
+                <!-- Receiver Event Log & Hardware Health -->
+                <div class="dashboard-card event-log-card" data-section="hardware" data-mobile-panel="stats">
+                    <div>
+                        <div class="card-header">
+                            <div class="card-title" style="font-size:0.92rem;"> RECEIVER RUNTIME EVENT LOG</div>
+                            <button onclick="clearEventLog()"
+                                style="background:none;border:none;color:var(--cyan);font-size:0.72rem;font-weight:700;cursor:pointer;">CLEAR
+                                LOGS</button>
+                        </div>
+                        <div class="terminal-box" id="eventLogTerminal">
+                            <div class="log-entry"><span class="log-time">[14:21:45]</span> <span
+                                    class="log-info">INFO</span> AudioWorklet V4 engine initialized successfully.</div>
+                            <div class="log-entry"><span class="log-time">[14:21:48]</span> <span
+                                    class="log-info">INFO</span> WebAudio context latency hint set to interactive.</div>
+                            <div class="log-entry"><span class="log-time">[14:22:01]</span> <span
+                                    class="log-warn">WARN</span> Waiting for live carrier signal from Broadcaster...
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="card-header">
+                            <div class="card-title" style="font-size:0.92rem;">AUDIO ENGINE RUNTIME PERFORMANCE</div>
+                            <span
+                                style="font-size:0.7rem;font-weight:700;color:var(--text3);font-family:'JetBrains Mono',monospace;">ENGINE:
+                                WORKLET-V4</span>
+                        </div>
+
+                        <div class="hw-grid">
+                            <div class="hw-item">
+                                <div class="hw-label"><span>BUFFER DEPTH</span> <span id="cpuLoadText">20 ms</span>
+                                </div>
+                                <div class="hw-track">
+                                    <div class="hw-fill" id="cpuBar" style="width:50%;background:var(--cyan);"></div>
+                                </div>
+                            </div>
+                            <div class="hw-item">
+                                <div class="hw-label"><span>PCM CONTAINER</span> <span id="memLoadText">32-Bit
+                                        Float</span></div>
+                                <div class="hw-track">
+                                    <div class="hw-fill" id="memBar" style="width:100%;background:var(--green);"></div>
+                                </div>
+                            </div>
+                            <div class="hw-item">
+                                <div class="hw-label"><span>CLOCK DRIFT</span> <span id="tempLoadText">0.0 PPM</span>
+                                </div>
+                                <div class="hw-track">
+                                    <div class="hw-fill" id="tempBar" style="width:5%;background:var(--amber);"></div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="hw-status-pills">
+                            <div class="hw-pill active"><span></span> WEBRTC UDP LINK</div>
+                            <div class="hw-pill active"><span></span> WORKLET ISOLATED</div>
+                            <div class="hw-pill active"><span></span> TPDF DITHER 114dB</div>
+                            <div class="hw-pill active" style="border-color:rgba(16,185,129,0.3);color:var(--green);">
+                                <span></span> AES-256 GCM ENCRYPTED
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="security-banner">
+                        <div class="sec-icon"></div>
+                        <div>
+                            <strong>SECURITY INTEGRITY VERIFIED</strong>  This terminal session is encrypted using
+                            AES-256 GCM. All telemetry logs and PCM buffers are locally processed inside secure
+                            AudioWorklet isolation with zero third-party telemetry.
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- Mobile Bottom Navigation Bar (Visible only on <= 768px) -->
+        <nav class="mobile-tab-bar">
+            <a class="mobile-tab-item active" data-tab="live" onclick="switchMobileTab('live')">
+                <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" stroke-width="2.5">
+                        <circle cx="12" cy="12" r="10" />
+                        <circle cx="12" cy="12" r="3" />
+                    </svg></span>
+                <span>Live Sync</span>
+            </a>
+            <a class="mobile-tab-item" data-tab="params" onclick="switchMobileTab('params')">
+                <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" stroke-width="2.5">
+                        <path d="M12 20v-6M6 20V10M18 20V4" />
+                    </svg></span>
+                <span>DSP &amp; EQ</span>
+            </a>
+            <a class="mobile-tab-item" data-tab="stats" onclick="switchMobileTab('stats')">
+                <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" stroke-width="2.5">
+                        <line x1="18" y1="20" x2="18" y2="10" />
+                        <line x1="12" y1="20" x2="12" y2="4" />
+                        <line x1="6" y1="20" x2="6" y2="14" />
+                    </svg></span>
+                <span>Telemetry</span>
+            </a>
+            <a class="mobile-tab-item" data-tab="guide" onclick="switchMobileTab('guide')">
+                <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" stroke-width="2.5">
+                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                    </svg></span>
+                <span>Setup Guide</span>
+            </a>
+        </nav>
+
+        <!--  Bottom Status Bar  -->
+        <footer class="bottom-bar">
+            <div class="bar-section">
+                <div class="bar-dot" id="bottomRxDot"></div>
+                <span id="bottomRxStatus">RX-MODULE: DISCONNECTED</span>
+            </div>
+
+            <div class="bar-section">
+                <div class="status-ring" id="statusRing" style="display:none;"></div>
+                <span id="statusText" style="color:var(--text2)">SYSTEM CORE: OPTIMAL</span>
+            </div>
+
+            <div class="bar-section">
+                <span class="bar-clock" id="liveClockEl">UTC: 00:00:00</span>
+                <button onclick="toggleTheme()"
+                    style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:0.25rem 0.6rem;color:var(--text2);cursor:pointer;font-size:0.72rem;">
+                    <span id="barThemeIcon"></span> <span id="barThemeText">Dark</span>
+                </button>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Socket.IO and Audio Engine JavaScript -->
+    <script type="module" src="/main-receiver.ts"></script><div id="profileSuggestionToast"
+        style="display:none; position:fixed; bottom:80px; right:24px; z-index:10000; background:linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,41,59,0.95)); border:1px solid var(--cyan); border-radius:12px; padding:16px 20px; box-shadow:0 10px 30px rgba(0,0,0,0.5); max-width:380px; align-items:center; justify-content:space-between; gap:16px; backdrop-filter:blur(10px);">
+        <span id="profileSuggestionText"
+            style="font-size:0.85rem; color:#fff; line-height:1.4; font-weight:500;"></span>
+        <div style="display:flex; gap:8px; flex-shrink:0;">
+            <button id="profileSuggestionBtn"
+                style="background:var(--cyan); color:#000; font-weight:700; border:none; border-radius:6px; padding:6px 12px; font-size:0.8rem; cursor:pointer; transition:all 0.2s;">Apply</button>
+            <button onclick="document.getElementById('profileSuggestionToast').style.display='none'"
+                style="background:transparent; color:rgba(255,255,255,0.6); border:1px solid rgba(255,255,255,0.2); border-radius:6px; padding:6px 10px; font-size:0.8rem; cursor:pointer;">Dismiss</button>
+        </div>
+    </div>
+
+    <!-- Sonar Room Acoustic Calibration Modal -->
+    <div id="sonarModal"
+        style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.8); z-index:99999; align-items:center; justify-content:center; padding:1.5rem; backdrop-filter:blur(6px);">
+        <div
+            style="background:var(--surface); border:1px solid var(--cyan); border-radius:14px; max-width:520px; width:100%; padding:1.75rem; box-shadow:0 20px 50px rgba(0,0,0,0.7); position:relative;">
+            <h3
+                style="font-size:1.15rem; font-weight:800; color:#fff; margin-bottom:0.75rem; display:flex; align-items:center; gap:0.5rem;">
+                 Sonar Room Acoustic Calibration & Auto-EQ
+            </h3>
+            <p style="font-size:0.82rem; color:var(--text2); line-height:1.5; margin-bottom:1.25rem;">
+                Position your microphone or headset at your listening position. When initiated, Sonar will emit a
+                calibrated logarithmic frequency sweep (<b style="color:var(--cyan);">20 Hz  20 kHz</b>) through your
+                speakers, record the room acoustic response, and compute an inverse 6-band cascaded biquad correction
+                filter to flatten room resonances automatically.
+            </p>
+            <div id="sonarSweepStatus"
+                style="background:var(--surface-inset); border:1px solid var(--border); border-radius:8px; padding:1rem; font-size:0.82rem; color:var(--text); margin-bottom:1.25rem; min-height:60px; display:flex; align-items:center;">
+                Press "Run Measurement Sweep" to begin calibration.
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:0.75rem;">
+                <button onclick="closeSonarCalibrationModal()"
+                    style="background:transparent; border:1px solid var(--border); border-radius:8px; padding:0.6rem 1.1rem; color:var(--text2); font-weight:600; font-size:0.8rem; cursor:pointer;">Cancel</button>
+                <button id="sonarRunBtn" onclick="runSonarSweep()"
+                    style="background:var(--surface2); border:1px solid var(--border-a); border-radius:8px; padding:0.6rem 1.1rem; color:var(--text); font-weight:700; font-size:0.8rem; cursor:pointer;">
+                    Run Sweep</button>
+                <button onclick="applySonarCorrection()"
+                    style="background:var(--cyan); border:none; border-radius:8px; padding:0.6rem 1.25rem; color:#000; font-weight:800; font-size:0.8rem; cursor:pointer; box-shadow:0 4px 12px rgba(34,211,238,0.2);">Apply
+                    Auto-EQ</button>
+            </div>
+        </div>
+    </div>
+</body>
+
+</html>
+
+
+
+
+
+
+<script>
+    if (window.__TAURI_INTERNALS__ || window.__TAURI__) {
+        const portalBtn = document.getElementById('portalHomeBtn');
+        if (portalBtn) portalBtn.style.display = 'none';
+    }
+</script>

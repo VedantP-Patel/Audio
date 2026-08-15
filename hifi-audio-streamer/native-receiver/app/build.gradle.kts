@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.hifireceive"
-        minSdk = 26
+        minSdk = 28
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.0"
+        versionCode = 900
+        versionName = "9.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

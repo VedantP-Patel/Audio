@@ -1,13 +1,16 @@
 package com.example.hifireceive
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
-
+import androidx.core.app.NotificationCompat
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
 
 class AudioService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
@@ -20,10 +23,7 @@ class AudioService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         
-        // Initialize a dummy ExoPlayer so MediaSession doesn't complain about missing player
         player = ExoPlayer.Builder(this).build()
-        // Do not set invalid MediaItem or call play(), otherwise ExoPlayer crashes/errors out.
-
         mediaSession = MediaSession.Builder(this, player!!).build()
     }
 
@@ -65,21 +65,38 @@ class AudioService : MediaSessionService() {
             cpuWakeLock?.acquire(10 * 60 * 1000L) // 10 minutes timeout
         }
 
-        // Manually start foreground notification to ensure the service stays alive
-        val channel = android.app.NotificationChannel(
+        val ipAddress = intent?.getStringExtra("IP_ADDRESS") ?: "Local Network"
+        val bitDepth = intent?.getStringExtra("BIT_DEPTH") ?: "32-Bit Float"
+
+        val channel = NotificationChannel(
             "audio_channel",
-            "HiFi Lossless Audio",
-            android.app.NotificationManager.IMPORTANCE_LOW
-        )
-        val manager = getSystemService(android.app.NotificationManager::class.java)
+            "Hi-Fi Studio Lossless Audio",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Maintains persistent low-latency audio stream playback"
+            setShowBadge(false)
+        }
+        val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(channel)
 
-        val notification = androidx.core.app.NotificationCompat.Builder(this, "audio_channel")
-            .setContentTitle("HiFi Engine Active")
-            .setContentText("Receiving UDP Stream")
-            .setSmallIcon(android.R.drawable.ic_media_play) // fallback icon
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this, 0, openAppIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(this, "audio_channel")
+            .setContentTitle("Hi-Fi Studio Engine Active")
+            .setContentText("Connected: $ipAddress ($bitDepth)")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(pendingIntent)
             .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
+
         startForeground(149, notification)
 
         super.onStartCommand(intent, flags, startId)

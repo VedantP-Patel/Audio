@@ -1,17 +1,14 @@
 <resources>
-    <!-- Base application theme. -->
-    <style name="Theme.HiFiReceive" parent="Theme.MaterialComponents.Light.NoActionBar">
-        <!-- Primary brand color. -->
-        <item name="colorPrimary">@color/accent_yellow</item>
-        <item name="colorPrimaryVariant">@color/accent_yellow_dark</item>
-        <item name="colorOnPrimary">@color/text_dark</item>
-        <!-- Secondary brand color. -->
+    <!-- Base application theme: Studio Dark Audiophile Edition -->
+    <style name="Theme.HiFiReceive" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/accent_cyan</item>
+        <item name="colorPrimaryVariant">@color/accent_indigo</item>
+        <item name="colorOnPrimary">#000000</item>
         <item name="colorSecondary">@color/accent_cyan</item>
-        <item name="colorOnSecondary">@color/text_dark</item>
-        <!-- Status bar color. Dark theme needs light=false so icons are white. -->
-        <item name="android:statusBarColor">@color/bg_cream</item>
+        <item name="colorOnSecondary">#000000</item>
+        <item name="android:statusBarColor">@color/bg_studio</item>
+        <item name="android:navigationBarColor">@color/surface_card</item>
         <item name="android:windowLightStatusBar">false</item>
-        <!-- Window background -->
-        <item name="android:windowBackground">@color/bg_cream</item>
+        <item name="android:windowBackground">@color/bg_studio</item>
     </style>
 </resources>

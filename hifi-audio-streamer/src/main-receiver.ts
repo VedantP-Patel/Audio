@@ -237,7 +237,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         const hwStr = hwLatMs > 0 ? ` (+${hwLatMs.toFixed(1)} ms HW)` : '';
                         const approxBufMs = Math.round((fallbackCount / (audioCtx.sampleRate || 48000)) * 1000);
                         if (elPillText && totalBytesReceived > 0) {
-                            elPillText.textContent = `  SYNC ACTIVE  FALLBACK STREAMING (${approxBufMs}MS BUFFER${hwStr.toUpperCase()})`;
+                            elPillText.textContent = ` SYNC ACTIVE  FALLBACK STREAMING (${approxBufMs}MS BUFFER${hwStr.toUpperCase()})`;
                         }
                         const cb = document.getElementById('chipBuffer'); if (cb) cb.textContent = `${approxBufMs} ms${hwStr}`;
                         const cs = document.getElementById('chipStatus'); if (cs) cs.textContent = 'ScriptProcessor Fallback';
@@ -292,7 +292,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                                 showProfileSuggestion('esports', ` Ultra-low RTT (${rtt}ms) & Jitter (${jitter}ms) detected! Switch to Esports (3ms) profile for instant sync?`);
                                 window._profileSuggestionShown = true;
                             } else if (!window._profileSuggestionShown && (packetsLost > 5 || jitter > 25) && depthMs < 40) {
-                                showProfileSuggestion('double', `  High Jitter (${jitter}ms / ${packetsLost} lost) detected. Switch to Stability (150ms) profile to eliminate dropouts?`);
+                                showProfileSuggestion('double', ` High Jitter (${jitter}ms / ${packetsLost} lost) detected. Switch to Stability (150ms) profile to eliminate dropouts?`);
                                 window._profileSuggestionShown = true;
                             }
                         }).catch(() => { });
@@ -322,7 +322,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             audioTimeoutTimer = setTimeout(() => {
                 if (!isReceiving) return;
                 logEvent('WARN', `No audio stream packets received  auto-healing (rebuilding peer). Next retry in ${Math.round(reconnectDelay/1000)}s.`);
-                const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = '  No audio  reconnecting';
+                const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = ' No audio  reconnecting';
                 const sr = document.getElementById('statusRing'); if (sr) sr.classList.remove('connected');
                 // Self-heal instead of just warning: silence means the transport died.
                 // Rebuild the peer and rejoin so the stream comes back without user action.
@@ -359,7 +359,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 if (pinIn) pinIn.value = urlPin;
                 // shows), connect on the visitor's first interaction with the page. Browsers
                 // require a user gesture to unlock the AudioContext, so we can't fire it purely
-                // on load  but this makes "scan QR   tap once   hear audio" the whole flow,
+                // on load  but this makes "scan QR  tap once  hear audio" the whole flow,
                 // with no PIN typing and no hunting for the connect button.
                 const autoConnectOnce = () => {
                     document.removeEventListener('pointerdown', autoConnectOnce);
@@ -622,7 +622,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 if (topStatus) topStatus.textContent = 'Waiting for Sync';
                 if (npDot) npDot.classList.remove('connected');
                 if (npBadge) npBadge.classList.remove('connected');
-                if (sysTag) { sysTag.textContent = '○ SYSTEM IDLE'; sysTag.style.borderColor = ''; sysTag.style.color = ''; }
+                if (sysTag) { sysTag.textContent = ' SYSTEM IDLE'; sysTag.style.borderColor = ''; sysTag.style.color = ''; }
                 if (rxDot) rxDot.classList.remove('active');
                 if (rxText) rxText.textContent = 'RX-MODULE: DISCONNECTED';
                 if (unitEl) unitEl.textContent = 'IDLE / NO SOURCE';
@@ -1079,7 +1079,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             if (fallbackScriptNode) { try { fallbackScriptNode.disconnect(); } catch (e) { } fallbackScriptNode = null; }
             fallbackWriteIdx = 0; fallbackReadIdx = 0; fallbackCount = 0; fallbackUnderruns = 0; fallbackReadIdxFloat = 0;
             const elPillText = document.getElementById('readyPillText');
-            if (elPillText) elPillText.textContent = '  SYNC ACTIVE  SCRIPTPROCESSOR FALLBACK (NO WORKLET)';
+            if (elPillText) elPillText.textContent = ' SYNC ACTIVE  SCRIPTPROCESSOR FALLBACK (NO WORKLET)';
             const elTopStatus = document.getElementById('topStatusText');
             if (elTopStatus) elTopStatus.textContent = 'AudioWorklet Failed  Fallback Active';
             const elChipStatus = document.getElementById('chipStatus');
@@ -1205,7 +1205,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 _silentKeepAliveEl.src = '/silence.wav';
             }
             _silentKeepAliveEl.play().then(() => {
-                logEvent('INFO', '   Silent audio keep-alive active (Mobile background playback enabled).');
+                logEvent('INFO', '  Silent audio keep-alive active (Mobile background playback enabled).');
             }).catch(e => {
                 console.warn('[KeepAlive] Audio element play deferred until gesture:', e);
             });
@@ -1468,8 +1468,8 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             const mf = document.getElementById('metricFormat'); if (mf) mf.textContent = ' Waiting...';
             const vbl = document.getElementById('vuBarLeft'); if (vbl) vbl.style.width = '0%';
             const vbr = document.getElementById('vuBarRight'); if (vbr) vbr.style.width = '0%';
-            const vtl = document.getElementById('vuTextLeft'); if (vtl) vtl.textContent = '-  dB';
-            const vtr = document.getElementById('vuTextRight'); if (vtr) vtr.textContent = '-  dB';
+            const vtl = document.getElementById('vuTextLeft'); if (vtl) vtl.textContent = '- dB';
+            const vtr = document.getElementById('vuTextRight'); if (vtr) vtr.textContent = '- dB';
         }
 
         function setupPeerConnection() {
@@ -1591,7 +1591,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                     if (_cachedPillText && (pillTxt.includes('INITIALIZING') || pillTxt.includes('NEGOTIATING') ||
                             pillTxt.includes('WAITING') || pillTxt.includes('SCRIPTPROCESSOR FALLBACK') ||
                             pillTxt.includes('SYNC ACTIVE'))) {
-                        _cachedPillText.textContent = fallbackScriptNode ? `  SYNC ACTIVE  FALLBACK STREAMING (${pipeType})` : `SYNC ACTIVE  STREAMING (${pipeType})`;
+                        _cachedPillText.textContent = fallbackScriptNode ? ` SYNC ACTIVE  FALLBACK STREAMING (${pipeType})` : `SYNC ACTIVE  STREAMING (${pipeType})`;
                         logEvent('INFO', `Audio streaming active via ${pipeType}${fallbackScriptNode ? ' (ScriptProcessor Fallback)' : ''}!`);
                     }
                     _statusUpdatedOnce = true;
@@ -1915,7 +1915,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         socket.on('kicked', ({ reason }) => {
             disconnectSync();
             logEvent('ERR', `Disconnected: ${reason || 'Closed by Broadcaster'}`);
-            const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = '  Disconnected by Broadcaster';
+            const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = ' Disconnected by Broadcaster';
         });
 
         socket.on('signal-error', ({ code, message }) => {
@@ -2066,8 +2066,8 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 const pctR = Math.max(0, Math.min(100, (dbR + 60) * (100 / 60)));
                 if (_vuBarL) _vuBarL.style.width = `${pctL}%`;
                 if (_vuBarR) _vuBarR.style.width = `${pctR}%`;
-                if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '-  dB' : `${dbL} dB`;
-                if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '-  dB' : `${dbR} dB`;
+                if (_vuTextL) _vuTextL.textContent = dbL <= -90 ? '- dB' : `${dbL} dB`;
+                if (_vuTextR) _vuTextR.textContent = dbR <= -90 ? '- dB' : `${dbR} dB`;
 
                 if (window._visWorker) {
                     // Send time/freq byte array copies to OffscreenCanvas worker
@@ -2341,7 +2341,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 const tlBtn = document.getElementById('btnTimelineToggle');
                 if (tlBtn) { tlBtn.style.background = 'var(--surface2)'; tlBtn.style.color = 'var(--text2)'; tlBtn.style.borderColor = 'var(--border)'; }
                 
-                btn.textContent = '  Mode: Waterfall / Phase';
+                btn.textContent = ' Mode: Waterfall / Phase';
                 btn.style.background = 'rgba(34,211,238,0.1)';
                 btn.style.color = 'var(--cyan)';
                 btn.style.borderColor = 'var(--cyan)';
@@ -2349,7 +2349,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 if (document.getElementById('webgpuCanvas')) document.getElementById('webgpuCanvas').style.display = 'block';
                 if (document.getElementById('visualizerCanvas')) document.getElementById('visualizerCanvas').style.opacity = '0';
             } else {
-                btn.textContent = '  Mode: Spectrum';
+                btn.textContent = ' Mode: Spectrum';
                 btn.style.background = 'var(--surface2)';
                 btn.style.color = 'var(--text2)';
                 btn.style.borderColor = 'var(--border)';
@@ -2381,7 +2381,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 analyser.fftSize = 2048;
                 micNode.connect(analyser);
 
-                if (statusEl) statusEl.textContent = '  Playing 20 Hz - 20 kHz calibration chirp... Stand by...';
+                if (statusEl) statusEl.textContent = ' Playing 20 Hz - 20 kHz calibration chirp... Stand by...';
                 const osc = ctx.createOscillator();
                 const gain = ctx.createGain();
                 osc.type = 'sine';
@@ -2476,12 +2476,12 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         function handleGainSlider(val) {
             const pct = parseInt(val, 10); // 0-200
             const linearGain = pct / 100.0;  // 0.0 to 2.0
-            const dB = pct === 0 ? '- ' : (20 * Math.log10(linearGain)).toFixed(1);
+            const dB = pct === 0 ? '-' : (20 * Math.log10(linearGain)).toFixed(1);
             const readout = document.getElementById('gainReadoutText');
-            if (readout) readout.textContent = pct === 0 ? '-  dB' : `${dB >= 0 ? '+' : ''}${dB} dB`;
+            if (readout) readout.textContent = pct === 0 ? '- dB' : `${dB >= 0 ? '+' : ''}${dB} dB`;
             // Also sync the hidden legacy gainReadout
             const legacyReadout = document.getElementById('gainReadout');
-            if (legacyReadout) legacyReadout.textContent = pct === 0 ? '-  dB' : `${dB} dB`;
+            if (legacyReadout) legacyReadout.textContent = pct === 0 ? '- dB' : `${dB} dB`;
             if (playerNode && playerNode.port) {
                 playerNode.port.postMessage({ command: 'set-gain', gain: linearGain });
             }

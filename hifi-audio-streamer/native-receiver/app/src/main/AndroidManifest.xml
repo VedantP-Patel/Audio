@@ -19,6 +19,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:theme="@style/Theme.HiFiReceive"
+        android:hardwareAccelerated="true"
         android:usesCleartextTraffic="true">
         
         <service 
@@ -32,6 +34,9 @@
         </service>
         <activity
             android:name=".MainActivity"
+            android:theme="@style/Theme.HiFiReceive"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -54,7 +54,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#039;');
         }
-        let isStreaming = false; // P8: declared first Ã¢â‚¬â€  socket.on('connect') references it immediately
+        let isStreaming = false; // P8: declared first   socket.on('connect') references it immediately
         let sessionMasterKey = null;
         let sessionMasterKeyHex = null;
         let dspKernelInited = false;
@@ -110,7 +110,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             if (!activeRoomPin) return;
             navigator.clipboard.writeText(activeRoomPin).catch(() => { });
             const orig = el.innerHTML;
-            el.innerHTML = '<span>✅ Copied PIN!</span>';
+            el.innerHTML = '<span> Copied PIN!</span>';
             setTimeout(() => el.innerHTML = orig, 2000);
         }
 
@@ -175,6 +175,26 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 }
             } catch (e) { }
         }
+        
+        function updateBypassHelperText(isChecked) {
+            const el = document.getElementById('bypassHelperText');
+            if (!el) return;
+            if (isChecked) {
+                el.innerHTML = '<strong>Active:</strong> Direct UDP Multicast to Desktop &amp; Native Android Receiver. <em>(Uncheck to stream to mobile web browsers).</em>';
+                if (el.parentElement) {
+                    el.parentElement.style.background = 'rgba(245, 158, 11, 0.08)';
+                    el.parentElement.style.borderColor = 'rgba(245, 158, 11, 0.25)';
+                }
+            } else {
+                el.innerHTML = '<strong>Active:</strong> Universal Web Mode (WebTransport / WebSockets) streaming losslessly to all mobile &amp; browser listeners.';
+                if (el.parentElement) {
+                    el.parentElement.style.background = 'rgba(6, 182, 212, 0.08)';
+                    el.parentElement.style.borderColor = 'rgba(6, 182, 212, 0.25)';
+                }
+            }
+        }
+        window.updateBypassHelperText = updateBypassHelperText;
+
         window.addEventListener('load', () => {
             setTimeout(loadBroadcasterPrefs, 250);
             const pinEl = document.getElementById('customPinInput');
@@ -221,7 +241,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     const label = device.label || `Audio Input Device ${index + 1}`;
                     const option = document.createElement('option');
                     option.value = device.deviceId;
-                    option.textContent = `🎙️ ${label}`;
+                    option.textContent = ` ${label}`;
                     audioDeviceSelect.appendChild(option);
                 });
             } catch (err) { console.warn('Could not enumerate audio devices:', err); }
@@ -281,10 +301,10 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 const mins = Math.floor(elapsed / 60);
                 const secs = elapsed % 60;
                 const dur = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-                const ct = info.connType || { icon: 'Ã°Å¸Å’Â ', type: 'Network', label: 'NET', color: '#64748b' };
+                const ct = info.connType || { icon: ' ', type: 'Network', label: 'NET', color: '#64748b' };
                 let qosTier = info.netStats?.tier || 1;
                 let qosPqs = info.netStats?.pqs !== undefined ? info.netStats.pqs : 1.0;
-                let badgeText = qosTier === 1 ? 'Ã°Å¸â€ â€” Locked (T1)' : (qosTier === 2 ? 'Ã¢Å¡Â Ã¯Â¸Â  Degraded (T2)' : 'Ã°Å¸â€ Â´ Poor (T3)');
+                let badgeText = qosTier === 1 ? '  Locked (T1)' : (qosTier === 2 ? '  Degraded (T2)' : '  Poor (T3)');
                 let badgeColor = qosTier === 1 ? '#10b981' : (qosTier === 2 ? '#f59e0b' : '#ef4444');
                 let badgeBg = qosTier === 1 ? 'rgba(16,185,129,0.15)' : (qosTier === 2 ? 'rgba(245,158,11,0.15)' : 'rgba(239,68,68,0.15)');
 
@@ -377,10 +397,10 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             renderListenerMap();
             if (!isStreaming) return;
             // A fresh viewer-joined for a viewerId we already have means the receiver tore down
-            // and rejoined on the SAME signaling socket (e.g. manual disconnect â†’ reconnect, which
+            // and rejoined on the SAME signaling socket (e.g. manual disconnect  reconnect, which
             // never drops the socket, so socket.id / viewerId is unchanged). The old peer's
             // DataChannel can still read 'open' for several seconds because WebRTC/DTLS teardown
-            // lags â€” the previous `if (open) return` early-out trusted that stale state and never
+            // lags  the previous `if (open) return` early-out trusted that stale state and never
             // rebuilt, leaving the receiver stuck on "waiting for audio stream". Always tear down
             // any existing peer first (same discipline as viewer-reconnected below), then rebuild.
             if (peerConnections.has(viewerId) || dataChannels.has(viewerId)) {
@@ -570,7 +590,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 info.netStats = data;
                 const statsEl = document.getElementById(`netstats-${data.viewerId}`);
                 if (statsEl) {
-                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` | 🔄 Dedup: ${escapeHtml(String(data.hitlessDedup))}` : '';
+                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` |  Dedup: ${escapeHtml(String(data.hitlessDedup))}` : '';
                     statsEl.innerHTML = `RTT: ${escapeHtml(String(data.rtt || 0))}ms | Jitter: ${escapeHtml(String(data.jitter || 0))}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${hitlessTxt}`;
                 }
             }
@@ -661,9 +681,9 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     'transition:opacity 0.4s ease;opacity:0;';
                 document.body.appendChild(el);
             }
-            el.innerHTML = `âš ï¸  <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
+            el.innerHTML = `  <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
                 `${fmt(requestedHz)}, so capture is running at <strong>${fmt(achievedHz)}</strong>. ` +
-                `This is a hardware/browser limit, not a bug â€” audio is still bit-perfect at the delivered rate.`;
+                `This is a hardware/browser limit, not a bug  audio is still bit-perfect at the delivered rate.`;
             clearTimeout(el._hideTimer);
             requestAnimationFrame(() => { el.style.opacity = '1'; });
             el._hideTimer = setTimeout(() => {
@@ -749,7 +769,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 let requestedSampleRate = null;   // what the user asked for (null = OS-native / no preference)
                 // Descending ladder of high-res rates to probe. The browser either throws
                 // NotSupportedError for an unavailable rate or clamps AudioContext.sampleRate to
-                // a different value â€” so we check the ACHIEVED rate, not just that construction
+                // a different value  so we check the ACHIEVED rate, not just that construction
                 // succeeded, and step down one rung at a time instead of jumping straight to 192k.
                 const RATE_LADDER = [768000, 384000, 192000, 96000, 48000];
                 let rateCandidates = null;
@@ -769,7 +789,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                             const achieved = testCtx.sampleRate;
                             await testCtx.close();
                             if (achieved) { resolvedSampleRate = achieved; break; }
-                        } catch (e) { /* rate unsupported â€” try the next lower rung */ }
+                        } catch (e) { /* rate unsupported  try the next lower rung */ }
                     }
                 }
 
@@ -801,25 +821,25 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
                 // Auto-match the SOURCE: on an auto mode, read the captured track's real
                 // sample rate/channels and lock the AudioContext to it so there's no hidden
-                // OS-mixer resample. The user never has to pick a rate â€” we adopt the source's.
+                // OS-mixer resample. The user never has to pick a rate  we adopt the source's.
                 let sourceTrackRate = null;
                 try {
                     const at = mediaStream.getAudioTracks()[0];
                     const settings = at && at.getSettings ? at.getSettings() : null;
                     if (settings && settings.sampleRate) sourceTrackRate = settings.sampleRate;
-                } catch (e) { /* getSettings unsupported â€” fall back to negotiated rate */ }
+                } catch (e) { /* getSettings unsupported  fall back to negotiated rate */ }
 
                 const ctxOptions = { latencyHint: 0 };
                 if (resolvedSampleRate) {
                     ctxOptions.sampleRate = resolvedSampleRate;
                 } else if ((sampleRateMode === 'native' || sampleRateMode === 'auto') && sourceTrackRate) {
-                    // No explicit rate picked â€† follow the source track's own rate.
+                    // No explicit rate picked  follow the source track's own rate.
                     ctxOptions.sampleRate = sourceTrackRate;
                 }
                 try {
                     audioCtx = new AudioContext(ctxOptions);
                 } catch (e) {
-                    // Browser rejected the exact rate â€” retry letting it negotiate its default.
+                    // Browser rejected the exact rate  retry letting it negotiate its default.
                     audioCtx = new AudioContext({ latencyHint: 0 });
                 }
 
@@ -1010,7 +1030,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
                 // Surface a non-blocking notice when the achieved rate differs from what the user
                 // requested (browser/OS rejected or clamped the high-res rate). Without this the
-                // downgrade was silent â the real rate only showed up buried in the format label.
+                // downgrade was silent  the real rate only showed up buried in the format label.
                 if (requestedSampleRate && audioCtx.sampleRate !== requestedSampleRate) {
                     showSampleRateNotice(requestedSampleRate, audioCtx.sampleRate);
                 }
@@ -1083,8 +1103,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             document.getElementById('barBitrate').textContent = '0 kbps';
             document.getElementById('vuBarLeft').style.width = '0%';
             document.getElementById('vuBarRight').style.width = '0%';
-            document.getElementById('vuTextLeft').textContent = '-Ã¢Ë†Å¾ dB';
-            document.getElementById('vuTextRight').textContent = '-Ã¢Ë†Å¾ dB';
+            document.getElementById('vuTextLeft').textContent = '- dB';
+            document.getElementById('vuTextRight').textContent = '- dB';
             if (socket) socket.disconnect();
         }
 
@@ -1152,7 +1172,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                 qosProfileState.currentMode = next;
                                 extractorNode?.port.postMessage({ mode: next });
                                 extractorNode?.port.postMessage({ command: 'network-stats', stats: { burstLossRate: worstLoss, jitter: worstRtt / 2 } });
-                                if (st) st.textContent = `Ã¢Å¡Â¡ AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
+                                if (st) st.textContent = ` AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
                                 if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
                             }
                         } else if (mildJitter && curRank > 0) {
@@ -1164,7 +1184,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                 currentFormatElem.value = next;
                                 qosProfileState.currentMode = next;
                                 extractorNode?.port.postMessage({ mode: next });
-                                if (st) st.textContent = `Ã¢Å¡Â¡ AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
+                                if (st) st.textContent = ` AUTO-QOS: STEPPED DOWN TO ${next.toUpperCase()}`;
                                 if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
                             }
                         } else if (!mildJitter && curRank < ceilingRank) {
@@ -1177,7 +1197,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                 currentFormatElem.value = next;
                                 qosProfileState.currentMode = next;
                                 extractorNode?.port.postMessage({ mode: next });
-                                if (st) st.textContent = `Ã¢Â¬â€  AUTO-QOS: RECOVERED TO ${next.toUpperCase()}`;
+                                if (st) st.textContent = ` AUTO-QOS: RECOVERED TO ${next.toUpperCase()}`;
                                 if (qb) qb.textContent = `AUTO-QOS (${next.toUpperCase()})`;
                             }
                         } else {
@@ -1234,7 +1254,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             const dataLeft = new Uint8Array(bufferLength);
             const dataRight = new Uint8Array(bufferLength);
 
-            // Phase 1 (Ã‚Â§2.1): OffscreenCanvas & Web Worker offload
+            // Phase 1 (2.1): OffscreenCanvas & Web Worker offload
             if (!window._visWorker && typeof OffscreenCanvas !== 'undefined' && canvas.transferControlToOffscreen && !window._visOffscreenTransferred) {
                 try {
                     window._visWorker = new VisualizerWorker();
@@ -1249,7 +1269,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     window._visWorker.onerror = (err) => {
                         console.warn('Visualizer worker error, falling back to main thread canvas:', err);
                         window._visWorker = null;
-                        // Canvas control was already transferred Ã¢â‚¬â€ replace with a fresh element
+                        // Canvas control was already transferred  replace with a fresh element
                         if (!window._visOffscreenTransferred && canvas && canvas.parentNode) {
                             const fresh = document.createElement('canvas');
                             fresh.id = canvas.id; fresh.width = canvas.width; fresh.height = canvas.height;
@@ -1306,10 +1326,10 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 const pctR = Math.max(0, Math.min(100, (dbR + 60) * (100 / 60)));
                 if (_vuBarLeft) _vuBarLeft.style.width = `${pctL}%`;
                 if (_vuBarRight) _vuBarRight.style.width = `${pctR}%`;
-                if (_vuTextLeft) _vuTextLeft.textContent = dbL <= -90 ? '-Ã¢Ë†Å¾ dB' : `${dbL} dB`;
-                if (_vuTextRight) _vuTextRight.textContent = dbR <= -90 ? '-Ã¢Ë†Å¾ dB' : `${dbR} dB`;
-                if (_metricPeak) _metricPeak.textContent = peakDb <= -90 ? '-Ã¢Ë†Å¾ dBFS' : `${peakDb} dBFS`;
-                if (_metricLufs) _metricLufs.textContent = lufsEst <= -90 ? '-Ã¢Ë†Å¾ LUFS' : `${lufsEst} LUFS`;
+                if (_vuTextLeft) _vuTextLeft.textContent = dbL <= -90 ? '- dB' : `${dbL} dB`;
+                if (_vuTextRight) _vuTextRight.textContent = dbR <= -90 ? '- dB' : `${dbR} dB`;
+                if (_metricPeak) _metricPeak.textContent = peakDb <= -90 ? '- dBFS' : `${peakDb} dBFS`;
+                if (_metricLufs) _metricLufs.textContent = lufsEst <= -90 ? '- LUFS' : `${lufsEst} LUFS`;
                 if (_vuClipLeft) _vuClipLeft.style.display = (peakL >= 0.995 || dbL > -0.5) ? 'inline' : 'none';
                 if (_vuClipRight) _vuClipRight.style.display = (peakR >= 0.995 || dbR > -0.5) ? 'inline' : 'none';
 
@@ -1414,8 +1434,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             if (_bcastVizMode === 'bars') _bcastVizMode = 'waterfall';
             else if (_bcastVizMode === 'waterfall') _bcastVizMode = 'vectorscope';
             else _bcastVizMode = 'bars';
-            const labels = { bars: 'Ã°Å¸â€œÅ  Mode: Spectrum', waterfall: 'Ã°Å¸Å’Å  Mode: Waterfall', vectorscope: 'Ã°Å¸Å½Â¯ Mode: Vectorscope' };
-            if (btn) btn.textContent = labels[_bcastVizMode] || 'Ã°Å¸â€œÅ  Mode: Spectrum';
+            const labels = { bars: ' Mode: Spectrum', waterfall: ' Mode: Waterfall', vectorscope: ' Mode: Vectorscope' };
+            if (btn) btn.textContent = labels[_bcastVizMode] || ' Mode: Spectrum';
             if (window._visWorker) window._visWorker.postMessage({ command: 'set-mode', vizMode: _bcastVizMode });
         }
 
@@ -1449,8 +1469,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                             <div class="hub-card-name">Adapter: ${escapeHtml(iface.name)}</div>
                             <div class="hub-url" onclick="copyUrl('${safeUrl}',this)" title="Click to Copy">${escapeHtml(fullUrl)}</div>
                             <div style="display:flex;gap:0.4rem;margin-top:0.3rem;">
-                                <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)">Ã°Å¸â€œâ€¹ Copy URL</button>
-                                <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')">Ã°Å¸â€œÂ± QR Code</button>
+                                <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)"> Copy URL</button>
+                                <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')"> QR Code</button>
                             </div>
                             <div class="qr-box" style="display:block;text-align:center;margin-top:0.6rem;padding:0.5rem;background:rgba(0,0,0,0.3);border-radius:8px;">
                                 <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="display:block;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;"></canvas>
@@ -1486,7 +1506,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                         <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="width:150px;height:150px;border-radius:8px;background:#fff;padding:6px;margin:0 auto 0.6rem;display:block;"></canvas>
                                         <img src="${escapeHtml(qr)}" class="hub-qr-img" alt="QR Code" style="width:150px;height:150px;border-radius:8px;background:#fff;padding:6px;margin:0 auto 0.6rem;display:none;" />
                                         <div style="font-family:monospace;font-size:0.75rem;color:var(--teal);background:rgba(0,0,0,0.4);padding:0.4rem;border-radius:6px;word-break:break-all;cursor:pointer;margin-bottom:0.6rem;" onclick="copyUrl('${sUrl}',this)">${escapeHtml(fullUrl)}</div>
-                                        <button style="width:100%;padding:0.45rem;border-radius:6px;border:none;background:${escapeHtml(c)};color:#fff;font-weight:600;font-size:0.8rem;cursor:pointer;" onclick="copyUrl('${sUrl}',this)">Ã°Å¸â€œâ€¹ Copy ${escapeHtml(iface.label || 'URL')}</button>
+                                        <button style="width:100%;padding:0.45rem;border-radius:6px;border:none;background:${escapeHtml(c)};color:#fff;font-weight:600;font-size:0.8rem;cursor:pointer;" onclick="copyUrl('${sUrl}',this)"> Copy ${escapeHtml(iface.label || 'URL')}</button>
                                     </div>
                                 `;
                     }).join('')}
@@ -1514,7 +1534,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         function copyUrl(url, el) {
             navigator.clipboard.writeText(url).catch(() => { });
             const orig = el.textContent;
-            el.textContent = 'Ã¢Å“â€¦ Copied!';
+            el.textContent = ' Copied!';
             setTimeout(() => el.textContent = orig, 2000);
         }
         // U2: Copy all network URLs to clipboard
@@ -1522,7 +1542,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             if (_allNetworkUrls.length === 0) return;
             navigator.clipboard.writeText(_allNetworkUrls.join('\n')).catch(() => { });
             const btn = document.getElementById('copyAllBtn');
-            if (btn) { btn.textContent = 'Ã¢Å“â€¦ All Copied!'; setTimeout(() => btn.textContent = 'Ã°Å¸â€œâ€¹ Copy All URLs', 2000); }
+            if (btn) { btn.textContent = ' All Copied!'; setTimeout(() => btn.textContent = ' Copy All URLs', 2000); }
         }
         // U6: Toggle QR code box visibility
         function toggleQr(btn, url) {
@@ -1561,10 +1581,10 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             });
         }
         fetchNetworkInfo();
-        // P3: Throttle to 10s Ã¢â‚¬â€ adapters rarely change
+        // P3: Throttle to 10s  adapters rarely change
         setInterval(fetchNetworkInfo, 10000);
 
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Theme Ã¢â€â‚¬Ã¢â€â‚¬
+        //  Theme 
         function toggleTheme() {
             const cur = document.documentElement.getAttribute('data-theme') || 'dark';
             const next = cur === 'dark' ? 'light' : 'dark';
@@ -1573,7 +1593,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             updateThemeUI(next);
         }
         function updateThemeUI(t) {
-            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? 'Ã¢Ëœâ‚¬Ã¯Â¸Â' : 'Ã°Å¸Å’â„¢'; });
+            ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? '' : ''; });
             const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = t === 'light' ? 'Light Mode' : 'Dark Mode';
             const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = t === 'light' ? 'Light' : 'Dark';
         }
@@ -1585,7 +1605,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 daemonWs.close();
                 daemonWs = null;
                 if (badge) { badge.textContent = 'Native Daemon: Off'; badge.style.color = 'var(--text2)'; }
-                if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
+                if (btn) btn.textContent = ' WASAPI Daemon';
                 logEvent('INFO', 'Disconnected from Native WASAPI Audio Daemon.');
                 return;
             }
@@ -1594,8 +1614,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 daemonWs = new WebSocket('ws://127.0.0.1:3001');
                 daemonWs.binaryType = 'arraybuffer';
                 daemonWs.onopen = () => {
-                    if (badge) { badge.textContent = 'Ã¢Å¡Â¡ WASAPI Native Daemon Connected'; badge.style.color = 'var(--green)'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Disconnect Daemon';
+                    if (badge) { badge.textContent = ' WASAPI Native Daemon Connected'; badge.style.color = 'var(--green)'; }
+                    if (btn) btn.textContent = ' Disconnect Daemon';
                     logEvent('INFO', 'Connected to Native WASAPI Companion Daemon (ws://127.0.0.1:3001). Zero-latency system audio active.');
                     daemonWs.send(JSON.stringify({ command: 'start_capture' }));
                 };
@@ -1606,19 +1626,19 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 };
                 daemonWs.onerror = () => {
                     if (badge) { badge.textContent = 'Daemon Error / Not Running'; badge.style.color = '#ef4444'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ Retry WASAPI Daemon';
+                    if (btn) btn.textContent = ' Retry WASAPI Daemon';
                     logEvent('WARN', 'Native Daemon connection error. Ensure hifi-streamer-daemon is running.');
                 };
                 daemonWs.onclose = () => {
                     if (badge) { badge.textContent = 'Native Daemon: Offline'; badge.style.color = 'var(--text2)'; }
-                    if (btn) btn.textContent = 'Ã°Å¸â€Å’ WASAPI Daemon';
+                    if (btn) btn.textContent = ' WASAPI Daemon';
                 };
             } catch (e) {
                 if (badge) { badge.textContent = 'Daemon Failed'; badge.style.color = '#ef4444'; }
             }
         }
 
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Mobile sidebar Ã¢â€â‚¬Ã¢â€â‚¬
+        //  Mobile sidebar 
         function openSidebar() { document.getElementById('sidebar').classList.add('open'); document.getElementById('sidebarOverlay').classList.add('show'); }
         function closeSidebar() { document.getElementById('sidebar').classList.remove('open'); document.getElementById('sidebarOverlay').classList.remove('show'); }
 
@@ -1631,7 +1651,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 const liveRate = event.payload;
                 const metricFormat = document.getElementById('metricFormat');
                 if (metricFormat) {
-                    metricFormat.innerHTML = `🔴 Live: ${liveRate} Hz`;
+                    metricFormat.innerHTML = ` Live: ${liveRate} Hz`;
                     metricFormat.style.color = '#ef4444';
                     metricFormat.style.fontWeight = 'bold';
                     metricFormat.style.textShadow = '0 0 8px rgba(239, 68, 68, 0.5)';
