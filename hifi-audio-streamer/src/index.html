@@ -2081,10 +2081,6 @@
                         onclick="applySyncPreset('esports', 'float32', 'auto-max', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
                         title="3.5ms Low Latency"> Esports</button>
-                    <button class="quick-pill-btn"
-                        onclick="applySyncPreset('audiophile', 'float64', 'mastering', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="1ms Zero Jitter Hardware Direct (Audiophile Mastering Tier)"> Mastering</button>
                     <button class="quick-pill-btn active"
                         onclick="applySyncPreset('native', 'float32', 'auto-max', null); setActiveQuickPill(this)"
                         style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--cyan); background:rgba(34,211,238,0.15); color:var(--cyan); font-weight:700; font-size:0.72rem; cursor:pointer;"
@@ -2105,21 +2101,6 @@
                     <input type="range" id="roomSyncSlider" min="-50" max="50" value="0" step="1" style="width:70px; cursor:pointer;" oninput="updateRoomSyncOffset(this.value)">
                     <span id="roomSyncVal" style="min-width:32px; color:var(--cyan); font-weight:700;">0 ms</span>
                 </div>
-
-                <!-- Lossless Stream Recorder (DVR) -->
-                <button class="record-stream-btn" id="btnRecordStream" onclick="toggleStreamRecording()" style="display:flex; align-items:center; gap:0.4rem; padding:0.3rem 0.65rem; border-radius:6px; border:1px solid rgba(244,63,94,0.4); background:rgba(244,63,94,0.1); color:#f43f5e; font-weight:700; font-size:0.72rem; cursor:pointer; transition:all 0.2s;" title="Record Stream Lossless (WAV)">
-                    <span id="recDot" style="width:8px; height:8px; border-radius:50%; background:#f43f5e; display:inline-block;"></span>
-                    <span id="recBtnText">Record WAV</span>
-                    <span id="recTimer" style="display:none; font-family:'JetBrains Mono',monospace; color:var(--text); margin-left:3px;">00:00</span>
-                </button>
-
-                <!-- Theme Switcher Selector -->
-                <select id="themeSelector" onchange="setTheme(this.value)" style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:0.72rem; font-weight:600; padding:0.3rem 0.5rem; outline:none; cursor:pointer;" title="Switch UI Theme">
-                    <option value="dark">🌙 Dark Studio</option>
-                    <option value="oled">🖤 OLED Black</option>
-                    <option value="cyberpunk">⚡ Cyberpunk</option>
-                    <option value="aurora">🌌 Aurora</option>
-                </select>
 
                 <div class="sync-status-pill" id="npBadge">
                     <div class="status-dot" id="npDot"></div>
@@ -2352,7 +2333,7 @@
                         </div>
 
                         <!-- SQ11: Quick One-Click Presets -->
-                        <div class="quick-presets-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(110px, 1fr)); gap:0.4rem;">
+                        <div class="quick-presets-grid">
                             <button class="dsp-preset-btn active" aria-pressed="true"
                                 onclick="applyDspPreset('flat', this)">Studio Flat</button>
                             <button class="dsp-preset-btn" aria-pressed="false"
@@ -2361,10 +2342,6 @@
                                 onclick="applyDspPreset('punch', this)">Deep Bass & Punch</button>
                             <button class="dsp-preset-btn" aria-pressed="false"
                                 onclick="applyDspPreset('vocal', this)">Vocal Clarity</button>
-                            <button class="dsp-preset-btn" aria-pressed="false"
-                                onclick="applyDspPreset('fps', this)">🎯 Footsteps (FPS)</button>
-                            <button class="dsp-preset-btn" aria-pressed="false"
-                                onclick="applyDspPreset('harman', this)">✨ Harman Target</button>
                         </div>
 
                         <!-- Subsonic & Crossfeed Row -->
