@@ -28,10 +28,20 @@ class AudioEngine {
     private external fun getVisualizerDataNative(handle: Long): Float
     private external fun getFftSpectrumDataNative(handle: Long, output: FloatArray)
     private external fun getStreamStatsNative(handle: Long, output: FloatArray)
+    
+    private external fun rebuildAudioStreamNative(handle: Long, newSampleRate: Int)
+    
+    fun rebuildAudioStream(newSampleRate: Int) {
+        if (engineHandle != 0L) {
+            rebuildAudioStreamNative(engineHandle, newSampleRate)
+        }
+    }
+
     private external fun getStreamSampleRateNative(handle: Long): Int
     private external fun getStreamBitDepthNative(handle: Long): Int
     private external fun discoverBroadcasterIpNative(): String
     private external fun setEncryptionKeyNative(handle: Long, keyHex: String)
+    private external fun resetJitterTargetNative(handle: Long)
 
     private val lock = Any()
     private var isDestroyed = false
@@ -59,6 +69,14 @@ class AudioEngine {
         synchronized(lock) {
             if (!isNativeLoaded || isDestroyed) return
             setVolumeNative(handle, volume)
+        }
+    }
+
+    @Suppress("unused")
+    fun resetJitterTarget(handle: Long) {
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed) return
+            resetJitterTargetNative(handle)
         }
     }
 

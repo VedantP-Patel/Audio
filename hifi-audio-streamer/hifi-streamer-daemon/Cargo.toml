@@ -19,10 +19,3 @@ crossbeam-queue = "0.3.13"
 wtransport = "0.1.13"
 raptorq = "1.8"
 rubato = "0.14"
-[profile.release]
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-opt-level = 3
-strip = true
-

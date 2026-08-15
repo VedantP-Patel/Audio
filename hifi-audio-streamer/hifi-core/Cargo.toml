@@ -11,3 +11,6 @@ opus = "0.3"
 claxon = "0.4.3"
 libflac-rs = "0.143.1"
 flacenc = "0.5.1"
+
+[dev-dependencies]
+hound = "3.5.1"

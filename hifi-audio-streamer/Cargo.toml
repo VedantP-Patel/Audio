@@ -9,6 +9,15 @@ members = [
     "wasm-pcm-extractor",
     "hifi-streamer-daemon",
 ]
+default-members = [
+    "hifi-server",
+    "hifi-streamer-desktop",
+    "dsp-kernel",
+    "hifi-core",
+    "wasm-broadcaster",
+    "wasm-pcm-extractor",
+    "hifi-streamer-daemon",
+]
 resolver = "2"
 
 # Reduce debug build size (biggest space saver)
@@ -21,3 +30,26 @@ strip = "debuginfo" # strip residual debug info from output
 lto = "thin"        # faster than full LTO, still reduces binary size
 codegen-units = 1   # better optimization
 strip = true        # strip all symbols from release binary
+
+[patch.crates-io]
+flexaudio = { path = "vendor/flexaudio/crates/flexaudio" }
+flexaudio-core = { path = "vendor/flexaudio/crates/flexaudio-core" }
+flexaudio-mic = { path = "vendor/flexaudio/crates/flexaudio-mic" }
+flexaudio-os-windows = { path = "vendor/flexaudio/crates/flexaudio-os-windows" }
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/Studio-Sadola/flexaudio"
+authors = ["tubome (Studio Sadola)"]
+
+[workspace.dependencies]
+bitflags = "2"
+ringbuf = "0.4"
+rtrb = "0.3"
+rubato = "3"
+thiserror = "2"
+cpal = "0.16"
+pipewire = "0.10"

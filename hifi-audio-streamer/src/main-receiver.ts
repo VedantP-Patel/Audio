@@ -424,6 +424,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 const pt = document.getElementById('readyPillText');
                 if (pt && pt.textContent.includes('INITIALIZING')) pt.textContent = 'SYNC ACTIVE  WAITING FOR AUDIO STREAM...';
                 startOfferWatchdog();
+                setupWebTransport();
             }
             const errEl = document.getElementById('pinErrorBanner');
             if (errEl) errEl.style.display = 'none';
@@ -909,6 +910,16 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 if (badge) badge.textContent = 'VOCAL CLARITY';
                 setEqSliders(-1.5, -0.5, 4.5, 2.5);
                 setCrossfeedSlider(0);
+            } else if (preset === 'fps') {
+                if (badge) badge.textContent = 'FOOTSTEP ENHANCER (FPS)';
+                setEqSliders(-4.0, -2.0, 5.0, 4.0);
+                setCrossfeedSlider(0);
+                handleDspSubsonic(true);
+            } else if (preset === 'harman') {
+                if (badge) badge.textContent = 'HARMAN TARGET REFERENCE';
+                setEqSliders(4.0, 1.0, 1.0, 2.5);
+                setCrossfeedSlider(15);
+                handleDspSubsonic(false);
             }
             isPresetApplying = false;
         }
@@ -1503,7 +1514,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         const ts = document.getElementById('topStatusText');
                         if (ts) ts.textContent = state === 'failed' ? 'WebRTC failed  engaging WebTransport QUIC...' : 'WebRTC disconnected  engaging WebTransport QUIC...';
                         logEvent('WARN', `WebRTC peer ${state}. Requesting lightweight ICE restart and WebTransport QUIC datagram fallback...`);
-                        setupWebTransportFallback();
+                        setupWebTransport();
                         if (remotePeerId) socket.emit('request-ice-restart', { target: remotePeerId });
                         // If ICE restart/QUIC doesn't recover connection after 4.5s, perform full teardown and rejoin
                         setTimeout(() => {
@@ -1519,10 +1530,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         }
 
         let webTransportSession = null;
-        async function setupWebTransportFallback() {
+        async function setupWebTransport() {
             if (typeof WebTransport === 'undefined' || webTransportSession || !isReceiving) return;
             try {
-                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activePin || 'sync'}/${receiverSessionId}`;
+                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activePin || 'sync'}/${receiverSessionId}?role=receiver`;
                 webTransportSession = new WebTransport(wtUrl);
                 await webTransportSession.ready;
                 logEvent('INFO', 'Tier 2 WebTransport (QUIC Datagrams) connection established! Receiving bit-perfect PCM over QUIC.');
@@ -1544,22 +1555,31 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         let _cachedTopStatus = null, _cachedPillText = null, _statusUpdatedOnce = false;
         async function processAudioPacket(buffer, pipeType) {
             if (!isReceiving || !buffer) return;
-            const rawByteLen = buffer.byteLength || buffer.length || (buffer.buffer ? buffer.buffer.byteLength : 0);
-            if (rawByteLen <= 8) return;
-            let ab = buffer;
-            if (!(ab instanceof ArrayBuffer)) {
-                if (ab.buffer instanceof ArrayBuffer) ab = ab.buffer.slice(ab.byteOffset, ab.byteOffset + ab.byteLength);
-                else return;
+            const byteLen = buffer.byteLength || (buffer.buffer ? buffer.buffer.byteLength : 0);
+            if (byteLen <= 8) return;
+            
+            let u8;
+            let ab;
+            if (buffer instanceof Uint8Array) {
+                u8 = buffer;
+                ab = buffer.buffer;
+            } else if (buffer instanceof ArrayBuffer) {
+                ab = buffer;
+                u8 = new Uint8Array(buffer);
+            } else if (ArrayBuffer.isView(buffer)) {
+                u8 = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+                ab = buffer.buffer;
+            } else {
+                return;
             }
-            totalBytesReceived += ab.byteLength;
+
+            totalBytesReceived += u8.byteLength;
             resetAudioTimeout();
             if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
 
             if (!_statusUpdatedOnce) {
                 if (!_cachedTopStatus) _cachedTopStatus = document.getElementById('topStatusText');
                 if (!_cachedPillText) _cachedPillText = document.getElementById('readyPillText');
-                // Accept any non-idle status  including 'LOSSLESS SYNC ACTIVE (UDP)' set by DataChannel.onopen
-                // before the first packet arrives, which previously blocked this update path.
                 const topTxt = _cachedTopStatus ? _cachedTopStatus.textContent : '';
                 const isNonIdleStatus = topTxt.includes('Establishing') || topTxt.includes('Waiting') ||
                     topTxt.includes('Ready') || topTxt.includes('AudioWorklet Failed') ||
@@ -1578,7 +1598,8 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 }
             }
 
-            const headerView = new Uint8Array(ab, 0, 8);
+            const headerOffset = u8.byteOffset;
+            const headerView = u8;
             const hasFec1 = (headerView[0] & 0x80) !== 0;
             const hasFec2 = (headerView[0] & 0x40) !== 0;
             const hasPtp = (headerView[0] & 0x20) !== 0;
@@ -1586,22 +1607,70 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             const headerLen = 16;
             const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
             const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
-            if (!window._receiverSeenSeqRing) {
-                window._receiverSeenSeqRing = new Uint32Array(512);
-                window._receiverSeenSeqIdx = 0;
+
+            // O(1) 512-bit Bitmask Sliding Window Deduplication
+            if (!window._receiverDedupState) {
+                window._receiverDedupState = {
+                    highestSeq: 0,
+                    bitmap: new Uint32Array(16),
+                    initialized: false
+                };
                 window._receiverHitlessDedupCount = 0;
             }
             if (sequenceNumber !== 0) {
-                const ring = window._receiverSeenSeqRing;
-                for (let d = 0; d < 512; d++) {
-                    if (ring[d] === sequenceNumber) {
+                const state = window._receiverDedupState;
+                if (!state.initialized) {
+                    state.highestSeq = sequenceNumber;
+                    state.bitmap[0] = 1;
+                    state.initialized = true;
+                } else {
+                    const diff = (sequenceNumber - state.highestSeq) | 0;
+                    if (diff === 0) {
                         window._receiverHitlessDedupCount++;
                         return;
+                    } else if (diff > 0) {
+                        if (diff >= 512) {
+                            state.bitmap.fill(0);
+                        } else {
+                            const wordShift = diff >>> 5;
+                            const bitShift = diff & 31;
+                            if (wordShift > 0) {
+                                for (let i = 15; i >= wordShift; i--) {
+                                    state.bitmap[i] = state.bitmap[i - wordShift];
+                                }
+                                for (let i = 0; i < wordShift; i++) {
+                                    state.bitmap[i] = 0;
+                                }
+                            }
+                            if (bitShift > 0) {
+                                let carry = 0;
+                                for (let i = 0; i < 16; i++) {
+                                    const newCarry = state.bitmap[i] >>> (32 - bitShift);
+                                    state.bitmap[i] = ((state.bitmap[i] << bitShift) | carry) >>> 0;
+                                    carry = newCarry;
+                                }
+                            }
+                        }
+                        state.highestSeq = sequenceNumber;
+                        state.bitmap[0] = (state.bitmap[0] | 1) >>> 0;
+                    } else {
+                        const age = -diff;
+                        if (age >= 512) {
+                            window._receiverHitlessDedupCount++;
+                            return;
+                        }
+                        const wordIdx = age >>> 5;
+                        const bitIdx = age & 31;
+                        const mask = (1 << bitIdx) >>> 0;
+                        if ((state.bitmap[wordIdx] & mask) !== 0) {
+                            window._receiverHitlessDedupCount++;
+                            return;
+                        }
+                        state.bitmap[wordIdx] = (state.bitmap[wordIdx] | mask) >>> 0;
                     }
                 }
-                ring[window._receiverSeenSeqIdx] = sequenceNumber;
-                window._receiverSeenSeqIdx = (window._receiverSeenSeqIdx + 1) & 511;
             }
+
             const remoteSampleRate = sampleRateCode;
             if (remoteSampleRate && remoteSampleRate !== activeSampleRate) {
                 const prevRate = activeSampleRate;
@@ -1626,12 +1695,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 else activeFormatText = ` 16-Bit PCM / ${activeSampleRate}Hz`;
 
                 if ((window as any)._playerRingBuffer) {
-                    const pktBytes = new Uint8Array(ab);
-                    (window as any)._playerRingBuffer.push(pktBytes);
+                    (window as any)._playerRingBuffer.push(u8);
                     return;
                 }
-                const normalized = normalizeWorkletMessage({ buffer: ab });
-                playerNode.port.postMessage(normalized, [ab]);
+                playerNode.port.postMessage(ab, [ab]);
                 return;
             }
 
@@ -2365,7 +2432,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 });
             }
             if (playerNode && playerNode.port) {
-                const p = val <= 2 ? 'instant' : val <= 4 ? 'esports' : val >= 180 ? 'bluetooth' : val > 100 ? 'max' : 'studio';
+                const p = val <= 1 ? 'audiophile' : val <= 2 ? 'instant' : val <= 4 ? 'esports' : val >= 180 ? 'bluetooth' : val > 100 ? 'max' : 'studio';
                 playerNode.port.postMessage({ command: 'set-profile', profile: p, targetMs: parseInt(val, 10) });
             }
             saveReceiverPrefs();
@@ -2388,7 +2455,8 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 }
             });
             let targetMs = 2;
-            if (mode === 'native') targetMs = 2;
+            if (mode === 'audiophile') targetMs = 1;
+            else if (mode === 'native') targetMs = 2;
             else if (mode === 'esports') targetMs = 1.5;
             else if (mode === 'double') targetMs = 4;
             else if (mode === 'bluetooth') targetMs = 200;
@@ -2581,17 +2649,25 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             logEvent('INFO', `Color combo theme switched to ${next.toUpperCase()}`);
         }
 
+        function setTheme(theme) {
+            document.documentElement.setAttribute('data-theme', theme);
+            try { localStorage.setItem('hifi-theme', theme); } catch(e) {}
+            const themeSelect = document.getElementById('themeSelector');
+            if (themeSelect) themeSelect.value = theme;
+            updateThemeUI(theme);
+        }
+
         function toggleTheme() {
             const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-            const next = cur === 'dark' ? 'light' : 'dark';
-            document.documentElement.setAttribute('data-theme', next);
-            localStorage.setItem('hifi-theme', next);
-            updateThemeUI(next);
+            const themes = ['dark', 'oled', 'cyberpunk', 'aurora'];
+            const next = themes[(themes.indexOf(cur) + 1) % themes.length];
+            setTheme(next);
         }
         function updateThemeUI(t) {
             ['themeIcon', 'barThemeIcon'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = t === 'light' ? '' : ''; });
-            const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = t === 'light' ? 'Light Mode' : 'Dark Mode';
-            const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = t === 'light' ? 'Light' : 'Dark';
+            const names = { dark: 'Dark Studio', oled: 'OLED Black', cyberpunk: 'Cyberpunk', aurora: 'Aurora', light: 'Light Mode' };
+            const tEl = document.getElementById('themeText'); if (tEl) tEl.textContent = names[t] || (t.charAt(0).toUpperCase() + t.slice(1));
+            const bEl = document.getElementById('barThemeText'); if (bEl) bEl.textContent = names[t] || t;
         }
 
         function switchMobileTab(tab) {
@@ -2692,6 +2768,7 @@ let wavRecordedChunks: Float32Array[] = [];
 let wavRecordSampleRate = 48000;
 let wavRecordTimer: any = null;
 let wavRecordSeconds = 0;
+let wavTapNode: any = null;
 
 function toggleWavRecording() {
     if (isWavRecording) {
@@ -2702,20 +2779,62 @@ function toggleWavRecording() {
 }
 
 function startWavRecording() {
+    if (!audioCtx) {
+        alert('Please connect to an active stream before starting a recording.');
+        return;
+    }
     isWavRecording = true;
     wavRecordedChunks = [];
+    wavRecordSampleRate = audioCtx.sampleRate || 48000;
     wavRecordSeconds = 0;
-    const btn = document.getElementById('btnRecordWav');
-    const badge = document.getElementById('recPulseBadge');
-    const timerEl = document.getElementById('recTimerReadout');
+
+    // Attach active recording tap to trimGainNode or audioCtx destination
+    try {
+        if (!wavTapNode && audioCtx) {
+            const tap = audioCtx.createScriptProcessor(4096, 2, 2);
+            tap.onaudioprocess = (e) => {
+                if (!isWavRecording) return;
+                const inL = e.inputBuffer.getChannelData(0);
+                const inR = e.inputBuffer.getChannelData(1);
+                const interleaved = new Float32Array(inL.length * 2);
+                for (let i = 0; i < inL.length; i++) {
+                    interleaved[i * 2] = inL[i];
+                    interleaved[i * 2 + 1] = inR[i];
+                }
+                wavRecordedChunks.push(interleaved);
+            };
+            if (trimGainNode) {
+                trimGainNode.connect(tap);
+            } else if (playerNode) {
+                playerNode.connect(tap);
+            }
+            tap.connect(audioCtx.destination);
+            wavTapNode = tap;
+        }
+    } catch(e) {
+        console.warn('WAV tap creation error:', e);
+    }
+
+    const btn = document.getElementById('btnRecordStream') || document.getElementById('btnRecordWav');
+    const badge = document.getElementById('recPulseBadge') || document.getElementById('recDot');
+    const timerEl = document.getElementById('recTimer') || document.getElementById('recTimerReadout');
+    const textEl = document.getElementById('recBtnText');
     
     if (btn) {
         btn.classList.add('recording');
-        btn.style.background = 'rgba(244, 63, 94, 0.25)';
-        btn.style.borderColor = 'var(--coral)';
-        btn.style.color = 'var(--coral)';
+        btn.style.background = 'rgba(244, 63, 94, 0.3)';
+        btn.style.borderColor = '#f43f5e';
+        btn.style.color = '#f43f5e';
     }
-    if (badge) badge.style.display = 'inline-block';
+    if (badge) {
+        badge.style.display = 'inline-block';
+        badge.style.animation = 'pulseRec 1s infinite';
+    }
+    if (textEl) textEl.textContent = 'Stop REC';
+    if (timerEl) {
+        timerEl.style.display = 'inline';
+        timerEl.textContent = '00:00';
+    }
     
     if (wavRecordTimer) clearInterval(wavRecordTimer);
     wavRecordTimer = setInterval(() => {
@@ -2731,18 +2850,27 @@ function stopWavRecording() {
     isWavRecording = false;
     if (wavRecordTimer) { clearInterval(wavRecordTimer); wavRecordTimer = null; }
     
-    const btn = document.getElementById('btnRecordWav');
-    const badge = document.getElementById('recPulseBadge');
-    const timerEl = document.getElementById('recTimerReadout');
+    if (wavTapNode) {
+        try { wavTapNode.disconnect(); } catch (e) {}
+        wavTapNode = null;
+    }
+
+    const btn = document.getElementById('btnRecordStream') || document.getElementById('btnRecordWav');
+    const badge = document.getElementById('recPulseBadge') || document.getElementById('recDot');
+    const timerEl = document.getElementById('recTimer') || document.getElementById('recTimerReadout');
+    const textEl = document.getElementById('recBtnText');
     
     if (btn) {
         btn.classList.remove('recording');
-        btn.style.background = 'var(--surface)';
-        btn.style.borderColor = 'var(--border)';
-        btn.style.color = 'var(--text2)';
+        btn.style.background = 'rgba(244, 63, 94, 0.1)';
+        btn.style.borderColor = 'rgba(244, 63, 94, 0.4)';
+        btn.style.color = '#f43f5e';
     }
-    if (badge) badge.style.display = 'none';
-    if (timerEl) timerEl.textContent = '00:00';
+    if (badge) {
+        badge.style.animation = '';
+    }
+    if (textEl) textEl.textContent = 'Record WAV';
+    if (timerEl) timerEl.style.display = 'none';
     
     if (wavRecordedChunks.length === 0) return;
     exportWavFile(wavRecordedChunks, wavRecordSampleRate || 48000);
@@ -2764,12 +2892,12 @@ function exportWavFile(chunks: Float32Array[], sr: number) {
     writeString(view, 8, 'WAVE');
     writeString(view, 12, 'fmt ');
     view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 2, true);
-    view.setUint32(24, sr, true);
-    view.setUint32(28, sr * 4, true);
-    view.setUint16(32, 4, true);
-    view.setUint16(34, 16, true);
+    view.setUint16(20, 1, true); // PCM Format
+    view.setUint16(22, 2, true); // Stereo (2 channels)
+    view.setUint32(24, sr, true); // Sample Rate
+    view.setUint32(28, sr * 4, true); // Byte Rate (sr * channels * bytes_per_sample)
+    view.setUint16(32, 4, true); // Block Align
+    view.setUint16(34, 16, true); // 16-Bit Bits Per Sample
     writeString(view, 36, 'data');
     view.setUint32(40, totalSamples * 2, true);
     
@@ -2787,7 +2915,7 @@ function exportWavFile(chunks: Float32Array[], sr: number) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `hifi-stream-recording-${Date.now()}.wav`;
+    a.download = `hifi-stream-master-${Date.now()}.wav`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
@@ -2811,15 +2939,18 @@ function selectComboTheme(combo: string) {
 }
 
 // Expose for HTML onclick handlers
-(window as any).toggleTheme = typeof toggleTheme !== 'undefined' ? toggleTheme : null;
+(window as any).setTheme = setTheme;
+(window as any).toggleTheme = toggleTheme;
+(window as any).toggleStreamRecording = toggleWavRecording;
+(window as any).toggleWavRecording = toggleWavRecording;
 (window as any).switchMobView = typeof switchMobView !== 'undefined' ? switchMobView : null;
 (window as any).openSidebar = typeof openSidebar !== 'undefined' ? openSidebar : null;
 (window as any).closeSidebar = typeof closeSidebar !== 'undefined' ? closeSidebar : null;
 (window as any).switchNavTab = typeof switchNavTab !== 'undefined' ? switchNavTab : null;
 (window as any).joinRoom = typeof joinRoom !== 'undefined' ? joinRoom : null;
 (window as any).copyPin = typeof copyPin !== 'undefined' ? copyPin : null;
-(window as any).toggleWavRecording = toggleWavRecording;
 (window as any).switchVizMode = switchVizMode;
 (window as any).selectComboTheme = selectComboTheme;
+(window as any).applyDspPreset = typeof applyDspPreset !== 'undefined' ? applyDspPreset : null;
 
 

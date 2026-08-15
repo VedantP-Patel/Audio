@@ -68,6 +68,8 @@ pub struct DspKernel {
     fir_hist_r: Vec<f32>,
     fir_idx: usize,
     fir_enabled: bool,
+    loudness: EbuR128LoudnessMeter,
+    denoiser: SpectralDenoiser,
 }
 
 /// Taps per polyphase branch of the 4x true-peak oversampler.
@@ -110,6 +112,8 @@ impl DspKernel {
             fir_hist_r: vec![0.0; 8192],
             fir_idx: 0,
             fir_enabled: false,
+            loudness: EbuR128LoudnessMeter::new(),
+            denoiser: SpectralDenoiser::new(),
         };
         kernel.init_sinc_table(32, 64);
         kernel.init_true_peak_table();
@@ -132,6 +136,20 @@ impl DspKernel {
         self.ring_l[idx] = l;
         self.ring_r[idx] = r;
         self.write_idx = (self.write_idx + 1) & mask;
+    }
+
+    /// Pushes a batch of interleaved [L0, R0, L1, R1, ...] float samples into the ring buffer
+    /// with a single pointer modulo update at the end.
+    pub fn push_stereo_interleaved_slice(&mut self, interleaved: &[f32]) {
+        let frames = interleaved.len() / 2;
+        let mask = self.capacity - 1;
+        let mut idx = self.write_idx & mask;
+        for i in 0..frames {
+            self.ring_l[idx] = interleaved[i * 2];
+            self.ring_r[idx] = interleaved[i * 2 + 1];
+            idx = (idx + 1) & mask;
+        }
+        self.write_idx = idx;
     }
 
     fn init_true_peak_table(&mut self) {
@@ -401,13 +419,22 @@ impl DspKernel {
     #[inline(always)]
     fn true_peak_channel(hist: &mut [f32; TP_TAPS], hist_idx: usize, coeffs: &[f32], sample: f32) -> f32 {
         hist[hist_idx] = sample;
+
+        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_feature = "simd128")]
+        {
+            if coeffs.len() >= TP_PHASES * TP_TAPS {
+                return unsafe { simd_ops::simd_true_peak_channel(hist, hist_idx, coeffs) };
+            }
+        }
+
         let mut peak = 0.0f32;
         for p in 0..TP_PHASES {
             let base = p * TP_TAPS;
             let mut acc = 0.0f32;
             for t in 0..TP_TAPS {
-                // Newest sample sits at hist_idx; walk backwards in time for older taps.
-                let h = hist[(hist_idx + TP_TAPS - t) % TP_TAPS];
+                // Power-of-2 bitmask (16 - 1 = 15) replaces slow integer modulo
+                let h = hist[(hist_idx + TP_TAPS - t) & 15];
                 acc += h * coeffs[base + t];
             }
             let a = acc.abs();
@@ -467,13 +494,20 @@ impl DspKernel {
 
     /// Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
     /// Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
-    pub fn process_batch_capture(&mut self, frames: usize, apply_limiter: bool) -> f32 {
+    pub fn process_batch_capture(&mut self, frames: usize, apply_limiter: bool, apply_denoise: bool) -> f32 {
         let mask = self.capacity - 1;
         let mut max_peak: f32 = 0.0;
         for i in 0..frames {
             let idx = (self.write_idx + i) & mask;
-            let l = self.ring_l[idx];
-            let r = self.ring_r[idx];
+            let mut l = self.ring_l[idx];
+            let mut r = self.ring_r[idx];
+
+            if apply_denoise {
+                l = self.denoiser.process_channel(0, l);
+                r = self.denoiser.process_channel(1, r);
+            }
+            self.loudness.process_sample(l, r);
+
             if apply_limiter {
                 let (out_l, out_r) = self.process_true_peak_and_limiter(l, r);
                 self.ring_l[idx] = out_l;
@@ -481,6 +515,8 @@ impl DspKernel {
                 let peak = out_l.abs().max(out_r.abs());
                 if peak > max_peak { max_peak = peak; }
             } else {
+                self.ring_l[idx] = l;
+                self.ring_r[idx] = r;
                 let peak = l.abs().max(r.abs());
                 if peak > max_peak { max_peak = peak; }
             }

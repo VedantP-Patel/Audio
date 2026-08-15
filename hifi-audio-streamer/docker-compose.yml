@@ -1,0 +1,21 @@
+services:
+  hifi-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hifi-audio-streamer
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - PORT=3001
+      - PUBLIC_PORT=3000
+      - PUBLIC_SCHEME=https
+      - RUST_LOG=info
+    volumes:
+      - ./cert.pem:/app/cert.pem:ro
+      - ./key.pem:/app/key.pem:ro
+    ports:
+      - "3000:3000"
+      - "3001:3001"
+      - "4433:4433/udp"
+      - "41234:41234/udp"

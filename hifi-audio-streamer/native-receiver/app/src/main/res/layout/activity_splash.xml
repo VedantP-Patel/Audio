@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_cream"
-    android:padding="16dp">
+    android:padding="16dp"
+    tools:ignore="all"
+    tools:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
 
     <!-- Floating Dark Studio Glass Card -->
     <com.google.android.material.card.MaterialCardView
@@ -38,7 +41,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="● HIFI ENGINE V8.0"
+                    android:text="@string/splash_badge"
                     android:textColor="@color/accent_cyan"
                     android:textSize="11sp"
                     android:textStyle="bold"
@@ -81,7 +84,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_gravity="center"
-                    android:text="⚡"
+                    android:text="@string/splash_icon_lightning"
                     android:textColor="@color/text_dark"
                     android:textSize="18sp" />
             </FrameLayout>
@@ -101,7 +104,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="HiFi Studio"
+                    android:text="@string/splash_title"
                     android:textColor="@color/text_dark"
                     android:textSize="32sp"
                     android:fontFamily="sans-serif-black" />
@@ -109,7 +112,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Bit-Perfect Lossless Streamer"
+                    android:text="@string/splash_subtitle"
                     android:textColor="@color/accent_cyan"
                     android:textSize="15sp"
                     android:fontFamily="sans-serif-medium"
@@ -118,7 +121,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="32-Bit Float • 48kHz • WASM DSP Core"
+                    android:text="@string/splash_specs"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp"
                     android:fontFamily="monospace"
@@ -145,7 +148,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Ready to Stream"
+                        android:text="@string/splash_ready"
                         android:textColor="@color/text_dark"
                         android:textSize="15sp"
                         android:textStyle="bold" />
@@ -153,7 +156,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Tap play to launch studio receiver"
+                        android:text="@string/splash_instruction"
                         android:textColor="@color/text_muted"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -171,12 +174,13 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
-                        android:text="▶"
+                        android:text="@string/splash_icon_play"
                         android:textColor="#0B0F19"
                         android:textSize="20sp"
                         android:textStyle="bold"
                         android:gravity="center"
-                        android:paddingStart="3dp" />
+                        android:paddingStart="3dp"
+                        android:paddingEnd="0dp" />
 
                 </com.google.android.material.card.MaterialCardView>
 

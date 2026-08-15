@@ -23,7 +23,7 @@ use chacha20poly1305::{
 use std::thread::JoinHandle;
 
 struct EngineContext {
-    stream: oboe::AudioStreamAsync<oboe::Output, MyAudioCallback>,
+    stream: Option<oboe::AudioStreamAsync<oboe::Output, MyAudioCallback>>,
     is_running: Arc<AtomicBool>,
     conn_state: Arc<AtomicUsize>,
     ring: Arc<AudioRingBuffer>,
@@ -32,15 +32,17 @@ struct EngineContext {
     visualizer_data: Arc<AtomicU32>,
     // C1 FIX: Store the UDP thread handle so stopEngine can join it before freeing memory
     udp_thread: Option<JoinHandle<()>>,
-    e2ee_key: Arc<RwLock<Option<[u8; 32]>>>,
+    e2ee_cipher: Arc<RwLock<Option<ChaCha20Poly1305>>>,
 }
 
 struct MyAudioCallback {
     ring: Arc<AudioRingBuffer>,
     dsp: DspEngine,
+    asrc: hifi_core::asrc::AsrcPllEngine,
     pending_params: Arc<PendingDspParams>,
     visualizer_data: Arc<AtomicU32>,
     current_chunk: Option<(Vec<f64>, usize)>,
+    last_sample: (f64, f64),
 }
 
 impl AudioOutputCallback for MyAudioCallback {
@@ -48,9 +50,16 @@ impl AudioOutputCallback for MyAudioCallback {
 
     fn on_audio_ready(
         &mut self,
-        _stream: &mut dyn oboe::AudioOutputStreamSafe,
+        stream: &mut dyn oboe::AudioOutputStreamSafe,
         audio_data: &mut [(f32, f32)],
     ) -> DataCallbackResult {
+        let hw_rate = stream.get_sample_rate() as f32;
+        let stream_rate = self.ring.stream_sample_rate.load(Ordering::Relaxed) as f32;
+        self.asrc.set_ratio(stream_rate, hw_rate);
+        
+        let ppm = self.ring.drift_correction.load(Ordering::Relaxed) as f32;
+        self.asrc.set_ppm_offset(ppm);
+
         let new_vol = self.pending_params.get_volume();
         self.dsp.set_target_volume(new_vol);
 
@@ -65,7 +74,9 @@ impl AudioOutputCallback for MyAudioCallback {
         let mut max_amp: f32 = 0.0;
         
         for frame in audio_data.iter_mut() {
-            let (l_f64, r_f64) = self.ring.pop_stereo(&mut self.current_chunk, &mut (0.0, 0.0));
+            let (l_f64, r_f64) = self.asrc.process_sample(|| {
+                self.ring.pop_stereo(&mut self.current_chunk, &mut self.last_sample)
+            });
             let (proc_l, proc_r) = self.dsp.process_64bit(l_f64, r_f64);
             
             frame.0 = proc_l as f32;
@@ -87,19 +98,21 @@ fn decode_and_push(
     payload: &[u8],
     format: AudioFormat,
     ring: &AudioRingBuffer,
-    opus_decoder: Option<&OpusDecoderWrapper>,
-    flac_decoder: Option<&FlacDecoderWrapper>,
+    opus_decoder: Option<&mut OpusDecoderWrapper>,
+    flac_decoder: Option<&mut FlacDecoderWrapper>,
+    fec: bool,
 ) {
     // Delegate decoding to shared core decoder which handles Opus/Flac and
     // all PCM formats consistently. We forward the Opus decoder if present.
-    hifi_core::dsp::decode_and_push(payload, Some(format), ring, opus_decoder);
+    hifi_core::dsp::decode_and_push(payload, Some(format), ring, opus_decoder, flac_decoder, fec);
 }
 
 fn parse_audio_packet(
     packet: &[u8],
     ring: &AudioRingBuffer,
-    opus_decoder: Option<&OpusDecoderWrapper>,
-    flac_decoder: Option<&FlacDecoderWrapper>,
+    mut opus_decoder: Option<&mut OpusDecoderWrapper>,
+    flac_decoder: Option<&mut FlacDecoderWrapper>,
+    last_seq: &mut Option<u32>,
 ) {
     ring.packets_recv.fetch_add(1, Ordering::Relaxed);
 
@@ -123,10 +136,24 @@ fn parse_audio_packet(
     }
     
     let _seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+    let mut fec_decode = false;
+    
+    if let Some(last) = *last_seq {
+        if _seq > last + 1 {
+            fec_decode = true;
+            log::warn!("Packet gap detected: {} -> {}. Triggering FEC.", last, _seq);
+        }
+    }
+    *last_seq = Some(_seq);
+
     
     let payload_start = 16usize;
     if packet.len() <= payload_start { return; }
     let full_payload = &packet[payload_start..];
+
+    let mut ts_buf = [0u8; 8];
+    ts_buf.copy_from_slice(&packet[8..16]);
+    let sender_ts = u64::from_le_bytes(ts_buf);
 
     let primary = extract_primary_payload(full_payload, format, has_fec1, has_fec2);
     // Log packet arrival for on-device debugging
@@ -138,7 +165,34 @@ fn parse_audio_packet(
         _seq
     );
 
-    decode_and_push(primary, format, ring, opus_decoder, flac_decoder);
+    if fec_decode && matches!(format, AudioFormat::Opus) {
+        if let Some(dec) = opus_decoder.as_deref_mut() {
+            decode_and_push(primary, format, ring, Some(dec), None, true);
+        }
+    }
+    decode_and_push(primary, format, ring, opus_decoder, flac_decoder, false);
+
+    // Timestamp-driven timing error calculation
+    if sender_ts > 0 {
+        let clock_offset_us = ring.clock_offset_us.load(Ordering::Relaxed);
+        let target_buffer_ms = ring.target_buffer_ms.load(Ordering::Relaxed) as u64;
+        let buffered_frames = ring.buffered_frames.load(Ordering::Relaxed) as u64;
+        let sr = ring.stream_sample_rate.load(Ordering::Relaxed) as u64;
+        
+        if clock_offset_us != 0 && sr > 0 {
+            // sender_ts (u64) - clock_offset_us (i64) = ideal_receiver_ts (u64)
+            let sender_ts_i64 = sender_ts as i64;
+            let ideal_receiver_ts = (sender_ts_i64 - clock_offset_us) as u64;
+            
+            // expected playout time according to sender wall-clock + target buffer
+            let ideal_playout_us = ideal_receiver_ts + target_buffer_ms * 1000;
+            // actual playout time based on current receiver wall-clock and buffer fullness
+            let actual_playout_us = hifi_core::dsp::get_time_us() + (buffered_frames * 1_000_000) / sr;
+            
+            let timing_error_us = actual_playout_us as i64 - ideal_playout_us as i64;
+            ring.record_timing_error(timing_error_us);
+        }
+    }
 
     // Log ring buffer fill level after decode
     log::debug!(
@@ -180,13 +234,11 @@ fn normalize_host(input: &str) -> String {
     trimmed.to_string()
 }
 
-fn decrypt_packet_if_needed(payload: &mut Vec<u8>, e2ee_key: &RwLock<Option<[u8; 32]>>, seq: u32) -> Option<usize> {
+fn decrypt_packet_if_needed(payload: &mut [u8], e2ee_cipher: &RwLock<Option<ChaCha20Poly1305>>, seq: u32) -> Option<usize> {
     let mut size = payload.len();
     if size >= 24 {
-        if let Ok(guard) = e2ee_key.read() {
-            if let Some(key_bytes) = &*guard {
-                let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
-
+        if let Ok(guard) = e2ee_cipher.read() {
+            if let Some(cipher) = &*guard {
                 let mut nbuf = [0u8; 12];
                 let sv_u64 = seq as u64;
                 nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
@@ -228,13 +280,13 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let visualizer_data = Arc::new(AtomicU32::new(0));
     // C6 FIX: Create shared lock-free parameter channel
     let pending_params = Arc::new(PendingDspParams::new());
-    let e2ee_key: Arc<RwLock<Option<[u8; 32]>>> = Arc::new(RwLock::new(None));
+    let e2ee_cipher: Arc<RwLock<Option<ChaCha20Poly1305>>> = Arc::new(RwLock::new(None));
 
     let ring_clone = ring.clone();
     let is_running_clone = is_running.clone();
     let conn_state_clone = conn_state.clone();
     let target_ip_clone = target_ip.clone();
-    let e2ee_key_clone = e2ee_key.clone();
+    let e2ee_cipher_clone = e2ee_cipher.clone();
     
     // C1 FIX: Capture the JoinHandle so stopEngine can join the thread before freeing memory.
     let udp_thread = thread::spawn(move || {
@@ -313,24 +365,80 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             let udp_socket_for_thread = udp_socket.try_clone().unwrap();
             let is_running_udp = is_running_clone.clone();
             let ring_udp = ring_clone.clone();
-            let e2ee_key_udp = e2ee_key_clone.clone();
+            let e2ee_cipher_udp = e2ee_cipher_clone.clone();
             let conn_state_udp = conn_state_clone.clone();
             thread::spawn(move || {
+                let _ = udp_socket_for_thread.set_nonblocking(false);
+                let _ = udp_socket_for_thread.set_read_timeout(Some(Duration::from_millis(1)));
                 let mut buf = [0u8; 16384];
-                let opus_decoder = OpusDecoderWrapper::new(48000).ok();
-                let flac_decoder = FlacDecoderWrapper::new();
+                let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
+                let mut flac_decoder = FlacDecoderWrapper::new();
+                let mut last_seq: Option<u32> = None;
+                let mut last_ping = std::time::Instant::now();
+                let mut active_sender: Option<std::net::SocketAddr> = None;
+                let mut last_stats_calc = std::time::Instant::now();
+                let mut last_pkts_recv = ring_udp.packets_recv.load(Ordering::Relaxed);
+                let mut last_drops = ring_udp.dropped_frames.load(Ordering::Relaxed);
+                let mut initial_pings_sent = 0;
+
                 while is_running_udp.load(Ordering::Relaxed) {
+                    let ping_interval = if initial_pings_sent < 10 { 50 } else { 1000 };
+                    if last_ping.elapsed().as_millis() >= ping_interval {
+                        last_ping = std::time::Instant::now();
+                        if let Some(addr) = active_sender {
+                            if initial_pings_sent < 10 { initial_pings_sent += 1; }
+                            let mut ping_buf = [0u8; 32];
+                            ping_buf[0] = 0xFF;
+                            ping_buf[1] = 0; // PING
+                            
+                            // Compute loss % over the last second
+                            let current_recv = ring_udp.packets_recv.load(Ordering::Relaxed);
+                            let current_drops = ring_udp.dropped_frames.load(Ordering::Relaxed);
+                            let recv_delta = current_recv.saturating_sub(last_pkts_recv);
+                            let drops_delta = current_drops.saturating_sub(last_drops);
+                            last_pkts_recv = current_recv;
+                            last_drops = current_drops;
+                            
+                            let mut loss_pct: u8 = 0;
+                            let total_expected = recv_delta + drops_delta;
+                            if total_expected > 0 {
+                                loss_pct = ((drops_delta as f32 / total_expected as f32) * 100.0).min(100.0) as u8;
+                            }
+                            ping_buf[2] = loss_pct; // RTCP-like telemetry payload
+                            
+                            let t1 = hifi_core::dsp::get_time_us();
+                            ping_buf[8..16].copy_from_slice(&t1.to_le_bytes());
+                            let _ = udp_socket_for_thread.send_to(&ping_buf, addr);
+                        }
+                    }
+
                     match udp_socket_for_thread.recv_from(&mut buf) {
-                        Ok((len, _addr)) => {
+                        Ok((len, addr)) => {
+                            if len == 32 && buf[0] == 0xFF && buf[1] == 1 {
+                                // PONG
+                                let t4 = hifi_core::dsp::get_time_us();
+                                let mut t1_b = [0u8; 8]; t1_b.copy_from_slice(&buf[8..16]);
+                                let t1 = u64::from_le_bytes(t1_b);
+                                let mut t2_b = [0u8; 8]; t2_b.copy_from_slice(&buf[16..24]);
+                                let t2 = u64::from_le_bytes(t2_b);
+                                let mut t3_b = [0u8; 8]; t3_b.copy_from_slice(&buf[24..32]);
+                                let t3 = u64::from_le_bytes(t3_b);
+                                
+                                let offset_us = ((t2 as i64 - t1 as i64) + (t3 as i64 - t4 as i64)) / 2;
+                                ring_udp.update_clock_offset(offset_us);
+                                continue;
+                            }
+
+                            active_sender = Some(addr);
                             conn_state_udp.store(3, Ordering::Relaxed);
-                            let mut payload = buf[..len].to_vec();
+                            let payload = &mut buf[..len];
                             let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                            if let Some(size) = decrypt_packet_if_needed(&mut payload, &e2ee_key_udp, seq) {
-                                parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_ref(), Some(&flac_decoder));
+                            if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_udp, seq) {
+                                parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut last_seq);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                            thread::sleep(Duration::from_millis(10));
+                            // Tight loop, no sleep for 1ms timeouts
                         }
                         Err(e) => {
                             log::warn!("UDP receive error: {}", e);
@@ -350,10 +458,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     let _ = stream.set_nodelay(true); // Disable Nagle's algorithm for low latency
                     let _ = stream.set_nonblocking(false); // Ensure blocking mode for read_timeout
                     
+                    #[cfg(target_os = "android")]
+                    unsafe {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        let size: libc::c_int = 512 * 1024;
+                        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                    }
                     
                     let mut len_buf = [0u8; 4];
-                    let opus_decoder = OpusDecoderWrapper::new(48000).ok();
-                    let flac_decoder = FlacDecoderWrapper::new();
+                    let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
+                    let mut flac_decoder = FlacDecoderWrapper::new();
+                    let mut last_seq: Option<u32> = None;
                     while is_running_clone.load(Ordering::Relaxed) {
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
                             let packet_len = u32::from_le_bytes(len_buf) as usize;
@@ -362,11 +478,12 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                 break;
                             }
                             
-                            let mut payload = vec![0u8; packet_len];
-                            if read_full(&mut stream, &mut payload, &is_running_clone).is_ok() {
+                            let mut tcp_buf = [0u8; 16384];
+                            let payload = &mut tcp_buf[..packet_len];
+                            if read_full(&mut stream, payload, &is_running_clone).is_ok() {
                                 let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                                if let Some(size) = decrypt_packet_if_needed(&mut payload, &e2ee_key_clone, seq) {
-                                    parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_ref(), Some(&flac_decoder));
+                                if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_clone, seq) {
+                                    parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut last_seq);
                                 }
                             } else {
                                 log::error!("TCP connection lost while reading payload");
@@ -396,9 +513,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let callback = MyAudioCallback {
         ring: Arc::clone(&ring),
         dsp: DspEngine::new(48000.0),
+        asrc: hifi_core::asrc::AsrcPllEngine::new(48000.0),
         pending_params: Arc::clone(&pending_params),
         visualizer_data: Arc::clone(&visualizer_data),
         current_chunk: None,
+        last_sample: (0.0, 0.0),
     };
 
     // M2 FIX: Let Oboe select native hardware sample rate, then update DSP engine
@@ -408,7 +527,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
            .set_sharing_mode(SharingMode::Exclusive)
            .set_format::<f32>()
            .set_channel_count::<Stereo>()
-           // No explicit sample rate set, so Oboe hits native hardware clock and ASRC adapts it!
+           .set_usage(oboe::Usage::Media)
+           .set_content_type(oboe::ContentType::Music)
+           /* dynamic sample rate logic */
            .set_callback(callback);
 
     match builder.open_stream() {
@@ -421,7 +542,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             // `burst * 2` gives the Android audio subsystem enough safety margin.
             let burst = stream.get_frames_per_burst();
             if burst > 0 {
-                let target = burst * 2;
+                let target = burst * 1;
                 match stream.set_buffer_size_in_frames(target) {
                     Ok(actual) => log::info!("OPT-2: Oboe buffer set to {} frames ({} bursts × {})", actual, actual / burst.max(1), burst),
                     Err(e)     => log::warn!("OPT-2: Could not set Oboe buffer size: {:?}", e),
@@ -430,14 +551,14 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
 
             let _ = stream.start();
             let context = Box::new(EngineContext {
-                stream,
+                stream: Some(stream),
                 is_running,
                 conn_state,
                 ring,
                 pending_params,
                 visualizer_data,
                 udp_thread: Some(udp_thread),
-                e2ee_key,
+                e2ee_cipher,
             });
             Box::into_raw(context) as jlong
         }
@@ -474,8 +595,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngineNative
             // Step 2: Stop the Oboe stream — request_stop is non-blocking,
             // close() blocks until the current callback exits.
             // After close() returns: zero possibility of on_audio_ready being called.
-            let _ = context.stream.request_stop();
-            let _ = context.stream.close();
+            if let Some(mut stream) = context.stream.take() {
+                let _ = stream.request_stop();
+                let _ = stream.close();
+            }
 
             // Step 3: Now safe to do slow I/O on a background thread
             std::thread::spawn(move || {
@@ -652,82 +775,41 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setMinBufferFram
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcasterIpNative(
     env: JNIEnv, _class: JClass,
 ) -> jni::sys::jstring {
-    use std::net::{TcpStream, UdpSocket};
-    use std::time::Duration;
-    use std::io::Read;
-
-    // Step 1: Find our own LAN IP to derive the subnet
-    let own_ip = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(sock) => {
-            if sock.connect("8.8.8.8:80").is_ok() {
-                match sock.local_addr() {
-                    Ok(addr) => addr.ip().to_string(),
-                    Err(_) => String::new(),
+    let mut found_ip = String::new();
+    
+    log::info!("[Discovery] Scanning for mDNS broadcasters...");
+    if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
+        // Desktop broadcasters register as _hifistreamer._tcp.local.
+        let service_type = "_hifistreamer._tcp.local.";
+        if let Ok(receiver) = mdns.browse(service_type) {
+            let start_time = std::time::Instant::now();
+            while start_time.elapsed().as_millis() < 3000 { // 3s timeout
+                if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                    if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                        if let Some(addr) = info.get_addresses().iter().next() {
+                            found_ip = addr.to_string();
+                            log::info!("[Discovery] Found HiFi Broadcaster via mDNS at {}", found_ip);
+                            break;
+                        }
+                    }
                 }
-            } else {
-                String::new()
             }
         }
-        Err(_) => String::new(),
-    };
-
-    if own_ip.is_empty() || own_ip.starts_with("127.") {
-        log::warn!("[Discovery] Could not determine LAN IP, aborting scan");
-        let empty = env.new_string("").unwrap_or_else(|_| env.new_string("").unwrap());
-        return empty.into_raw();
     }
-
-    // Step 2: Derive base subnet (e.g. "10.199.62")
-    let parts: Vec<&str> = own_ip.split('.').collect();
-    if parts.len() != 4 {
-        let empty = env.new_string("").unwrap_or_else(|_| env.new_string("").unwrap());
-        return empty.into_raw();
-    }
-    let subnet_base = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
-    let own_last: u8 = parts[3].parse().unwrap_or(0);
-
-    log::info!("[Discovery] Scanning subnet {}.x (excluding .{})", subnet_base, own_last);
-
-    // Step 3: Scan all 254 hosts on the subnet via TCP port check + HTTP probe
-    // Server listens on port 3001 (internal PORT env var from start script)
-    let server_port: u16 = 3001;
-    let found_ip: Option<String> = (1u8..=254).into_iter()
-        .filter(|&last| last != own_last)
-        .find_map(|last| {
-            let candidate = format!("{}.{}", subnet_base, last);
-            let addr = format!("{}:{}", candidate, server_port);
-            // Fast TCP connect check (200ms timeout)
-            match TcpStream::connect_timeout(
-                &addr.parse().ok()?,
-                Duration::from_millis(200),
-            ) {
-                Ok(mut stream) => {
-                    // TCP open - send HTTP GET and check response
-                    let request = format!(
-                        "GET /api/discover HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                        candidate
-                    );
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                    if std::io::Write::write_all(&mut stream, request.as_bytes()).is_err() {
-                        return None;
-                    }
-                    let mut response = String::new();
-                    let _ = stream.read_to_string(&mut response);
-                    // Check for our discovery marker
-                    if response.contains("\"hifi\":true") || response.contains("\"hifi\": true") {
-                        log::info!("[Discovery] Found HiFi server at {}", candidate);
-                        Some(candidate)
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
+    
+    if found_ip.is_empty() {
+        log::warn!("[Discovery] mDNS scan failed or timed out. Falling back to UDP sniffing...");
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:41234") {
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(2000)));
+            let mut buf = [0u8; 1024];
+            if let Ok((_, src)) = socket.recv_from(&mut buf) {
+                found_ip = src.ip().to_string();
+                log::info!("[Discovery] Found HiFi Broadcaster via UDP Sniffing at {}", found_ip);
             }
-        });
+        }
+    }
 
-    let result = found_ip.unwrap_or_default();
-    log::info!("[Discovery] Result: '{}'", result);
-    env.new_string(&result)
+    env.new_string(&found_ip)
         .unwrap_or_else(|_| env.new_string("").unwrap())
         .into_raw()
 }
@@ -744,6 +826,21 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamBitDept
     unsafe {
         let context = &*(handle as *const EngineContext);
         context.ring.stream_bit_depth.load(Ordering::Relaxed) as jint
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamSampleRateNative(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    if handle == 0 {
+        return 48000;
+    }
+    unsafe {
+        let context = &*(handle as *const EngineContext);
+        context.ring.stream_sample_rate.load(Ordering::Relaxed) as jint
     }
 }
 
@@ -766,15 +863,15 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKey
                     }
                 }
                 if valid {
-                    if let Ok(mut guard) = context.e2ee_key.write() {
-                        *guard = Some(b);
-                        log::info!("E2EE Key applied natively.");
+                    if let Ok(mut guard) = context.e2ee_cipher.write() {
+                        *guard = Some(ChaCha20Poly1305::new(Key::from_slice(&b)));
+                        log::info!("E2EE Key & Cipher applied natively.");
                     }
                 }
             } else if hex.is_empty() {
-                if let Ok(mut guard) = context.e2ee_key.write() {
+                if let Ok(mut guard) = context.e2ee_cipher.write() {
                     *guard = None;
-                    log::info!("E2EE Key cleared.");
+                    log::info!("E2EE Key & Cipher cleared.");
                 }
             }
         }
@@ -783,3 +880,59 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKey
 
 
 
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_rebuildAudioStreamNative(
+    _env: JNIEnv, _class: JClass, handle: jlong, new_sample_rate: jint,
+) {
+    if handle == 0 { return; }
+    unsafe {
+        let context = &mut *(handle as *mut EngineContext);
+        
+        if let Some(mut stream) = context.stream.take() {
+            let _ = stream.request_stop();
+            let _ = stream.close();
+        }
+
+        let sr = if new_sample_rate <= 0 { 0 } else { new_sample_rate };
+        log::info!("Rebuilding Oboe AudioStream with sample rate: {} Hz", sr);
+
+        let callback = MyAudioCallback {
+            ring: Arc::clone(&context.ring),
+            dsp: DspEngine::new(sr as f64),
+            asrc: hifi_core::asrc::AsrcPllEngine::new(sr as f32),
+            pending_params: Arc::clone(&context.pending_params),
+            visualizer_data: Arc::clone(&context.visualizer_data),
+            current_chunk: None,
+            last_sample: (0.0, 0.0),
+        };
+
+        let mut builder = AudioStreamBuilder::default()
+               .set_audio_api(oboe::AudioApi::AAudio)
+               .set_performance_mode(PerformanceMode::LowLatency)
+               .set_sharing_mode(SharingMode::Exclusive)
+               .set_format::<f32>()
+               .set_channel_count::<Stereo>()
+               .set_usage(oboe::Usage::Media)
+               .set_content_type(oboe::ContentType::Music);
+               
+        if sr > 0 {
+            builder = builder.set_sample_rate(sr);
+        }
+
+        match builder.set_callback(callback).open_stream() {
+            Ok(mut new_stream) => {
+                let burst = new_stream.get_frames_per_burst();
+                if burst > 0 {
+                    let target = burst * 1;
+                    let _ = new_stream.set_buffer_size_in_frames(target);
+                }
+                let _ = new_stream.start();
+                context.stream = Some(new_stream);
+            }
+            Err(e) => {
+                log::error!("Failed to rebuild Oboe stream: {:?}", e);
+            }
+        }
+    }
+}

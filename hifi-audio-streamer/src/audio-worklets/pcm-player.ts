@@ -33,6 +33,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         // DLL Tracking State
         this.smoothedCount = this.TARGET_HEADROOM;
         this.framesSinceReport = 0;
+        this.framesSinceJitterUpdate = 0;
 
         // Pre-allocated scratch buffers to avoid GC pressure in audio hot path
         this._prefixScratch = new Uint8Array(4);
@@ -95,6 +96,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         } else if (data.type === 'set-profile' || data.command === 'set-profile') {
             this.profile = data.profile;
             const rates = {
+                'audiophile': 48,    // 1ms (Mastering Tier - Zero Jitter)
                 'studio': 240,       // 5ms
                 'low_latency': 960,  // 20ms
                 'standard': 2400,    // 50ms
@@ -171,7 +173,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             // Note: Wasm's passArray8ToWasm0 copies the data anyway, so we just
             // need a contiguous slice. Use subarray to avoid new allocation.
             const payloadOffset = (readTail + 4) % ringCapacity;
-            let dest: Uint8Array;
+            let dest;
             if (payloadOffset + len <= ringCapacity) {
                 // Zero-copy fast path: slice directly from ring buffer
                 dest = this.sharedPayload.subarray(payloadOffset, payloadOffset + len);
@@ -209,20 +211,70 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         if (this.useWasm && this.fatKernel && this.outViewL && this.outViewR) {
             const buffered = this.fatKernel.get_buffered_samples();
             
+            // NetEQ: Adaptive Jitter Buffer Tracker
+            if (!this.jitterStats) {
+                this.jitterStats = { 
+                    history: new Float32Array(300),
+                    idx: 0,
+                    count: 0
+                };
+            }
+            this.jitterStats.history[this.jitterStats.idx] = buffered;
+            this.jitterStats.idx = (this.jitterStats.idx + 1) % 300;
+            if (this.jitterStats.count < 300) this.jitterStats.count++;
+            
+            this.framesSinceJitterUpdate++;
+            
+            // Recompute jitter variance every 60 callbacks (~150ms-200ms)
+            if (this.framesSinceJitterUpdate >= 60 && this.jitterStats.count > 50) {
+                this.framesSinceJitterUpdate = 0;
+                let jMin = this.jitterStats.history[0];
+                let jMax = this.jitterStats.history[0];
+                for (let i = 1; i < this.jitterStats.count; i++) {
+                    const val = this.jitterStats.history[i];
+                    if (val < jMin) jMin = val;
+                    if (val > jMax) jMax = val;
+                }
+                const jitterVariance = jMax - jMin;
+                
+                // Adaptive target headroom (NetEQ)
+                // Base target + 1.25x the measured jitter variance, bounded by profile limits
+                let baseTarget = (this.profile === 'audiophile') ? (48 * this.scale) : ((this.profile === 'studio') ? (240 * this.scale) : (1440 * this.scale));
+                let maxTarget = baseTarget * 4;
+                
+                let dynamicTarget = baseTarget + (jitterVariance * 1.25);
+                dynamicTarget = Math.max(baseTarget, Math.min(dynamicTarget, maxTarget));
+                
+                // Smoothly adapt the TARGET_HEADROOM to prevent ASRC shock (except in audiophile mode)
+                if (this.profile === 'audiophile') {
+                    this.TARGET_HEADROOM = baseTarget; // Strict 1ms target, no drift adaptation
+                } else {
+                    this.TARGET_HEADROOM = (this.TARGET_HEADROOM * 0.95) + (dynamicTarget * 0.05);
+                }
+            }
+            
             // EWMA: alpha=0.012 — slow enough to ignore UDP burst spikes (~83 callbacks
-            // to settle), fast enough to track genuine drift. Too-fast alpha (0.05) caused
-            // the PLL to overshoot on burst arrival, creating audible read discontinuities.
-            this.smoothedCount = 0.988 * this.smoothedCount + 0.012 * buffered;
+            // to settle), fast enough to track genuine drift. For low_latency/studio,
+            // we use a faster alpha (0.05) to track jitter aggressively.
+            let alpha = (this.profile === 'audiophile') ? 1.0 : ((this.profile === 'studio' || this.profile === 'low_latency') ? 0.05 : 0.012);
+            this.smoothedCount = (1.0 - alpha) * this.smoothedCount + alpha * buffered;
             
             let ratio = 1.0; // Pll ratio
-            const isStudio = this.profile === 'studio';
+            const isStudio = this.profile === 'studio' || this.profile === 'audiophile';
             
             // Execute DSP + ASRC + Playback Pull
             this.fatKernel.read_audio_block(frameCount, this.smoothedCount, this.TARGET_HEADROOM, ratio, isStudio);
             
-            outL.set(this.outViewL.subarray(0, frameCount));
+            // Direct register index copy eliminates 3,000 Float32Array view allocations per second
             if (hasStereoOutput) {
-                outR.set(this.outViewR.subarray(0, frameCount));
+                for (let i = 0; i < frameCount; i++) {
+                    outL[i] = this.outViewL[i];
+                    outR[i] = this.outViewR[i];
+                }
+            } else {
+                for (let i = 0; i < frameCount; i++) {
+                    outL[i] = this.outViewL[i];
+                }
             }
             
             this.framesSinceReport += frameCount;

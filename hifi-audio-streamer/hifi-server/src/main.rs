@@ -1,4 +1,4 @@
-﻿mod config;
+mod config;
 mod http;
 mod qos;
 mod relay;
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         receivers: Arc::new(RwLock::new(HashMap::new())),
         rooms: Arc::new(RwLock::new(HashMap::new())),
         udp_socket,
-        native_listeners: Arc::new(RwLock::new(HashMap::new())),
+        native_listeners: Arc::new(dashmap::DashMap::new()),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
         prometheus_handle,
     };
@@ -62,6 +62,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_wt = state.clone();
     tokio::spawn(async move {
         start_webtransport_server(state_wt).await;
+    });
+
+    // Spawn mDNS LAN Zero-Configuration Discovery Daemon
+    tokio::task::spawn_blocking(|| {
+        if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
+            let mut properties = std::collections::HashMap::new();
+            properties.insert("version".to_string(), "9.0.0".to_string());
+            properties.insert("name".to_string(), "HiFi Audio Streamer Studio".to_string());
+            properties.insert("http_port".to_string(), "3000".to_string());
+            properties.insert("udp_port".to_string(), "41234".to_string());
+
+            if let Ok(service_tcp) = mdns_sd::ServiceInfo::new(
+                "_hifistreamer._tcp.local.",
+                "HiFi-Audio-Server",
+                "hifiserver.local.",
+                "",
+                3000,
+                Some(properties.clone()),
+            ) {
+                let _ = mdns.register(service_tcp);
+            }
+
+            if let Ok(service_udp) = mdns_sd::ServiceInfo::new(
+                "_hifi-streamer._udp.local.",
+                "HiFi-Audio-Server-UDP",
+                "hifiserver.local.",
+                "",
+                41234,
+                Some(properties),
+            ) {
+                let _ = mdns.register(service_udp);
+            }
+
+            info!("✔ mDNS LAN ZeroConf discovery active (_hifistreamer._tcp & _hifi-streamer._udp)");
+            Box::leak(Box::new(mdns));
+        }
     });
 
     // Spawn a background task to listen for UDP HIFI_PING from Android clients.
@@ -95,10 +131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match udp_clone.recv_from(&mut buf) {
                     Ok((size, src)) => {
                         if size >= 9 && &buf[0..9] == b"HIFI_PING" {
-                            let mut l = listeners_clone.blocking_write();
-                            l.insert(src, std::time::Instant::now());
+                            listeners_clone.insert(src, std::time::Instant::now());
                             if last_cleanup.elapsed().as_secs() > 60 {
-                                l.retain(|_, time| time.elapsed().as_secs() < 60);
+                                listeners_clone.retain(|_, time| time.elapsed().as_secs() < 60);
                                 last_cleanup = std::time::Instant::now();
                             }
                         } else if size >= 16 {
@@ -106,18 +141,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Forward via Multicast
                             let _ = udp_send_clone.send_to(&buf[..size], MULTICAST_ADDR);
                             
-                            // Forward to known Unicast listeners
-                            let targets: Vec<std::net::SocketAddr> = {
-                                let l = listeners_clone.blocking_read();
-                                l.iter()
-                                    .filter(|(_, time)| time.elapsed().as_secs() < 60)
-                                    .map(|(addr, _)| *addr)
-                                    .collect()
-                            };
-                            
-                            for target in targets {
-                                // Do not echo back to the desktop streamer itself
-                                if target.ip() != src.ip() || target.port() != src.port() {
+                            // Forward to known Unicast listeners lock-free without heap allocation
+                            for entry in listeners_clone.iter() {
+                                let target = *entry.key();
+                                if entry.value().elapsed().as_secs() < 60 && (target.ip() != src.ip() || target.port() != src.port()) {
                                     let _ = udp_send_clone.send_to(&buf[..size], target);
                                 }
                             }

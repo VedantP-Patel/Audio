@@ -143,14 +143,27 @@ impl AsrcPllEngine {
             let phase_index = ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
             let table_offset = phase_index * ASRC_TAPS;
 
-            let mut sum_l = 0.0f32;
-            let mut sum_r = 0.0f32;
-            for t in 0..ASRC_TAPS {
-                let hist_idx = self.history_pos + t;
-                let coeff = self.poly_table[table_offset + t];
-                sum_l += self.history_l[hist_idx] * coeff;
-                sum_r += self.history_r[hist_idx] * coeff;
-            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (sum_l, sum_r) = unsafe {
+                crate::simd_ops::simd_asrc_dot_product(
+                    &self.history_l[self.history_pos..self.history_pos + ASRC_TAPS],
+                    &self.history_r[self.history_pos..self.history_pos + ASRC_TAPS],
+                    &self.poly_table[table_offset..table_offset + ASRC_TAPS],
+                )
+            };
+
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (sum_l, sum_r) = {
+                let mut sl = 0.0f32;
+                let mut sr = 0.0f32;
+                for t in 0..ASRC_TAPS {
+                    let hist_idx = self.history_pos + t;
+                    let coeff = self.poly_table[table_offset + t];
+                    sl += self.history_l[hist_idx] * coeff;
+                    sr += self.history_r[hist_idx] * coeff;
+                }
+                (sl, sr)
+            };
 
             out_l[out_idx] = sum_l;
             out_r[out_idx] = sum_r;

@@ -47,6 +47,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
         this.idxByteLen = 3;
         
         this.lastWakeTime = 0;
+        this._prefixScratch = new Uint8Array(4);
+        this._prefixView = new DataView(this._prefixScratch.buffer);
 
         // SQ: The spectral denoiser is a noise gate meant ONLY for microphone capture.
         // It must NEVER run on the lossless music/system-audio path — below its threshold it
@@ -63,8 +65,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     // Using BUFFER_SIZE fell back to || 65536 and created a 2MB ring for
                     // a batch-capture worklet that only needs BATCH_SIZE frames.
                     this.dspKernel = new DspKernel(this.BATCH_SIZE);
-                    this.dspLoudness = new EbuR128LoudnessMeter();
-                    this.dspDenoiser = new SpectralDenoiser();
+                    // Loudness and Denoiser are now evaluated natively in DspKernel to avoid Wasm boundary thrashing.
                     this.dspMemory = wasm.memory;
                     this.bufferL = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_l_ptr(), this.BATCH_SIZE);
                     this.bufferR = new Float32Array(this.dspMemory.buffer, this.dspKernel.get_ring_r_ptr(), this.BATCH_SIZE);
@@ -195,7 +196,7 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                         if (this.bufferIndex >= this.BATCH_SIZE) {
                             if (this.useDspKernel) {
                                 this.dspKernel.set_write_idx(0);
-                                this.dspKernel.process_batch_capture(this.BATCH_SIZE, true);
+                                this.dspKernel.process_batch_capture(this.BATCH_SIZE, true, this.denoiseEnabled);
                             }
                             this.flushBuffer();
                             this.bufferIndex = 0;
@@ -228,20 +229,13 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 for (let i = 0; i < frameCount; i++) {
                     let sL = leftChannel[i];
                     let sR = rightChannel[i];
-                    // Denoiser is a noise gate/expander meant ONLY for microphone capture. Running it
-                    // on the music path crushes reverb tails and low-level detail below ~-66 dBFS, which
-                    // destroys the "black background" on lossless audio. Default OFF; opt-in via mic mode.
-                    if (this.denoiseEnabled && this.dspDenoiser) {
-                        sL = this.dspDenoiser.process_channel(0, sL);
-                        sR = this.dspDenoiser.process_channel(1, sR);
-                    }
-                    if (this.dspLoudness) this.dspLoudness.process_sample(sL, sR);
+                    
                     this.bufferL[this.bufferIndex] = sL;
                     this.bufferR[this.bufferIndex] = sR;
                     this.bufferIndex++;
                     if (this.bufferIndex >= this.BATCH_SIZE) {
                         this.dspKernel.set_write_idx(0);
-                        this.dspKernel.process_batch_capture(this.BATCH_SIZE, true);
+                        this.dspKernel.process_batch_capture(this.BATCH_SIZE, true, this.denoiseEnabled);
                         this.flushBuffer();
                         this.bufferIndex = 0;
                     }
@@ -278,36 +272,49 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
 
         const headerLen = 16; // 8-byte base header + 8-byte 64-bit microsecond PTP origin timestamp
         const totalBytes = headerLen + payloadBytes + (hasPrev1 ? payloadBytes : 0) + (hasPrev2 ? payloadBytes : 0);
-        const packetBuffer = new ArrayBuffer(totalBytes);
-        const headerView = new Uint8Array(packetBuffer, 0, 8);
+        
+        if (!this._packetScratchBuffer || this._packetScratchBuffer.byteLength < totalBytes) {
+            this._packetScratchBuffer = new ArrayBuffer(Math.max(4096, totalBytes));
+            this._packetScratchView = new Uint8Array(this._packetScratchBuffer);
+            this._packetScratchF64 = new Float64Array(this._packetScratchBuffer);
+            this._packetScratchF32 = new Float32Array(this._packetScratchBuffer);
+            this._packetScratchI16 = new Int16Array(this._packetScratchBuffer);
+            this._packetScratchDV = new DataView(this._packetScratchBuffer);
+        }
+        
+        const packetBuffer = this._packetScratchBuffer;
+        const headerView = this._packetScratchView.subarray(0, 8);
 
         this.writeHeader(headerView, tag | (hasPrev1 ? 0x80 : 0) | (hasPrev2 ? 0x40 : 0) | 0x20);
 
-        const timeView = new Float64Array(packetBuffer, 8, 1);
+        const timeView = this._packetScratchF64;
         // FIX(H5): Only embed a PTP origin timestamp when performance.timeOrigin is
         // available. Without it, adding 0 gives a timestamp relative to AudioContext
         // start (not wall clock), which makes receiver-side transit calculation produce
         // wildly wrong values (e.g. 1753000000ms − 15000ms = incorrect).
         if (typeof performance !== 'undefined' && performance.timeOrigin) {
-            timeView[0] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + performance.timeOrigin;
+            timeView[1] = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + performance.timeOrigin;
         } else {
-            timeView[0] = 0; // 0 signals 'no PTP timestamp'; receiver skips transit calc
+            timeView[1] = 0; // 0 signals 'no PTP timestamp'; receiver skips transit calc
         }
 
         // Write primary payload starting at byte 16
         writePayloadCallback(packetBuffer, 16);
 
-        const primaryView = new Uint8Array(packetBuffer, 16, payloadBytes);
+        const scratch = this._packetScratchView;
+        const primaryOffset = 16;
         if (hasPrev1) {
-            const parityView1 = new Uint8Array(packetBuffer, 16 + payloadBytes, payloadBytes);
+            const parityOffset = primaryOffset + payloadBytes;
+            const prev1 = this.prevRawPayload1;
             for (let i = 0; i < payloadBytes; i++) {
-                parityView1[i] = primaryView[i] ^ this.prevRawPayload1[i];
+                scratch[parityOffset + i] = scratch[primaryOffset + i] ^ prev1[i];
             }
         }
         if (hasPrev2) {
-            const parityView2 = new Uint8Array(packetBuffer, 16 + (hasPrev1 ? payloadBytes : 0) + payloadBytes, payloadBytes);
+            const parityOffset = primaryOffset + (hasPrev1 ? payloadBytes : 0) + payloadBytes;
+            const prev2 = this.prevRawPayload2;
             for (let i = 0; i < payloadBytes; i++) {
-                parityView2[i] = primaryView[i] ^ this.prevRawPayload2[i];
+                scratch[parityOffset + i] = scratch[primaryOffset + i] ^ prev2[i];
             }
         }
 
@@ -322,15 +329,16 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             if (!this.prevRawPayload1 || this.prevRawPayload1.byteLength !== payloadBytes) {
                 this.prevRawPayload1 = new Uint8Array(payloadBytes);
             }
-            this.prevRawPayload1.set(primaryView);
+            for (let i = 0; i < payloadBytes; i++) {
+                this.prevRawPayload1[i] = scratch[primaryOffset + i];
+            }
         } else {
             this.prevRawPayload1 = null;
             this.prevRawPayload2 = null;
         }
 
         // Apply E2EE Encryption if active
-        let finalPacketBytes = new Uint8Array(packetBuffer);
-        let finalPacketBuffer = packetBuffer;
+        let finalPacketBytes = this._packetScratchView.subarray(0, totalBytes);
         if (this.crypto) {
             const encrypted = this.crypto.encrypt_frame(finalPacketBytes);
             if (encrypted) {
@@ -339,7 +347,6 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 } else {
                     finalPacketBytes = encrypted;
                 }
-                finalPacketBuffer = finalPacketBytes.buffer;
             }
         }
 
@@ -352,8 +359,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             const readTail = Atomics.load(this.sharedPointers, this.idxReadTail);
             const freeSpace = ringCapacity - ((writeHead - readTail) >>> 0);
             if (len + 4 <= freeSpace) {
-                const prefixBytes = new Uint8Array(4);
-                new DataView(prefixBytes.buffer).setUint32(0, len, true);
+                this._prefixView.setUint32(0, len, true);
+                const prefixBytes = this._prefixScratch;
                 
                 const offset = writeHead % ringCapacity;
                 if (offset + 4 <= ringCapacity) {
@@ -374,13 +381,18 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 }
                 Atomics.store(this.sharedPointers, this.idxWriteHead, writeHead + len + 4);
                 Atomics.notify(this.sharedPointers, this.idxWriteHead, 1);
+                
+                // Immediate wake dispatch for low-latency profiles is handled by Atomics.
+                // We throttle the postMessage fallback to a robust 60Hz.
                 if (currentTime - this.lastWakeTime >= 0.016) {
-                    this.port.postMessage({ type: 'WAKE' }); // Throttle wake to ~60Hz to prevent IPC saturation
+                    this.port.postMessage({ type: 'WAKE' });
                     this.lastWakeTime = currentTime;
                 }
             }
         } else {
-            this.port.postMessage(finalPacketBuffer, [finalPacketBuffer]);
+            // Must copy to avoid neutering our reusable scratch buffer
+            const transferCopy = finalPacketBytes.slice().buffer;
+            this.port.postMessage(transferCopy, [transferCopy]);
         }
     }
 
@@ -389,19 +401,20 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             // IEEE 754 64-Bit Double Precision Float
             const payloadBytes = this.BATCH_SIZE * 2 * 8;
             this.sendAudioPacket(3, payloadBytes, (packetBuffer, headerSize) => {
-                const float64View = new Float64Array(packetBuffer, headerSize);
+                const f64 = this._packetScratchF64;
+                const offset = headerSize / 8;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    float64View[i * 2] = this.bufferL[i];
-                    float64View[i * 2 + 1] = this.bufferR[i];
+                    f64[offset + i * 2] = this.bufferL[i];
+                    f64[offset + i * 2 + 1] = this.bufferR[i];
                 }
             });
         } else if (this.mode === 'int24') {
             // 24-Bit Studio PCM with SQ2: TPDF Dithering & SQ3: 2nd-Order Psychoacoustic Noise Shaping
             const payloadBytes = this.BATCH_SIZE * 2 * 3;
             this.sendAudioPacket(4, payloadBytes, (packetBuffer, headerSize) => {
-                const payloadView = new Uint8Array(packetBuffer, headerSize);
+                const payloadView = this._packetScratchView;
                 const ditherScale = 1.0 / 8388608.0;
-                let byteOffset = 0;
+                let byteOffset = headerSize;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
                     const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
                     const tpdfR = (this.nextLCG() - this.nextLCG()) * ditherScale;
@@ -440,18 +453,19 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             // IEEE 754 32-Bit Float — Native Bit-Perfect
             const payloadBytes = this.BATCH_SIZE * 2 * 4;
             this.sendAudioPacket(1, payloadBytes, (packetBuffer, headerSize) => {
-                const float32View = new Float32Array(packetBuffer, headerSize);
+                const f32 = this._packetScratchF32;
+                const offset = headerSize / 4;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
-                    float32View[i * 2] = this.bufferL[i];
-                    float32View[i * 2 + 1] = this.bufferR[i];
+                    f32[offset + i * 2] = this.bufferL[i];
+                    f32[offset + i * 2 + 1] = this.bufferR[i];
                 }
             });
         } else if (this.mode === 'hybrid') {
             // v4.0.0 Phase 2: Split-Layer Perceptual Base + Differential PCM Residual Hybrid Encoding
             const payloadBytes = this.BATCH_SIZE * 2 * 3;
             this.sendAudioPacket(5, payloadBytes, (packetBuffer, headerSize) => {
-                const payloadView = new Uint8Array(packetBuffer, headerSize);
-                const dv = new DataView(packetBuffer);
+                const payloadView = this._packetScratchView;
+                const dv = this._packetScratchDV;
                 let resPtr = headerSize + this.BATCH_SIZE * 2;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
                     const baseL_int = Math.max(-128, Math.min(127, Math.round(this.bufferL[i] * 127)));
@@ -459,8 +473,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     const baseL_float = baseL_int / 127.0;
                     const baseR_float = baseR_int / 127.0;
 
-                    payloadView[i * 2] = (baseL_int + 128) & 0xFF;
-                    payloadView[i * 2 + 1] = (baseR_int + 128) & 0xFF;
+                    payloadView[headerSize + i * 2] = (baseL_int + 128) & 0xFF;
+                    payloadView[headerSize + i * 2 + 1] = (baseR_int + 128) & 0xFF;
 
                     const diffL = Math.max(-1.0, Math.min(1.0, this.bufferL[i] - baseL_float));
                     const diffR = Math.max(-1.0, Math.min(1.0, this.bufferR[i] - baseR_float));
@@ -472,7 +486,8 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
             // 16-Bit PCM with SQ2: True TPDF Dithering & SQ3: 2nd-Order E-Weighted Noise Shaping
             const payloadBytes = this.BATCH_SIZE * 2 * 2;
             this.sendAudioPacket(0, payloadBytes, (packetBuffer, headerSize) => {
-                const int16View = new Int16Array(packetBuffer, headerSize);
+                const i16 = this._packetScratchI16;
+                const offset = headerSize / 2;
                 const ditherScale = 1.0 / 32768.0;
                 for (let i = 0; i < this.BATCH_SIZE; i++) {
                     const tpdfL = (this.nextLCG() - this.nextLCG()) * ditherScale;
@@ -483,14 +498,14 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                     const intL = Math.max(-32768, Math.min(32767, Math.round(sL * 32767.5 - 0.5)));
                     this.errorL_4 = this.errorL_3; this.errorL_3 = this.errorL_2; this.errorL_2 = this.errorL_1;
                     this.errorL_1 = Math.max(-0.18, Math.min(0.18, this.bufferL[i] - (intL / 32767.5)));
-                    int16View[i * 2] = intL;
+                    i16[offset + i * 2] = intL;
 
                     let shapeR = this.errorR_1 * 2.033 - this.errorR_2 * 2.165 + this.errorR_3 * 1.959 - this.errorR_4 * 0.827;
                     let sR = Math.max(-1, Math.min(1, this.bufferR[i] + shapeR + tpdfR));
                     const intR = Math.max(-32768, Math.min(32767, Math.round(sR * 32767.5 - 0.5)));
                     this.errorR_4 = this.errorR_3; this.errorR_3 = this.errorR_2; this.errorR_2 = this.errorR_1;
                     this.errorR_1 = Math.max(-0.18, Math.min(0.18, this.bufferR[i] - (intR / 32767.5)));
-                    int16View[i * 2 + 1] = intR;
+                    i16[offset + i * 2 + 1] = intR;
                 }
             });
         }

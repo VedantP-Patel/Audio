@@ -2,8 +2,11 @@
 // Dedicated Web Worker for OffscreenCanvas Visualizer & FFT Rendering (Phase 1 / Q3 2026)
 // Isolates heavy 2D/WebGL canvas operations from the audio processing and UI main threads.
 
-try { importScripts('./webgpu-waterfall.js'); } catch(e) { console.warn("Failed to load webgpu-waterfall.js", e); }
-try { importScripts('./webgl-waterfall.js'); } catch(e) { console.warn("Failed to load webgl-waterfall.js", e); }
+// Phase 1 (Q3 2026): uncomment when files are created
+// const wgpuUrl = './webgpu-waterfall.js';
+// const wglUrl = './webgl-waterfall.js';
+// try { import(/* @vite-ignore */ wgpuUrl).catch(()=>{}); } catch(e) {}
+// try { import(/* @vite-ignore */ wglUrl).catch(()=>{}); } catch(e) {}
 let webGpu = null;
 let webGl = null;
 let useWebGPU = false;
@@ -25,8 +28,9 @@ let vizMode = 'bars';
 let phaseCorrelation = 1.0;
 let lufsIntegrated = -24.0;
 let waterfallHistory = [];
-const MAX_WATERFALL_ROWS = 75;
-let timelineHistory = [];
+let timelineHistory = new Array(300);
+let timelineCount = 0;
+let timelineHead = 0;
 const MAX_TIMELINE_POINTS = 300;
 let animId = null;
 
@@ -97,13 +101,14 @@ self.onmessage = function(e) {
         if (typeof data.lufsIntegrated !== 'undefined') lufsIntegrated = data.lufsIntegrated;
         
         if (typeof data.bufferMs !== 'undefined') {
-            timelineHistory.push({
+            timelineHistory[timelineHead] = {
                 bufferMs: data.bufferMs,
                 targetMs: data.targetMs || data.bufferMs,
                 pqs: typeof data.pqs !== 'undefined' ? data.pqs : 1.0,
                 tier: data.tier || 1
-            });
-            if (timelineHistory.length > MAX_TIMELINE_POINTS) timelineHistory.shift();
+            };
+            timelineHead = (timelineHead + 1) % MAX_TIMELINE_POINTS;
+            if (timelineCount < MAX_TIMELINE_POINTS) timelineCount++;
         }
 
         if (!isHidden && !animId && ctx) {
@@ -295,14 +300,21 @@ function renderFrame() {
         }
         ctx.globalAlpha = 1.0;
     } else if (vizMode === 'timeline') {
-        if (timelineHistory.length >= 2) {
+        if (timelineCount >= 2) {
             const ptW = w / MAX_TIMELINE_POINTS;
-            const maxBuffer = Math.max(50, ...timelineHistory.map(d => d.bufferMs * 1.5));
+            let maxBuffer = 50;
+            for (let i = 0; i < timelineCount; i++) {
+                const item = timelineCount < MAX_TIMELINE_POINTS ? timelineHistory[i] : timelineHistory[(timelineHead + i) % MAX_TIMELINE_POINTS];
+                if (item && item.bufferMs * 1.5 > maxBuffer) maxBuffer = item.bufferMs * 1.5;
+            }
             
+            const lastIdx = timelineCount < MAX_TIMELINE_POINTS ? timelineCount - 1 : (timelineHead - 1 + MAX_TIMELINE_POINTS) % MAX_TIMELINE_POINTS;
+            const lastItem = timelineHistory[lastIdx];
+            const lastTarget = lastItem ? lastItem.targetMs : 20;
+
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
             ctx.setLineDash([5, 5]);
             ctx.beginPath();
-            const lastTarget = timelineHistory[timelineHistory.length - 1].targetMs;
             const targetY = h - (lastTarget / maxBuffer) * h;
             ctx.moveTo(0, targetY);
             ctx.lineTo(w, targetY);
@@ -312,9 +324,10 @@ function renderFrame() {
             ctx.strokeStyle = colors.primary;
             ctx.lineWidth = 2;
             ctx.beginPath();
-            for (let i = 0; i < timelineHistory.length; i++) {
-                const x = w - (timelineHistory.length - i) * ptW;
-                const y = h - (timelineHistory.length > 0 ? (timelineHistory[i].bufferMs / maxBuffer) * h : 0);
+            for (let i = 0; i < timelineCount; i++) {
+                const item = timelineCount < MAX_TIMELINE_POINTS ? timelineHistory[i] : timelineHistory[(timelineHead + i) % MAX_TIMELINE_POINTS];
+                const x = w - (timelineCount - i) * ptW;
+                const y = h - ((item ? item.bufferMs : 0) / maxBuffer) * h;
                 if (i === 0) ctx.moveTo(x, y);
                 else ctx.lineTo(x, y);
             }
@@ -323,10 +336,11 @@ function renderFrame() {
             ctx.fillStyle = colors.secondary;
             ctx.globalAlpha = 0.2;
             ctx.beginPath();
-            ctx.moveTo(w - timelineHistory.length * ptW, h);
-            for (let i = 0; i < timelineHistory.length; i++) {
-                const x = w - (timelineHistory.length - i) * ptW;
-                const pqs = timelineHistory[i].pqs;
+            ctx.moveTo(w - timelineCount * ptW, h);
+            for (let i = 0; i < timelineCount; i++) {
+                const item = timelineCount < MAX_TIMELINE_POINTS ? timelineHistory[i] : timelineHistory[(timelineHead + i) % MAX_TIMELINE_POINTS];
+                const x = w - (timelineCount - i) * ptW;
+                const pqs = item ? item.pqs : 1.0;
                 const y = h - pqs * h;
                 ctx.lineTo(x, y);
             }
@@ -338,7 +352,7 @@ function renderFrame() {
             ctx.font = '10px Inter';
             ctx.textAlign = 'right';
             ctx.fillText(`Target: ${lastTarget.toFixed(1)}ms`, w - 10, targetY - 5);
-            const lastPqs = timelineHistory[timelineHistory.length - 1].pqs;
+            const lastPqs = lastItem ? lastItem.pqs : 1.0;
             ctx.fillStyle = colors.secondary;
             ctx.fillText(`PQS: ${(lastPqs*100).toFixed(0)}%`, w - 10, h - lastPqs*h - 5);
         }

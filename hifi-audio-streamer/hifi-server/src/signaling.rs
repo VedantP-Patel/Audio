@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use dashmap::DashMap;
 use std::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
@@ -26,7 +27,7 @@ pub struct AppState {
     pub receivers: Arc<RwLock<HashMap<String, ReceiverInfo>>>, // client_id -> ReceiverInfo
     pub rooms: Arc<RwLock<HashMap<String, RoomInfo>>>,       // pin -> RoomInfo
     pub udp_socket: Option<Arc<UdpSocket>>,
-    pub native_listeners: Arc<RwLock<HashMap<std::net::SocketAddr, std::time::Instant>>>,
+    pub native_listeners: Arc<DashMap<std::net::SocketAddr, std::time::Instant>>,
     pub ip_rate_limiter: Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
     pub prometheus_handle: metrics_exporter_prometheus::PrometheusHandle,
 }
@@ -325,22 +326,13 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             continue;
                         }
 
-                        // OPT-2: Lock-free snapshot using RwLock read guards (concurrent read-sharing).
-                        let (udp_opt, native_targets) = {
-                            let listeners_guard = state.native_listeners.read().await;
-                            let targets: Vec<std::net::SocketAddr> = listeners_guard
-                                .iter()
-                                .filter(|(_, t)| t.elapsed().as_secs() < 60)
-                                .map(|(addr, _)| *addr)
-                                .collect();
-                            (state.udp_socket.clone(), targets)
-                        };
-
-                        if let Some(udp) = &udp_opt {
+                        if let Some(udp) = &state.udp_socket {
                             let _ = udp.send_to(&bin, MULTICAST_ADDR);
                             
-                            for addr in &native_targets {
-                                let _ = udp.send_to(&bin, addr);
+                            for entry in state.native_listeners.iter() {
+                                if entry.value().elapsed().as_secs() < 60 {
+                                    let _ = udp.send_to(&bin, *entry.key());
+                                }
                             }
                         }
 
@@ -1129,7 +1121,7 @@ mod tests {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             receivers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             rooms: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            native_listeners: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            native_listeners: Arc::new(dashmap::DashMap::new()),
             udp_socket: None,
             ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(10).unwrap()).allow_burst(std::num::NonZeroU32::new(20).unwrap()))),
         };

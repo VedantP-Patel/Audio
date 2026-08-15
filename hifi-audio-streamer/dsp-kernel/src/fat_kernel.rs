@@ -318,26 +318,50 @@ impl FatKernel {
     }
     
     fn decode_payload_to_dsp(&mut self, format_tag: u8, payload: &[u8]) {
+        const INV_32768: f32 = 1.0 / 32768.0;
+        const INV_8388608: f32 = 1.0 / 8388608.0;
+
         // Decode PCM and push to `self.dsp`
         // 1 = 32-bit Float, 4 = 24-bit PCM, else 16-bit PCM
         if format_tag == 1 {
             let frames = payload.len() / 8;
-            for i in 0..frames {
-                let l_bits = u32::from_le_bytes([payload[i*8], payload[i*8+1], payload[i*8+2], payload[i*8+3]]);
-                let r_bits = u32::from_le_bytes([payload[i*8+4], payload[i*8+5], payload[i*8+6], payload[i*8+7]]);
-                let l = f32::from_bits(l_bits);
-                let r = f32::from_bits(r_bits);
-                self.dsp.push_stereo(l, r);
+            let ptr = payload.as_ptr();
+            let is_aligned = (ptr as usize) % core::mem::align_of::<f32>() == 0;
+            if is_aligned {
+                let float_slice = unsafe { core::slice::from_raw_parts(ptr as *const f32, frames * 2) };
+                self.dsp.push_stereo_interleaved_slice(float_slice);
+            } else {
+                for i in 0..frames {
+                    let l_bits = u32::from_le_bytes([payload[i*8], payload[i*8+1], payload[i*8+2], payload[i*8+3]]);
+                    let r_bits = u32::from_le_bytes([payload[i*8+4], payload[i*8+5], payload[i*8+6], payload[i*8+7]]);
+                    self.dsp.push_stereo(f32::from_bits(l_bits), f32::from_bits(r_bits));
+                }
             }
-        } else if format_tag == 4 || format_tag == 5 {
+        } else if format_tag == 4 {
             let frames = payload.len() / 6;
             for i in 0..frames {
                 let l_raw = (payload[i*6] as i32) | ((payload[i*6+1] as i32) << 8) | ((payload[i*6+2] as i32) << 16);
                 let l_int = if (l_raw & 0x800000) != 0 { l_raw | !0xFFFFFF } else { l_raw };
                 let r_raw = (payload[i*6+3] as i32) | ((payload[i*6+4] as i32) << 8) | ((payload[i*6+5] as i32) << 16);
                 let r_int = if (r_raw & 0x800000) != 0 { r_raw | !0xFFFFFF } else { r_raw };
-                let l = (l_int as f32) / 8388608.0;
-                let r = (r_int as f32) / 8388608.0;
+                let l = (l_int as f32) * INV_8388608;
+                let r = (r_int as f32) * INV_8388608;
+                self.dsp.push_stereo(l, r);
+            }
+        } else if format_tag == 5 {
+            // Hybrid Split-Layer format: 8-bit base followed by 16-bit residuals
+            let frames = payload.len() / 6;
+            let residuals_start = frames * 2;
+            for i in 0..frames {
+                let base_l = (payload[i*2] as i32) - 128;
+                let base_r = (payload[i*2+1] as i32) - 128;
+                
+                let res_idx = residuals_start + i * 4;
+                let res_l = i16::from_le_bytes([payload[res_idx], payload[res_idx+1]]);
+                let res_r = i16::from_le_bytes([payload[res_idx+2], payload[res_idx+3]]);
+                
+                let l = (base_l as f32) / 127.0 + (res_l as f32) * INV_32768;
+                let r = (base_r as f32) / 127.0 + (res_r as f32) * INV_32768;
                 self.dsp.push_stereo(l, r);
             }
         } else {
@@ -345,8 +369,8 @@ impl FatKernel {
             for i in 0..frames {
                 let l_int = i16::from_le_bytes([payload[i*4], payload[i*4+1]]);
                 let r_int = i16::from_le_bytes([payload[i*4+2], payload[i*4+3]]);
-                let l = (l_int as f32) / 32768.0;
-                let r = (r_int as f32) / 32768.0;
+                let l = (l_int as f32) * INV_32768;
+                let r = (r_int as f32) * INV_32768;
                 self.dsp.push_stereo(l, r);
             }
         }

@@ -148,17 +148,13 @@ pub async fn register_receiver_handler(
     let client_ip: std::net::IpAddr = client_ip_str.parse().unwrap_or_else(|_| addr.ip());
     let udp_addr = std::net::SocketAddr::new(client_ip, params.port);
     
-    {
-        let mut l = state.native_listeners.write().await;
-        // SEC-4: Cap size to 256 to prevent memory DoS
-        if l.len() >= 256 {
-            if let Some(oldest) = l.clone().into_iter().min_by_key(|(_, t)| *t) {
-                l.remove(&oldest.0);
-            }
+    if state.native_listeners.len() >= 256 {
+        if let Some(oldest) = state.native_listeners.iter().min_by_key(|entry| *entry.value()).map(|e| *e.key()) {
+            state.native_listeners.remove(&oldest);
         }
-        l.insert(udp_addr, std::time::Instant::now());
-        l.retain(|_, time| time.elapsed().as_secs() < 60);
     }
+    state.native_listeners.insert(udp_addr, std::time::Instant::now());
+    state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
     
     log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
     
@@ -215,14 +211,10 @@ pub async fn receivers_handler(
 }
 
 pub async fn listeners_handler(State(state): State<AppState>) -> impl IntoResponse {
+    state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
     let mut addrs = Vec::new();
-    {
-        let mut l = state.native_listeners.write().await;
-        // Purge dead listeners (older than 60s)
-        l.retain(|_, time| time.elapsed().as_secs() < 60);
-        for (addr, _) in l.iter() {
-            addrs.push(addr.to_string());
-        }
+    for entry in state.native_listeners.iter() {
+        addrs.push(entry.key().to_string());
     }
     axum::Json(serde_json::json!({
         "listeners": addrs

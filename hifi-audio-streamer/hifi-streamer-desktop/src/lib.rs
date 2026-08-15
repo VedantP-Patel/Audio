@@ -267,12 +267,150 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(1024);
                 let tx_clone = tx.clone();
                 
-                let stop_net = stop_flag.clone();
-                let normalized_target = build_receiver_tcp_candidates(&target_ip, 41234)
+
+
+                // Phase 1: PTP-Lite UDP Server removed.
+                // The receiver now uses a jitter buffer to handle timing and drift without external clock sync.
+
+                let format_str = format_str.clone();
+
+                let key_bytes_static = if let Some(hex) = key_hex.as_ref() {
+                    let mut b = [0u8; 32];
+                    if hex.len() == 64 {
+                        for i in 0..32 {
+                            if let Ok(v) = u8::from_str_radix(&hex[i*2..i*2+2], 16) {
+                                b[i] = v;
+                            }
+                        }
+                    }
+                    Some(b)
+                } else { None };
+
+                                let normalized_target = build_receiver_tcp_candidates(&target_ip, 41234)
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| format!("{}:41234", target_ip));
                 let target_addr: std::net::SocketAddr = normalized_target.parse().unwrap();
+
+                // ECDH Ephemeral Key Exchange
+                let mut ecdh_public_key = [0u8; 32];
+                let key_bytes = if let Some(static_kb) = key_bytes_static {
+                    use x25519_dalek::{StaticSecret, PublicKey};
+                    
+                    let mut secret_bytes = [0u8; 32];
+                    let _ = getrandom::getrandom(&mut secret_bytes);
+                    let secret = StaticSecret::from(secret_bytes);
+                    let public = PublicKey::from(&secret);
+                    ecdh_public_key.copy_from_slice(public.as_bytes());
+                    
+                    let mut derived_key = None;
+                    
+                    if !use_udp {
+                        if let Ok(mut stream_guard) = tcp_arc.lock() {
+                            if let Some(ref mut stream) = *stream_guard {
+                                use std::io::{Read, Write};
+                                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(2000)));
+                                let mut init_pkt = vec![0xFF, 0x02];
+                                init_pkt.extend_from_slice(&ecdh_public_key);
+                                if stream.write_all(&init_pkt).is_ok() {
+                                    let mut resp = [0u8; 34];
+                                    if stream.read_exact(&mut resp).is_ok() && resp[0] == 0xFF && resp[1] == 0x03 {
+                                        let mut peer_pub = [0u8; 32];
+                                        peer_pub.copy_from_slice(&resp[2..34]);
+                                        let shared = secret.diffie_hellman(&PublicKey::from(peer_pub));
+                                        
+                                        let mut final_key = [0u8; 32];
+                                        for i in 0..32 {
+                                            final_key[i] = shared.as_bytes()[i] ^ static_kb[i];
+                                        }
+                                        derived_key = Some(final_key);
+                                        log::info!("ECDH TCP Handshake Complete");
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // UDP ECDH: Blast INIT packets with pubkey until we receive an INIT_ACK
+                        if let Some(ref sock) = udp_socket {
+                            sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+                            let mut init_pkt = vec![0xFF, 0x02];
+                            init_pkt.extend_from_slice(&ecdh_public_key);
+                            
+                            let mut attempts = 0;
+                            while attempts < 40 {
+                                let _ = sock.send_to(&init_pkt, target_addr);
+                                let mut buf = [0u8; 1024];
+                                if let Ok((size, _)) = sock.recv_from(&mut buf) {
+                                    if size >= 34 && buf[0] == 0xFF && buf[1] == 0x03 {
+                                        let mut peer_pub = [0u8; 32];
+                                        peer_pub.copy_from_slice(&buf[2..34]);
+                                        let shared = secret.diffie_hellman(&PublicKey::from(peer_pub));
+                                        
+                                        let mut final_key = [0u8; 32];
+                                        for i in 0..32 {
+                                            final_key[i] = shared.as_bytes()[i] ^ static_kb[i];
+                                        }
+                                        derived_key = Some(final_key);
+                                        log::info!("ECDH UDP Handshake Complete");
+                                        break;
+                                    }
+                                }
+                                attempts += 1;
+                            }
+                        }
+                    }
+                    
+                    derived_key.or(Some(static_kb))
+                } else { None };
+
+                // NTP UDP PING/PONG Server
+                let udp_recv = udp_socket.as_ref().and_then(|s| s.try_clone().ok());
+                let stop_recv = stop.clone();
+                if let Some(sock) = udp_recv {
+                    std::thread::spawn(move || {
+                        sock.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+                        let mut buf = [0u8; 1024];
+                        while stop_recv.load(std::sync::atomic::Ordering::Relaxed) {
+                            if let Ok((size, src)) = sock.recv_from(&mut buf) {
+                                if size >= 10 && buf[0] == 0xFF && buf[1] == 0 {
+                                    let mut pong = [0u8; 32];
+                                    pong[0] = 0xFF;
+                                    pong[1] = 1;
+                                    pong[8..16].copy_from_slice(&buf[8..16]);
+                                    
+                                    let t2 = hifi_core::dsp::get_time_us();
+                                    pong[16..24].copy_from_slice(&t2.to_le_bytes());
+                                    let t3 = hifi_core::dsp::get_time_us();
+                                    pong[24..32].copy_from_slice(&t3.to_le_bytes());
+                                    
+                                    let _ = sock.send_to(&pong, src);
+                                }
+                            }
+                        }
+                    });
+                }
+                
+                let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
+
+                let mut packet_buf = vec![0u8; 4096];
+                
+                // Pre-compute TPDF Noise Table (65536 entries) to avoid LCG inner-loop overhead
+                let mut tpdf_table = vec![0f32; 65536];
+                let mut lcg_state: u32 = 0x12345678;
+                for i in 0..65536 {
+                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise1 = (lcg_state >> 9) as f32 * 1.1920929e-7;
+                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
+                    tpdf_table[i] = noise1 - noise2;
+                }
+                let mut dither_idx = 0usize;
+
+                let _total_frames_sent: u64 = 0;
+                let _stream_start_time_us: u64 = 0;
+
+                                let stop_net = stop_flag.clone();
+
                 std::thread::spawn(move || {
                     use std::io::Write;
                     while stop_net.load(Ordering::Relaxed) {
@@ -302,42 +440,6 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         }
                     }
                 });
-
-                // Phase 1: PTP-Lite UDP Server removed.
-                // The receiver now uses a jitter buffer to handle timing and drift without external clock sync.
-
-                let format_str = format_str.clone();
-
-                let key_bytes = if let Some(hex) = key_hex.as_ref() {
-                    let mut b = [0u8; 32];
-                    if hex.len() == 64 {
-                        for i in 0..32 {
-                            if let Ok(v) = u8::from_str_radix(&hex[i*2..i*2+2], 16) {
-                                b[i] = v;
-                            }
-                        }
-                    }
-                    Some(b)
-                } else { None };
-                
-                let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
-
-                let mut packet_buf = vec![0u8; 4096];
-                
-                // Pre-compute TPDF Noise Table (65536 entries) to avoid LCG inner-loop overhead
-                let mut tpdf_table = vec![0f32; 65536];
-                let mut lcg_state: u32 = 0x12345678;
-                for i in 0..65536 {
-                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let noise1 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                    lcg_state = lcg_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
-                    tpdf_table[i] = noise1 - noise2;
-                }
-                let mut dither_idx = 0usize;
-
-                let _total_frames_sent: u64 = 0;
-                let _stream_start_time_us: u64 = 0;
 
                 let stream = device.build_input_stream(
                     &config,
@@ -416,7 +518,8 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                     packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
                                     packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
                                     packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
-                                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+                                    let current_time_us = hifi_core::dsp::get_time_us();
+                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
                                     
                                     packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
                                     
@@ -493,7 +596,8 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                     packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
                                     packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
                                     packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
-                                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+                                    let current_time_us = hifi_core::dsp::get_time_us();
+                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
                                     
                                     packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
                                     
@@ -572,7 +676,8 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     
                     // PTS (Presentation Timestamps) removed in Phase 1
                     // Receiver now uses a jitter buffer, so we just pad the PTS bytes with 0
-                    packet_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+                    let current_time_us = hifi_core::dsp::get_time_us();
+                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
                     
                     // Write primary payload
                     let primary_start = header_size;
@@ -862,7 +967,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     let _seq = u32::from_le_bytes(buf[4..8].try_into().unwrap());
                     
                     let format = dsp::AudioFormat::from_tag(flags);
-                    dsp::decode_and_push(primary_payload, format, &ring_clone, None);
+                    dsp::decode_and_push(primary_payload, format, &ring_clone, None, None, false);
                 }
             }
         });

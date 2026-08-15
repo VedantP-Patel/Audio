@@ -7,7 +7,12 @@ pub struct OpusEncoderWrapper {
 
 impl OpusEncoderWrapper {
     pub fn new(sample_rate: u32) -> Result<Self, String> {
-        let encoder = Encoder::new(sample_rate, Channels::Stereo, Application::Audio).map_err(|e| e.to_string())?;
+        // Use Application::Audio for full frequency response instead of LowDelay (which is for VoIP/Speech)
+        let mut encoder = Encoder::new(sample_rate, Channels::Stereo, Application::Audio).map_err(|e| e.to_string())?;
+        let _ = encoder.set_bitrate(opus::Bitrate::Bits(192000));
+        let _ = encoder.set_bandwidth(opus::Bandwidth::Fullband); // Force 20kHz bandwidth
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(5);
         Ok(Self {
             encoder: Arc::new(Mutex::new(encoder)),
         })
@@ -20,20 +25,19 @@ impl OpusEncoderWrapper {
 }
 
 pub struct OpusDecoderWrapper {
-    decoder: Arc<Mutex<Decoder>>,
+    decoder: Decoder,
 }
 
 impl OpusDecoderWrapper {
     pub fn new(sample_rate: u32) -> Result<Self, String> {
         let decoder = Decoder::new(sample_rate, Channels::Stereo).map_err(|e| e.to_string())?;
         Ok(Self {
-            decoder: Arc::new(Mutex::new(decoder)),
+            decoder,
         })
     }
 
-    pub fn decode_float(&self, input: &[u8], output: &mut [f32], fec: bool) -> Result<usize, String> {
-        let mut decoder = self.decoder.lock().unwrap();
-        decoder.decode_float(input, output, fec).map_err(|e| e.to_string())
+    pub fn decode_float(&mut self, input: &[u8], output: &mut [f32], fec: bool) -> Result<usize, String> {
+        self.decoder.decode_float(input, output, fec).map_err(|e| e.to_string())
     }
 }
 

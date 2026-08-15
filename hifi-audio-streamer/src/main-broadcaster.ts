@@ -67,7 +67,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
         
-        import(/* @vite-ignore */ '/wasm-broadcaster/wasm-broadcaster.js').then(mod => {
+        import('./wasm-broadcaster/wasm-broadcaster.js').then(mod => {
             mod.default().then(() => {
                 console.log("\uD83D\uDE80 Rust WASM Broadcaster Engine Initialized");
             }).catch(err => {
@@ -95,6 +95,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     pinWrap.style.display = 'flex';
                 }
                 fetchNetworkInfo();
+                setupGlobalWebTransport();
             }
         });
 
@@ -132,7 +133,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
         const peerConnections = new Map();
         const dataChannels = new Map();
-        const webTransportWriters = new Map();
+        let globalWebTransportWriter = null;
+        let globalWebTransportSession = null;
 
         let totalBytesSent = 0;
         let lastBytesSent = 0;
@@ -324,6 +326,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                             </div>
                             <select id="prof-override-${escapeHtml(id)}" style="background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:0.68rem;padding:0.25rem 0.4rem;border-radius:5px;width:100%;" onchange="sendDspOverride('${escapeHtml(id)}', parseFloat(this.previousElementSibling.querySelector('input').value), this.value)">
                                 <option value="">Auto Profile</option>
+                                <option value="audiophile">Force Mastering (1ms)</option>
                                 <option value="instant">Force Instant (1.5ms)</option>
                                 <option value="esports">Force Esports (3.5ms)</option>
                                 <option value="studio">Force Studio (5ms)</option>
@@ -527,20 +530,25 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         }
 
         async function setupWebTransportForViewer(viewerId, sessionId) {
-            if (typeof WebTransport === 'undefined') return;
+            // Deprecated: Server multiplexes WT datagrams via AppState PIN.
+        }
+
+        async function setupGlobalWebTransport() {
+            if (typeof WebTransport === 'undefined' || globalWebTransportSession) return;
             try {
-                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activeRoomPin || 'sync'}/${sessionId || viewerId}?role=broadcaster`;
-                const wtSession = new WebTransport(wtUrl);
-                await wtSession.ready;
-                const writer = wtSession.datagrams.writable.getWriter();
-                webTransportWriters.set(viewerId, writer);
+                const wtUrl = `https://${window.location.hostname || 'localhost'}:4433/transport/${activeRoomPin || 'sync'}/broadcaster?role=broadcaster`;
+                globalWebTransportSession = new WebTransport(wtUrl);
+                await globalWebTransportSession.ready;
+                globalWebTransportWriter = globalWebTransportSession.datagrams.writable.getWriter();
+                logEvent('INFO', 'Tier 2 WebTransport (QUIC Datagrams) Broadcaster connection established!');
             } catch (e) {
                 // WebTransport Datagram negotiation not supported or server rejected
+                globalWebTransportSession = null;
+                globalWebTransportWriter = null;
             }
         }
 
         function cleanupPeerRTC(viewerId) {
-            if (webTransportWriters.has(viewerId)) { try { webTransportWriters.get(viewerId).close(); } catch (e) { } webTransportWriters.delete(viewerId); }
             if (dataChannels.has(viewerId)) { try { dataChannels.get(viewerId).close(); } catch (e) { } dataChannels.delete(viewerId); }
             if (peerConnections.has(viewerId)) { try { peerConnections.get(viewerId).close(); } catch (e) { } peerConnections.delete(viewerId); }
             pendingIceCandidates.delete(viewerId);
@@ -687,27 +695,40 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
             if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
                 const b = document.getElementById('startBtn') as HTMLButtonElement;
-                if (b) { b.disabled = true; b.textContent = 'STARTING NATIVE...'; }
+                if (b) { b.disabled = true; b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> STARTING NATIVE...'; }
                 try {
                     const pin = (document.getElementById('roomPin') as HTMLInputElement).value;
-                    const format = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'float32';
+                    const format = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'opus';
                     const transport = (document.getElementById('transportType') as HTMLSelectElement)?.value || 'udp';
+                    const sourceType = (document.getElementById('sourceType') as HTMLSelectElement)?.value || 'display';
+                    let sourcePid: number | null = null;
+                    if (sourceType === 'process') {
+                        const pidStr = (document.getElementById('processPidSelect') as HTMLSelectElement)?.value;
+                        if (pidStr) sourcePid = parseInt(pidStr, 10);
+                    }
                     const activeKey = sessionMasterKeyHex;
-                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { pin: pin, format: format, transport: transport, keyHex: activeKey });
+                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { 
+                        pin: pin, 
+                        format: format, 
+                        transport: transport, 
+                        keyHex: activeKey,
+                        sourceType: sourceType,
+                        sourcePid: sourcePid
+                    });
                     console.log("[Native] Started:", result);
                     isStreaming = true;
-                    if (b) { b.textContent = 'NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
+                    if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
                     const st = document.getElementById('statusText');
                     if (st) st.textContent = 'Native Desktop Bypass Active';
                 } catch (e) {
                     console.error("[Native] Failed to start native audio:", e);
-                    if (b) { b.textContent = 'START'; b.disabled = false; }
+                    if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast'; b.disabled = false; }
                 }
                 return;
             }
 
             const b = document.getElementById('startBtn') as HTMLButtonElement;
-            if (b) { b.disabled = true; b.textContent = 'STARTING...'; }
+            if (b) { b.disabled = true; b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> STARTING...'; }
             
             if (socket && socket.connected) {
                 socket.emit('client-debug', { msg: "startBroadcast clicked", sourceType: (document.getElementById('sourceType') as HTMLSelectElement).value });
@@ -842,7 +863,14 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 }).catch(e => console.warn('wasm-pcm-extractor.wasm fetch failed:', e));
                 
                 let packetCount = 0;
-                const sendAudioPacketToListeners = (packet) => {
+                const _reusableFallbackViewerIds: string[] = [];
+                const _targetedMsgObj: { target: string; chunk: ArrayBuffer; path?: string; token?: string } = {
+                    target: '',
+                    chunk: null as any,
+                    token: broadcasterToken
+                };
+
+                const sendAudioPacketToListeners = (packet: any) => {
                     if (!isStreaming) return;
                     
                     try {
@@ -877,11 +905,19 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                         totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
                         return;
                     }
-                    const fallbackViewerIds = [];
+                    // Global WebTransport push (1-to-N multiplexed by server)
+                    let sentViaWt = false;
+                    if (globalWebTransportWriter) {
+                        try {
+                            globalWebTransportWriter.write(packet);
+                            sentViaWt = true;
+                        } catch(e) {}
+                    }
+
+                    _reusableFallbackViewerIds.length = 0;
                     for (const [viewerId] of listenerRegistry) {
                         const dc = dataChannels.get(viewerId);
-                        const wtWriter = webTransportWriters.get(viewerId);
-                        let sentViaPrimary = false;
+                        let sentViaPrimary = sentViaWt;
                         if (dc && dc.readyState === 'open') {
                             const maxBuf = (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 16384
                                 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 32768
@@ -895,28 +931,37 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                 sentViaPrimary = true;
                             }
                         }
-                        if (wtWriter) {
-                            try { wtWriter.write(packet); sentViaPrimary = true; } catch (eWt) { }
-                        }
                         if (!sentViaPrimary) {
-                            fallbackViewerIds.push(viewerId);
+                            _reusableFallbackViewerIds.push(viewerId);
                         }
                         // SMPTE ST 2022-7 Hitless Triplet Redundancy: send duplicate datagram over Path B & Path C concurrently
                         const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
                         if (sentViaPrimary && isHitlessRedundancyActive) {
                             if (isSocketReady) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'B', token: broadcasterToken });
+                                _targetedMsgObj.target = viewerId;
+                                _targetedMsgObj.chunk = packet;
+                                _targetedMsgObj.path = 'B';
+                                _targetedMsgObj.token = broadcasterToken;
+                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
                             }
                             if (!wtWriter && isSocketReady) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, path: 'C', token: broadcasterToken });
+                                _targetedMsgObj.target = viewerId;
+                                _targetedMsgObj.chunk = packet;
+                                _targetedMsgObj.path = 'C';
+                                _targetedMsgObj.token = broadcasterToken;
+                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
                             }
                         }
                     }
-                    if (fallbackViewerIds.length > 0) {
+                    if (_reusableFallbackViewerIds.length > 0) {
                         const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
                         if (isSocketReady) {
-                            for (const viewerId of fallbackViewerIds) {
-                                socket.emit('audio-stream-chunk-targeted', { target: viewerId, chunk: packet, token: broadcasterToken });
+                            for (let vi = 0; vi < _reusableFallbackViewerIds.length; vi++) {
+                                _targetedMsgObj.target = _reusableFallbackViewerIds[vi];
+                                _targetedMsgObj.chunk = packet;
+                                delete _targetedMsgObj.path;
+                                _targetedMsgObj.token = broadcasterToken;
+                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
                             }
                         }
                     }
@@ -991,7 +1036,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         document.getElementById('stopBtn').onclick = () => stopBroadcast();
 
         function stopBroadcast() {
-            if (!isStreaming) return;
+            // Unconditionally run cleanup to ensure UI is never stuck in "STARTING..." state
 
             const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
             if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
@@ -1000,7 +1045,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 document.getElementById('startBtn')!.style.display = 'flex';
                 document.getElementById('stopBtn')!.style.display = 'none';
                 const b = document.getElementById('startBtn') as HTMLButtonElement;
-                if (b) { b.textContent = 'START'; b.style.background = ''; b.disabled = false; }
+                if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast'; b.style.background = ''; b.disabled = false; }
                 const st = document.getElementById('statusText');
                 if (st) st.textContent = 'Ready';
                 document.getElementById('statusRing')!.classList.remove('live');
@@ -1022,7 +1067,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             const startBtn = document.getElementById('startBtn') as HTMLButtonElement;
             if (startBtn) {
                 startBtn.style.display = 'flex';
-                startBtn.textContent = 'START';
+                startBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast';
                 startBtn.disabled = false;
             }
             const stopBtn = document.getElementById('stopBtn');

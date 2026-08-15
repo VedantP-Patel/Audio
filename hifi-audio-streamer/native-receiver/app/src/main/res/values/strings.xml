@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">HiFi Receive</string>
+    <string name="splash_badge">● HIFI ENGINE V8.0</string>
+    <string name="splash_icon_lightning">⚡</string>
+    <string name="splash_title">HiFi Studio</string>
+    <string name="splash_subtitle">Bit-Perfect Lossless Streamer</string>
+    <string name="splash_specs">32-Bit Float • 48kHz • WASM DSP Core</string>
+    <string name="splash_ready">Ready to Stream</string>
+    <string name="splash_instruction">Tap play to launch studio receiver</string>
+    <string name="splash_icon_play">▶</string>
 </resources>

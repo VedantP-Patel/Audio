@@ -1,7 +1,6 @@
+use dashmap::DashMap;
 use log::{error, info, warn};
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use wtransport::endpoint::IncomingSession;
 use wtransport::Endpoint;
 use wtransport::ServerConfig;
@@ -10,8 +9,8 @@ use wtransport::tls::Identity;
 use crate::signaling::AppState;
 
 lazy_static::lazy_static! {
-    // Map of session_id -> wtransport::Connection
-    static ref WT_RECEIVERS: Arc<RwLock<HashMap<String, wtransport::Connection>>> = Arc::new(RwLock::new(HashMap::new()));
+    // Lock-free concurrent sharded map of session_id -> Arc<wtransport::Connection>
+    static ref WT_RECEIVERS: Arc<DashMap<String, Arc<wtransport::Connection>>> = Arc::new(DashMap::new());
 }
 
 pub async fn start_webtransport_server(state: AppState) {
@@ -49,7 +48,7 @@ pub async fn start_webtransport_server(state: AppState) {
     }
 }
 
-async fn handle_incoming_session(incoming: IncomingSession, _state: AppState) {
+async fn handle_incoming_session(incoming: IncomingSession, state: AppState) {
     let session_request = match incoming.await {
         Ok(req) => req,
         Err(e) => {
@@ -82,27 +81,35 @@ async fn handle_incoming_session(incoming: IncomingSession, _state: AppState) {
         return;
     }
 
-    let _pin = parts[2].to_string();
+    let pin = parts[2].to_string();
     let session_id = parts[3].to_string();
     let role = if query.contains("role=broadcaster") { "broadcaster" } else { "receiver" };
 
     if role == "receiver" {
         info!("WebTransport Receiver connected: {}", session_id);
-        WT_RECEIVERS.write().await.insert(session_id.clone(), connection);
+        WT_RECEIVERS.insert(session_id.clone(), Arc::new(connection));
     } else {
-        info!("WebTransport Broadcaster connected for receiver: {}", session_id);
+        info!("WebTransport Broadcaster connected for PIN: {}", pin);
         
         loop {
             match connection.receive_datagram().await {
                 Ok(datagram) => {
-                    let receivers = WT_RECEIVERS.read().await;
-                    if let Some(receiver_conn) = receivers.get(&session_id) {
-                        // Forward the raw UDP datagram directly to the receiver's QUIC session!
-                        let _ = receiver_conn.send_datagram(datagram.as_ref());
+                    let targets: Vec<String> = {
+                        let recs = state.receivers.read().await;
+                        recs.values()
+                            .filter(|r| r.pin == pin)
+                            .map(|r| r.session_id.clone())
+                            .collect()
+                    };
+                    
+                    for sid in targets {
+                        if let Some(receiver_conn) = WT_RECEIVERS.get(&sid) {
+                            let _ = receiver_conn.send_datagram(datagram.as_ref());
+                        }
                     }
                 }
                 Err(_) => {
-                    info!("WebTransport Broadcaster disconnected for receiver: {}", session_id);
+                    info!("WebTransport Broadcaster disconnected for PIN: {}", pin);
                     break;
                 }
             }

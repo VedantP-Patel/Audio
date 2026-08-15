@@ -4,11 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -31,7 +30,6 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
-import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -43,6 +41,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.core.content.edit
+import kotlin.time.Duration.Companion.milliseconds
 
 object DS {
     val Bg = Color(0xFF0F0F12)
@@ -58,7 +58,7 @@ object DS {
 
 
 
-val EQ_FREQS = listOf("31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz")
+val EQ_FREQUENCIES = listOf("31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz")
 
 val EQ_PRESETS = mapOf(
     "Flat" to floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
         
         try {
             actionBar?.hide()
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
         
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val powerManager = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HiFiStreamer::AudioEngineWakeLock")
 
         setContent {
@@ -124,17 +124,13 @@ class MainActivity : ComponentActivity() {
                         // C2 FIX: Acquire WakeLock without a hard timeout so it doesn't drain
                         // battery if killed, but won't auto-release while streaming.
                         try {
-                            wakeLock?.acquire()
-                        } catch (e: Exception) {}
+                            wakeLock?.acquire(10 * 60 * 1000L) // 10 minutes timeout
+                        } catch (_: Exception) {}
                         val serviceIntent = Intent(context, AudioService::class.java).apply {
                             putExtra("IP_ADDRESS", ip)
                             putExtra("BIT_DEPTH", depth)
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(serviceIntent)
-                        } else {
-                            context.startService(serviceIntent)
-                        }
+                        context.startForegroundService(serviceIntent)
                     },
                     onStopService = {
                         if (wakeLock?.isHeld == true) wakeLock?.release()
@@ -146,6 +142,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @android.annotation.SuppressLint("WakelockTimeout", "Wakelock")
     override fun onDestroy() {
         super.onDestroy()
         if (engineHandle != 0L) audioEngine.stopEngine(engineHandle)
@@ -167,11 +164,11 @@ fun MainUI(
     val currentContext   = LocalContext.current
     val prefs            = currentContext.getSharedPreferences("HiFiPrefs", Context.MODE_PRIVATE)
     var showFullscreen   by remember { mutableStateOf(false) }
-    var engineHandle     by remember { mutableStateOf(initialHandle) }
-    var selectedTab      by remember { mutableStateOf(0) }
+    var engineHandle     by remember { mutableLongStateOf(initialHandle) }
+    var selectedTab      by remember { mutableIntStateOf(0) }
     var ipAddress        by remember { mutableStateOf(prefs.getString("lastIp", "192.168.1.50")!!) }
     var e2eeKey          by remember { mutableStateOf(prefs.getString("lastKey", "")!!) }
-    var masterVolume     by remember { mutableStateOf(1.0f) }
+    var masterVolume     by remember { mutableFloatStateOf(1.0f) }
 
     
     // Level 2/3 DSP states
@@ -183,9 +180,9 @@ fun MainUI(
     var selectedPreset   by remember { mutableStateOf("Flat") }
     
     // Polling states
-    var connState        by remember { mutableStateOf(0) }
-    var visualizerData   by remember { mutableStateOf(0f) }
-    var jitterBufferFrames by remember { mutableStateOf(prefs.getInt("jitterFrames", 96)) }
+    var connState        by remember { mutableIntStateOf(0) }
+    var visualizerData   by remember { mutableFloatStateOf(0f) }
+    var jitterBufferFrames by remember { mutableIntStateOf(prefs.getInt("jitterFrames", 96)) }
     // H5 FIX: Use pre-allocated arrays instead of generating new FloatArray every frame
     val fftSpectrum      = remember { FloatArray(16) }
     val streamStats      = remember { FloatArray(4) }
@@ -231,12 +228,22 @@ fun MainUI(
     LaunchedEffect(engineHandle) {
         connectionLost = false
         var timeoutTicks = 0
+        var currentRunningSampleRate = 0
         while (isActive && engineHandle != 0L) {
             connState = audioEngine.getConnectionState(engineHandle)
             audioEngine.getFftSpectrumData(engineHandle, fftSpectrum)
             audioEngine.getStreamStats(engineHandle, streamStats)
             isDsdActive = audioEngine.isDsdActive(engineHandle)
             visualizerData = audioEngine.getVisualizerData(engineHandle)
+            
+            val newRate = audioEngine.getStreamSampleRate()
+            if (newRate > 0 && currentRunningSampleRate != 0 && newRate != currentRunningSampleRate) {
+                // Dynamic Sample Rate change detected! Tear down and rebuild Oboe stream seamlessly.
+                audioEngine.rebuildAudioStream(newRate)
+            }
+            if (newRate > 0) {
+                currentRunningSampleRate = newRate
+            }
             
             // Auto-disconnect after 30s of stuck reconnecting (900 ticks × 33ms)
             if (connState == 1) {
@@ -251,7 +258,7 @@ fun MainUI(
             } else {
                 timeoutTicks = 0
             }
-            delay(33)
+            delay(33.milliseconds)
         }
         if (engineHandle == 0L) {
             connState = 0; visualizerData = 0f
@@ -262,7 +269,6 @@ fun MainUI(
     // ─── Scaffold with proper bottom navigation bar ───────────────────────────
     Scaffold(
         containerColor = DS.Bg,
-        contentWindowInsets = WindowInsets(0),
         bottomBar = {
             if (!showFullscreen) {
                 NavigationBar(
@@ -274,7 +280,7 @@ fun MainUI(
                         Triple(Icons.Default.PlayArrow, "Play", 0),
                         Triple(Icons.Default.GraphicEq, "EQ", 1),
                         Triple(Icons.Default.Router, "Sources", 2),
-                        Triple(Icons.Default.ShowChart, "Stats", 3),
+                        Triple(Icons.AutoMirrored.Filled.ShowChart, "Stats", 3),
                         Triple(Icons.Default.Settings, "Config", 4),
                         Triple(Icons.AutoMirrored.Filled.List, "Logs", 5)
                     )
@@ -374,12 +380,11 @@ fun MainUI(
                                             isConnected = isConnected,
                                             connState = connState,
                                             isDsdActive = isDsdActive,
-                                            visualizerData = visualizerData,
                                             fftSpectrum = fftSpectrum,
                                             ipAddress = ipAddress,
-                                            onIpChange = { ipAddress = it; connectError = false; prefs.edit().putString("lastIp", it).apply() },
+                                            onIpChange = { ipAddress = it; connectError = false; prefs.edit { putString("lastIp", it) } },
                                             e2eeKey = e2eeKey,
-                                            onKeyChange = { e2eeKey = it; prefs.edit().putString("lastKey", it).apply(); if (engineHandle != 0L) audioEngine.setEncryptionKey(engineHandle, it) },
+                                            onKeyChange = { e2eeKey = it; prefs.edit { putString("lastKey", it) }; if (engineHandle != 0L) audioEngine.setEncryptionKey(engineHandle, it) },
                                             onToggleConnection = {
                                                 if (!isConnected) {
                                                     val normalizedIp = normalizeReceiverAddress(ipAddress)
@@ -426,7 +431,7 @@ fun MainUI(
                                                         if (found.isNotEmpty()) {
                                                             ipAddress = normalizeReceiverAddress(found)
                                                             connectError = false
-                                                            prefs.edit().putString("lastIp", ipAddress).apply()
+                                                            prefs.edit { putString("lastIp", ipAddress) }
                                                         } else {
                                                             connectError = true
                                                         }
@@ -445,12 +450,12 @@ fun MainUI(
                                         { bandIdx, gainVal -> val ng = eqGains.clone(); ng[bandIdx] = gainVal; eqGains = ng; selectedPreset = "Custom"; if (engineHandle != 0L) audioEngine.setEqGains(engineHandle, ng, eqEnabled) }
                                     )
                                     2 -> SourcesTab(ipAddress, {
-                                        ipAddress = it; prefs.edit().putString("lastIp", it).apply(); selectedTab = 0
+                                        ipAddress = it; prefs.edit { putString("lastIp", it) }; selectedTab = 0
                                     }, accentColor)
                                     3 -> DiagnosticsTab(isConnected, connState, isDsdActive, streamStats, accentColor, audioEngine)
                                     4 -> SettingsTab(accentColor, jitterBufferFrames) { newFrames ->
                                         jitterBufferFrames = newFrames
-                                        prefs.edit().putInt("jitterFrames", newFrames).apply()
+                                        prefs.edit { putInt("jitterFrames", newFrames) }
                                         if (engineHandle != 0L) audioEngine.setJitterBufferFrames(engineHandle, newFrames)
                                     }
                                 }
@@ -465,7 +470,7 @@ fun MainUI(
 
 @Composable
 fun ListenNowTab(
-    accent: Color, isConnected: Boolean, connState: Int, isDsdActive: Boolean, visualizerData: Float, fftSpectrum: FloatArray,
+    accent: Color, isConnected: Boolean, connState: Int, isDsdActive: Boolean, fftSpectrum: FloatArray,
     ipAddress: String, onIpChange: (String) -> Unit,
     e2eeKey: String, onKeyChange: (String) -> Unit,
     onToggleConnection: () -> Unit,
@@ -500,11 +505,12 @@ fun ListenNowTab(
                     Spacer(Modifier.width(8.dp))
                     Text(if(isConnected) {
                         when(connState) {
-                            1 -> "Reconnecting UDP Stream..."
-                            2 -> if (isDsdActive) "Direct Stream Digital (DoP Native)" else "Receiving Bit-Perfect Stereo Audio"
+                            1 -> "Starting Native Engine..."
+                            2 -> "Listening for UDP Stream..."
+                            3 -> if (isDsdActive) "Direct Stream Digital (DoP Native)" else "Receiving Bit-Perfect Stereo Audio"
                             else -> "Connecting Native Engine..."
                         }
-                    } else "Audio Streamer Idle", color=if(connState==1) DS.AccentAmber else if (connState==2) accent else DS.TextSecondary, fontWeight=FontWeight.Bold)
+                    } else "Audio Streamer Idle", color=if(connState==1||connState==2) DS.AccentAmber else if (connState==3) accent else DS.TextSecondary, fontWeight=FontWeight.Bold)
                 }
                 
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -575,6 +581,7 @@ fun ListenNowTab(
     }
 }
 
+@Suppress("SpellCheckingInspection")
 @Composable
 fun EqualizerTab(
     accent: Color,
@@ -655,7 +662,7 @@ fun EqualizerTab(
                 val path = Path()
                 for (i in 0 until 10) {
                     val gain = gains.getOrElse(i) { 0f }
-                    // Map gain -18..+18 to Canvas Y
+                    // Map gain -18 to +18 to Canvas Y
                     val normY = (1f - (gain + 18f) / 36f) * (size.height - 40f) + 20f
                     val posX = i * stepX
                     if (i == 0) {
@@ -676,10 +683,10 @@ fun EqualizerTab(
                 Modifier.fillMaxSize(),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                EQ_FREQS.forEachIndexed { idx, freq ->
+                EQ_FREQUENCIES.forEachIndexed { idx, freq ->
                     val gain = gains.getOrElse(idx) { 0f }
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                        Text(String.format("%+.0fdB", gain), color = if(gain!=0f) accent else DS.TextSecondary, fontSize = 9.sp)
+                        Text(String.format(java.util.Locale.US, "%+.0fdB", gain), color = if(gain!=0f) accent else DS.TextSecondary, fontSize = 9.sp)
                         Spacer(Modifier.height(4.dp))
                         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             Slider(
@@ -721,7 +728,8 @@ fun SourcesTab(ipAddress: String, onSelectIp: (String)->Unit, accent: Color) {
                 onClick = { onSelectIp(ip) },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = DS.Surface)
+                colors = CardDefaults.cardColors(containerColor = if (ip == ipAddress) DS.SurfaceElevated else DS.Surface),
+                border = if (ip == ipAddress) BorderStroke(1.dp, accent) else null
             ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Share, contentDescription = null, tint = accent)
@@ -740,7 +748,7 @@ fun SourcesTab(ipAddress: String, onSelectIp: (String)->Unit, accent: Color) {
 @Composable
 fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, stats: FloatArray, accentColor: Color, audioEngine: AudioEngine) {
     val jitter = stats.getOrElse(0) { 0f }
-    val pkts = stats.getOrElse(1) { 0f }
+    val packets = stats.getOrElse(1) { 0f }
     val drops = stats.getOrElse(2) { 0f }
     val latencyMs = stats.getOrElse(3) { 0f }
     
@@ -749,14 +757,14 @@ fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, s
         Spacer(Modifier.height(12.dp))
         
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricCard("Latency", String.format("%.1f ms", latencyMs), accentColor, Modifier.weight(1f))
-            MetricCard("Buffer Depth", String.format("%.0f frames", jitter), DS.AccentCyan, Modifier.weight(1f))
+            MetricCard("Latency", String.format(java.util.Locale.US, "%.1f ms", latencyMs), accentColor, Modifier.weight(1f))
+            MetricCard("Buffer Depth", String.format(java.util.Locale.US, "%.0f frames", jitter), DS.AccentCyan, Modifier.weight(1f))
         }
         
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricCard("Packets Recv", String.format("%.0f", pkts), DS.AccentGreen, Modifier.weight(1f))
-            MetricCard("Dropped Frames", String.format("%.0f", drops), DS.AccentAmber, Modifier.weight(1f))
+            MetricCard("Packets Received", String.format(java.util.Locale.US, "%.0f", packets), DS.AccentGreen, Modifier.weight(1f))
+            MetricCard("Dropped Frames", String.format(java.util.Locale.US, "%.0f", drops), DS.AccentAmber, Modifier.weight(1f))
         }
         
         Spacer(Modifier.height(14.dp))
@@ -769,15 +777,15 @@ fun DiagnosticsTab(isConnected: Boolean, connState: Int, isDsdActive: Boolean, s
             Column(Modifier.padding(16.dp)) {
                 Text("Native Engine Status", color = DS.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
-                DiagRow("Audio API", "Android Oboe / AAudio (Exclusive)")
-                DiagRow("Output Channels", "2 Channel Bit-Perfect Stereo")
-                DiagRow("Sampling Rate", "48,000 Hz Studio Standard")
-                DiagRow("DSD Native Mode", if (isDsdActive) "Active (DoP 1-Bit Stream)" else "Inactive (PCM / Float)")
+                DiagnosticRow("Audio API", "Android Oboe / AAudio (Exclusive)")
+                DiagnosticRow("Output Channels", "2 Channel Bit-Perfect Stereo")
+                DiagnosticRow("Sampling Rate", "48,000 Hz Studio Standard")
+                DiagnosticRow("DSD Native Mode", if (isDsdActive) "Active (DoP 1-Bit Stream)" else "Inactive (PCM / Float)")
                 val bitDepth = if (isConnected) audioEngine.getStreamBitDepth() else "Waiting for stream..."
                 val sampleRate = if (isConnected) "${audioEngine.getStreamSampleRate()} Hz" else "Waiting for stream..."
-                DiagRow("Bit-Depth Engine", bitDepth)
-                DiagRow("Hardware Sample Rate", sampleRate)
-                DiagRow("Engine State", if (connState==2) "Receiving Active UDP Stream" else if(connState==1) "Connecting / Waiting" else "Idle")
+                DiagnosticRow("Bit-Depth Engine", bitDepth)
+                DiagnosticRow("Hardware Sample Rate", sampleRate)
+                DiagnosticRow("Engine State", if (connState==3) "Receiving Active UDP Stream" else if(connState==2) "Listening / Waiting" else "Init / Idle")
             }
         }
     }
@@ -797,7 +805,7 @@ fun MetricCard(title: String, value: String, valueColor: Color, modifier: Modifi
 }
 
 @Composable
-fun DiagRow(label: String, value: String) {
+fun DiagnosticRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, color = DS.TextSecondary, fontSize = 12.sp)
         Text(value, color = DS.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -826,7 +834,7 @@ fun SettingsTab(accent: Color, jitterFrames: Int, onJitterChanged: (Int) -> Unit
                 Spacer(Modifier.height(4.dp))
                 Text("Controls the minimum internal buffering (in frames). Lower is faster, higher is more stable.", color = DS.TextSecondary, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
-                Text("${jitterFrames} frames (${String.format("%.1f", jitterFrames / 48.0)} ms)", color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("$jitterFrames frames (${String.format(java.util.Locale.US, "%.1f", jitterFrames / 48.0)} ms)", color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Slider(
                     value = jitterFrames.toFloat(),
                     onValueChange = { onJitterChanged(it.toInt()) },
@@ -865,6 +873,7 @@ fun FullscreenVisualizer(accent: Color, visualizerData: Float, fftSpectrum: Floa
 @Composable
 fun LogsTab(accent: Color, logLines: MutableList<String>, modifier: Modifier = Modifier) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
     var selectedFilter by remember { mutableStateOf("All") }
     
