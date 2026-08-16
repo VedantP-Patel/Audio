@@ -1,12 +1,72 @@
 package com.example.hifireceive
 
+enum class AudioMode(
+    val title: String,
+    val subtitle: String,
+    val bufferMs: Int,
+    val badge: String,
+    val isLipSync: Boolean,
+    val normalizer: Boolean,
+    val spatializer: Boolean,
+    val eqGains: FloatArray
+) {
+    SMART(
+        title = "Smart (Adaptive AI)",
+        subtitle = "Intelligent dynamic auto-tuning for volume leveling, dialogue clarity & balanced bass.",
+        bufferMs = 25,
+        badge = "Smart AI",
+        isLipSync = true,
+        normalizer = true,
+        spatializer = true,
+        eqGains = floatArrayOf(2.0f, 2.5f, 1.5f, 0.0f, 0.0f, 1.0f, 1.5f, 2.0f, 2.5f, 2.0f)
+    ),
+    MUSIC(
+        title = "Music (Studio Hi-Fi)",
+        subtitle = "Pure uncompressed acoustic clarity, warm mid-range, deep punchy lows & wide stereo imaging.",
+        bufferMs = 50,
+        badge = "Studio Hi-Fi",
+        isLipSync = false,
+        normalizer = false,
+        spatializer = false,
+        eqGains = floatArrayOf(3.0f, 2.5f, 1.0f, 0.0f, 0.0f, 0.5f, 1.0f, 2.0f, 3.0f, 3.5f)
+    ),
+    MOVIE(
+        title = "Movie & Cinema",
+        subtitle = "Zero lip-sync latency, dynamic dialogue isolation, and 3D immersive cinema surround soundstage.",
+        bufferMs = 25,
+        badge = "25ms Cinema",
+        isLipSync = true,
+        normalizer = true,
+        spatializer = true,
+        eqGains = floatArrayOf(4.0f, 3.5f, 2.0f, 0.0f, 1.0f, 3.0f, 3.5f, 2.0f, 2.5f, 3.0f)
+    ),
+    GAMING(
+        title = "Gaming (Positional Audio)",
+        subtitle = "Ultra-fast 15ms zero-latency buffer, elevated footstep & gunshot cues (2-6kHz) with reduced boominess.",
+        bufferMs = 15,
+        badge = "15ms Pro Game",
+        isLipSync = true,
+        normalizer = false,
+        spatializer = true,
+        eqGains = floatArrayOf(-1.0f, 0.0f, 1.0f, 0.5f, 1.5f, 3.0f, 4.5f, 4.0f, 3.0f, 1.5f)
+    ),
+    COMMUNICATION(
+        title = "Communication & Voice",
+        subtitle = "Crystal-clear speech intelligibility, low-end rumble suppression (<150Hz) and ambient noise isolation.",
+        bufferMs = 20,
+        badge = "Voice Isolation",
+        isLipSync = true,
+        normalizer = true,
+        spatializer = false,
+        eqGains = floatArrayOf(-6.0f, -4.0f, -2.0f, 1.0f, 3.0f, 4.5f, 5.0f, 3.5f, 1.0f, -2.0f)
+    )
+}
+
 class AudioEngine {
     companion object {
         var isNativeLoaded = false
         init {
             try {
-                // C5 FIX: Added try/catch. Without this, a missing .so causes a hard
-                // UnsatisfiedLinkError crash at class load time with no useful context.
                 System.loadLibrary("c++_shared")
                 System.loadLibrary("hifi_receive_core")
                 isNativeLoaded = true
@@ -34,6 +94,23 @@ class AudioEngine {
     fun rebuildAudioStream(newSampleRate: Int) {
         if (engineHandle != 0L) {
             rebuildAudioStreamNative(engineHandle, newSampleRate)
+        }
+    }
+
+    fun setAudioMode(handle: Long, mode: AudioMode) {
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed || handle == 0L) return
+            setMinBufferFrames(handle, mode.bufferMs * 48)
+            setLoudnessNormalizerEnabledNative(handle, mode.normalizer)
+            setSpatializerEnabledNative(handle, mode.spatializer)
+            setEqGainsNative(handle, mode.eqGains, true)
+        }
+    }
+
+    fun setCustomBufferMs(handle: Long, ms: Int) {
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed || handle == 0L) return
+            setMinBufferFrames(handle, ms.coerceIn(5, 200) * 48)
         }
     }
 

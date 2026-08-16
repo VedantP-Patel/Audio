@@ -154,7 +154,9 @@ pub async fn register_receiver_handler(
         }
     }
     state.native_listeners.insert(udp_addr, std::time::Instant::now());
-    state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
+    if state.native_listeners.len() > 32 {
+        state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
+    }
     
     log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
     

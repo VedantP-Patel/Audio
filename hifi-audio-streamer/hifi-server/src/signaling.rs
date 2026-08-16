@@ -215,15 +215,18 @@ async fn broadcast_listener_update(state: &AppState, broadcaster_id: &str) {
     }
     drop(rec_guard);
 
+    let native_count = state.native_listeners.iter().filter(|e| e.value().elapsed().as_secs() < 60).count();
+    let total_count = count + native_count;
+
     send_sio_event(
         &state.clients,
         broadcaster_id,
         "listener-count-update",
-        serde_json::json!({ "count": count }),
+        serde_json::json!({ "count": total_count }),
     )
     .await;
 
-    let profile = if count >= 2 { "multi-room" } else { "auto" };
+    let profile = "auto";
     send_sio_event(
         &state.clients,
         broadcaster_id,
@@ -253,7 +256,7 @@ async fn broadcast_listener_update(state: &AppState, broadcaster_id: &str) {
 
 pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (client_tx, mut client_rx) = mpsc::channel::<Vec<Message>>(64);
+    let (client_tx, mut client_rx) = mpsc::channel::<Vec<Message>>(256);
 
     let client_id = Uuid::new_v4().to_string();
     let conn_type = classify_receiver_ip(&client_ip);
@@ -395,7 +398,7 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
 
                     match event.as_str() {
                         "client-debug" => {
-                            log::info!("CLIENT DEBUG: {:?}", payload);
+                            log::debug!("CLIENT DEBUG: {:?}", payload);
                         }
                         "join-broadcaster" => {
                             if state.ip_rate_limiter.check_key(&client_ip).is_err() {
@@ -532,7 +535,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             broadcast_listener_update(&state, &client_id).await;
                         }
                         "join-receiver" => {
-                            if state.ip_rate_limiter.check_key(&client_ip).is_err() {
+                            let is_local = client_ip == "127.0.0.1" || client_ip == "::1" || client_ip == "localhost" 
+                                || client_ip.starts_with("10.") || client_ip.starts_with("192.168.") || client_ip.starts_with("172.");
+                            
+                            if !is_local && state.ip_rate_limiter.check_key(&client_ip).is_err() {
                                 info!("[DEBUG] Rate limit exceeded for IP: {}", client_ip);
                                 send_sio_event(&state.clients, &client_id, "join-error", serde_json::json!({ "reason": "Rate limit exceeded" })).await;
                                 continue;
@@ -550,20 +556,16 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
 
                             let b_id = {
                                 let r_guard = state.rooms.read().await;
-                                info!("[DEBUG] Current rooms count: {}", r_guard.len());
-                                if let Some(room) = r_guard.get(&pin) {
-                                    info!("[DEBUG] Found room exactly matching pin");
-                                    Some(room.broadcaster_id.clone())
-                                } else if pin.is_empty() && r_guard.len() == 1 {
-                                    info!("[DEBUG] Auto-joining the only room (empty pin provided)");
-                                    if let Some((actual_pin, room)) = r_guard.iter().next() {
-                                        pin = actual_pin.clone();
+                                if !pin.is_empty() {
+                                    if let Some(room) = r_guard.get(&pin) {
                                         Some(room.broadcaster_id.clone())
                                     } else {
                                         None
                                     }
+                                } else if let Some((actual_pin, room)) = r_guard.iter().next() {
+                                    pin = actual_pin.clone();
+                                    Some(room.broadcaster_id.clone())
                                 } else {
-                                    info!("[DEBUG] No matching room, b_id is None");
                                     None
                                 }
                             };

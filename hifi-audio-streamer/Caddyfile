@@ -1,5 +1,6 @@
 {
 	auto_https off
+	admin off
 }
 
 https://:3000 {
@@ -28,6 +29,8 @@ https://:3000 {
 }
 
 http://:3002 {
+	protocols h1
+
 	handle /socket.io/* {
 		reverse_proxy 127.0.0.1:3001 {
 			header_up Host {host}
@@ -49,6 +52,3 @@ http://:3002 {
 		}
 	}
 }
-
-
-

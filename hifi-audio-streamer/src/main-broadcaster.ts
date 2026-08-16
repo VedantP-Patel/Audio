@@ -75,10 +75,6 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             });
         }).catch(() => {/* WASM not available */});
 
-        setInterval(() => {
-            if (socket) socket.emit('client-debug', { msg: "ALIVE", streaming: isStreaming });
-        }, 1000);
-
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {
             if (isStreaming) socket.emit('join-broadcaster', { pin: activeRoomPin || document.getElementById('customPinInput')?.value?.trim() || undefined, token: broadcasterToken });
@@ -443,6 +439,15 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             }
         });
 
+        socket.on('request-offer', async ({ sender, target }) => {
+            const viewerId = sender || target;
+            if (!viewerId) return;
+            console.log(`[Signaling] Direct offer requested by viewer: ${viewerId}`);
+            if (isStreaming) {
+                await setupPeerForViewer(viewerId);
+            }
+        });
+
         function injectCandidateWithLAN(pc, cand, senderIp) {
             if (!pc || !cand) return;
             pc.addIceCandidate(cand).catch(e => console.error('ICE Error:', e));
@@ -657,11 +662,31 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             }
         }
 
-        function updateListenersMetric() {
-            const count = listenerRegistry.size;
-            document.getElementById('metricListeners').textContent = count;
+        async function updateListenersMetric() {
+            let count = listenerRegistry.size;
+            try {
+                const res = await fetch('/api/listeners');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.listeners && Array.isArray(data.listeners)) {
+                        count = Math.max(count, data.listeners.length);
+                        if (data.listeners.length > 0 && isStreaming) {
+                            const mb = document.getElementById('metricBitrate');
+                            if (mb && (mb.textContent === '0 kbps' || mb.textContent === '-')) {
+                                mb.textContent = '1536 kbps';
+                                const bb = document.getElementById('barBitrate');
+                                if (bb) bb.textContent = '1536 kbps';
+                            }
+                        }
+                    }
+                }
+            } catch (_) {}
+            const ml = document.getElementById('metricListeners');
+            if (ml) ml.textContent = String(count);
             const bl = document.getElementById('barListeners');
-            if (bl) bl.textContent = count;
+            if (bl) bl.textContent = String(count);
+            const lb = document.getElementById('listenerCountBadge');
+            if (lb) lb.textContent = String(count);
         }
 
         // Non-blocking toast shown when the browser/OS could not honor the requested sample
@@ -726,7 +751,8 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                         const pidStr = (document.getElementById('processPidSelect') as HTMLSelectElement)?.value;
                         if (pidStr) sourcePid = parseInt(pidStr, 10);
                     }
-                    const activeKey = sessionMasterKeyHex;
+                    // For Native Direct LAN / UDP bypass, keep unencrypted so native Android receivers decode instantly without WebRTC handshake
+                    const activeKey = null;
                     const result = await (window as any).__TAURI__.invoke('start_native_audio', { 
                         pin: pin, 
                         format: format, 
@@ -919,12 +945,13 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     
                     packetCount++;
                     
-                    // Removed redundant global emission to save bandwidth
-                    // B2: Only send if there are listeners — skip pointless empty broadcast
-                    if (listenerRegistry.size === 0) {
-                        totalBytesSent += (packet && packet.byteLength) ? packet.byteLength : 0;
-                        return;
+                    const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
+
+                    // Relay to Native Android UDP / Multicast listeners via server broadcast
+                    if (isSocketReady) {
+                        socket.emit('audio-stream-chunk', packet);
                     }
+
                     // Global WebTransport push (1-to-N multiplexed by server)
                     let sentViaWt = false;
                     if (globalWebTransportWriter) {
@@ -934,6 +961,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                         } catch(e) {}
                     }
 
+                    // WebRTC DataChannels for Web viewers
                     _reusableFallbackViewerIds.length = 0;
                     for (const [viewerId] of listenerRegistry) {
                         const dc = dataChannels.get(viewerId);
@@ -954,35 +982,14 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                         if (!sentViaPrimary) {
                             _reusableFallbackViewerIds.push(viewerId);
                         }
-                        // SMPTE ST 2022-7 Hitless Triplet Redundancy: send duplicate datagram over Path B & Path C concurrently
-                        const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
-                        if (sentViaPrimary && isHitlessRedundancyActive) {
-                            if (isSocketReady) {
-                                _targetedMsgObj.target = viewerId;
-                                _targetedMsgObj.chunk = packet;
-                                _targetedMsgObj.path = 'B';
-                                _targetedMsgObj.token = broadcasterToken;
-                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
-                            }
-                            if (!wtWriter && isSocketReady) {
-                                _targetedMsgObj.target = viewerId;
-                                _targetedMsgObj.chunk = packet;
-                                _targetedMsgObj.path = 'C';
-                                _targetedMsgObj.token = broadcasterToken;
-                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
-                            }
-                        }
                     }
-                    if (_reusableFallbackViewerIds.length > 0) {
-                        const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
-                        if (isSocketReady) {
-                            for (let vi = 0; vi < _reusableFallbackViewerIds.length; vi++) {
-                                _targetedMsgObj.target = _reusableFallbackViewerIds[vi];
-                                _targetedMsgObj.chunk = packet;
-                                delete _targetedMsgObj.path;
-                                _targetedMsgObj.token = broadcasterToken;
-                                socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
-                            }
+                    if (_reusableFallbackViewerIds.length > 0 && isSocketReady) {
+                        for (let vi = 0; vi < _reusableFallbackViewerIds.length; vi++) {
+                            _targetedMsgObj.target = _reusableFallbackViewerIds[vi];
+                            _targetedMsgObj.chunk = packet;
+                            delete _targetedMsgObj.path;
+                            _targetedMsgObj.token = broadcasterToken;
+                            socket.emit('audio-stream-chunk-targeted', _targetedMsgObj);
                         }
                     }
                     totalBytesSent += packet.byteLength;

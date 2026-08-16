@@ -328,31 +328,29 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 if (data.sampleRate) {
                     this.setSampleRate(data.sampleRate);
                 }
+                let newTarget = this.TARGET_HEADROOM;
                 if (data.targetMs) {
                     // Custom user-selected millisecond target (down to near-zero 1.5ms - 15ms)
-                    this.TARGET_HEADROOM = Math.max(72 * this.scale, Math.round((data.targetMs / 1000) * this.sampleRateVal));
-                    this.MAX_HEADROOM = this.TARGET_HEADROOM * 2.5;
+                    newTarget = Math.max(72 * this.scale, Math.round((data.targetMs / 1000) * this.sampleRateVal));
                 } else if (this.profile === 'instant' || this.profile === 'zero') {
-                    this.TARGET_HEADROOM = Math.max(72 * this.scale, Math.round(0.0015 * this.sampleRateVal)); // 1.5ms Near-Zero Instant Pass-Through
-                    this.MAX_HEADROOM = 336 * this.scale;
+                    newTarget = Math.max(72 * this.scale, Math.round(0.0015 * this.sampleRateVal)); // 1.5ms Near-Zero Instant Pass-Through
                 } else if (this.profile === 'esports') {
-                    this.TARGET_HEADROOM = Math.max(144 * this.scale, Math.round(0.0035 * this.sampleRateVal)); // 3.5ms Ultra-Low Latency
-                    this.MAX_HEADROOM = 672 * this.scale;
+                    newTarget = Math.max(144 * this.scale, Math.round(0.0035 * this.sampleRateVal)); // 3.5ms Ultra-Low Latency
                 } else if (this.profile === 'studio' || this.profile === 'native' || this.profile === 'auto' || this.profile === 'auto-max') {
-                    this.TARGET_HEADROOM = 240 * this.scale; // 5ms Ultra-Low Latency for Native / Auto / Studio
-                    this.MAX_HEADROOM = 720 * this.scale;
+                    newTarget = 240 * this.scale; // 5ms Ultra-Low Latency for Native / Auto / Studio
                 } else if (this.profile === 'multi-room') {
-                    this.TARGET_HEADROOM = 2400 * this.scale; // 50ms Network Sync
-                    this.MAX_HEADROOM = 5280 * this.scale;
+                    newTarget = 1440 * this.scale; // 30ms Stable Network Sync
                 } else if (this.profile === 'bluetooth') {
-                    this.TARGET_HEADROOM = 9600 * this.scale; // 200ms Target Headroom for Bluetooth
-                    this.MAX_HEADROOM = 24000 * this.scale;
+                    newTarget = 4800 * this.scale; // 100ms Target Headroom for Bluetooth
                 } else if (this.profile === 'max') {
-                    this.TARGET_HEADROOM = 7200 * this.scale; // 150ms Max Stability
-                    this.MAX_HEADROOM = 19200 * this.scale;
+                    newTarget = 7200 * this.scale; // 150ms Max Stability
                 } else {
-                    this.TARGET_HEADROOM = 240 * this.scale; // 5ms Ultra-Low Latency default
-                    this.MAX_HEADROOM = 720 * this.scale;
+                    newTarget = 240 * this.scale; // 5ms Ultra-Low Latency default
+                }
+                this.TARGET_HEADROOM = newTarget;
+                this.MAX_HEADROOM = Math.max(newTarget * 2.5, 720 * this.scale);
+                if (this.smoothedCount < newTarget * 0.5) {
+                    this.smoothedCount = Math.max(this.count, newTarget * 0.5);
                 }
             } else if (data && data.command === 'apply-room-calibration') {
                 this.roomCalibrationEnabled = !!data.enabled;

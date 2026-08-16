@@ -146,12 +146,26 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     default_config.sample_rate().0,
                     default_config.channels());
 
+                // Broadcast UDP Beacons so Android Receivers can Auto-Discover this Broadcaster
+                let is_running_beacon = stop_flag.clone();
+                std::thread::spawn(move || {
+                    if let Ok(beacon_socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                        let _ = beacon_socket.set_broadcast(true);
+                        while is_running_beacon.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", "255.255.255.255:41234");
+                            std::thread::sleep(std::time::Duration::from_millis(1000));
+                        }
+                    }
+                });
+
                 let mut target_ip = "127.0.0.1:41234".to_string();
                 
-                if !pin.is_empty() && pin != "auto" {
+                // Only use PIN as an IP if it actually looks like an IP address. 
+                // Ignore the 6-digit WebRTC room PINs.
+                if !pin.is_empty() && pin != "auto" && pin.contains('.') {
                     target_ip = pin.to_string();
                 } else {
-                    log::info!("Scanning for mDNS receivers...");
+                    log::info!("Scanning for receivers...");
                     if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
                         let service_type = "_hifi-streamer._udp.local.";
                         if let Ok(receiver) = mdns.browse(service_type) {
@@ -172,22 +186,27 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     
                     // Fallback to signaling server if mDNS failed (e.g., across subnets)
                     if target_ip == "127.0.0.1:41234" {
-                        if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:3000") {
-                            use std::io::{Write, Read};
-                            let _ = stream.write_all(b"GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
-                            let mut resp = String::new();
-                            if stream.read_to_string(&mut resp).is_ok() {
-                                if let Some(json_start) = resp.find("\r\n\r\n") {
-                                    let json_str = &resp[json_start + 4..];
-                                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                        if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
-                                            if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
-                                                if let Some(ip_only) = first.split(':').next() {
-                                                    target_ip = format!("{}:41234", ip_only);
-                                                } else {
-                                                    target_ip = first.to_string();
+                        for sig_port in &[3001, 3000] {
+                            if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port)) {
+                                use std::io::{Write, Read};
+                                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                                let req = format!("GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", sig_port);
+                                let _ = stream.write_all(req.as_bytes());
+                                let mut resp = String::new();
+                                if stream.read_to_string(&mut resp).is_ok() {
+                                    if let Some(json_start) = resp.find("\r\n\r\n") {
+                                        let json_str = &resp[json_start + 4..];
+                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                            if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
+                                                if let Some(first) = listeners.first().and_then(|f| f.as_str()) {
+                                                    if let Some(ip_only) = first.split(':').next() {
+                                                        target_ip = format!("{}:41234", ip_only);
+                                                    } else {
+                                                        target_ip = first.to_string();
+                                                    }
+                                                    log::info!("Discovered WebRTC signaling receiver: {}", target_ip);
+                                                    break;
                                                 }
-                                                log::info!("Discovered WebRTC signaling receiver: {}", target_ip);
                                             }
                                         }
                                     }
@@ -201,7 +220,11 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let use_udp = transport_str == "udp";
                 
                 let udp_socket = if use_udp {
-                    std::net::UdpSocket::bind("0.0.0.0:0").ok()
+                    let s = std::net::UdpSocket::bind("0.0.0.0:41234").or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0")).ok();
+                    if let Some(ref sock) = s {
+                        let _ = sock.set_broadcast(true);
+                    }
+                    s
                 } else { None };
 
                 let tcp_stream = if !use_udp {
@@ -291,6 +314,7 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     .next()
                     .unwrap_or_else(|| format!("{}:41234", target_ip));
                 let target_addr: std::net::SocketAddr = normalized_target.parse().unwrap();
+                let dynamic_target_addrs = std::sync::Arc::new(std::sync::RwLock::new(vec![target_addr]));
 
                 // ECDH Ephemeral Key Exchange
                 let mut ecdh_public_key = [0u8; 32];
@@ -332,13 +356,17 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     } else {
                         // UDP ECDH: Blast INIT packets with pubkey until we receive an INIT_ACK
                         if let Some(ref sock) = udp_socket {
-                            sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+                            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(50)));
                             let mut init_pkt = vec![0xFF, 0x02];
                             init_pkt.extend_from_slice(&ecdh_public_key);
                             
                             let mut attempts = 0;
                             while attempts < 40 {
-                                let _ = sock.send_to(&init_pkt, target_addr);
+                                if let Ok(targets) = dynamic_target_addrs.read() {
+                                    for current_target in targets.iter() {
+                                        let _ = sock.send_to(&init_pkt, *current_target);
+                                    }
+                                }
                                 let mut buf = [0u8; 1024];
                                 if let Ok((size, _)) = sock.recv_from(&mut buf) {
                                     if size >= 34 && buf[0] == 0xFF && buf[1] == 0x03 {
@@ -351,7 +379,6 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                             final_key[i] = shared.as_bytes()[i] ^ static_kb[i];
                                         }
                                         derived_key = Some(final_key);
-                                        log::info!("ECDH UDP Handshake Complete");
                                         break;
                                     }
                                 }
@@ -366,6 +393,7 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 // NTP UDP PING/PONG Server
                 let udp_recv = udp_socket.as_ref().and_then(|s| s.try_clone().ok());
                 let stop_recv = stop.clone();
+                let dynamic_target_recv = dynamic_target_addrs.clone();
                 if let Some(sock) = udp_recv {
                     std::thread::spawn(move || {
                         sock.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
@@ -373,6 +401,14 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         while stop_recv.load(std::sync::atomic::Ordering::Relaxed) {
                             if let Ok((size, src)) = sock.recv_from(&mut buf) {
                                 if size >= 10 && buf[0] == 0xFF && buf[1] == 0 {
+                                    // Update dynamic target IP to match the Android App that just pinged us!
+                                    if let Ok(mut addr_guard) = dynamic_target_recv.write() {
+                                        if !addr_guard.contains(&src) {
+                                            log::info!("Dynamic Auto-Discovery: Added listener {}", src);
+                                            addr_guard.push(src);
+                                        }
+                                    }
+
                                     let mut pong = [0u8; 32];
                                     pong[0] = 0xFF;
                                     pong[1] = 1;
@@ -389,7 +425,47 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         }
                     });
                 }
-                
+
+                // Background listener poller to pick up newly connected Android receivers
+                let stop_poller = stop.clone();
+                let dynamic_target_poller = dynamic_target_addrs.clone();
+                std::thread::spawn(move || {
+                    while stop_poller.load(Ordering::Relaxed) {
+                        for sig_port in &[3001, 3000] {
+                            if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port)) {
+                                use std::io::{Write, Read};
+                                let req = format!("GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", sig_port);
+                                let _ = stream.write_all(req.as_bytes());
+                                let mut resp = String::new();
+                                if stream.read_to_string(&mut resp).is_ok() {
+                                    if let Some(json_start) = resp.find("\r\n\r\n") {
+                                        let json_str = &resp[json_start + 4..];
+                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                            if let Some(listeners) = json.get("listeners").and_then(|l| l.as_array()) {
+                                                let mut new_addrs = Vec::new();
+                                                for item in listeners {
+                                                    if let Some(s) = item.as_str() {
+                                                        let cand = if s.contains(':') { s.to_string() } else { format!("{}:41234", s) };
+                                                        if let Ok(addr) = cand.parse::<std::net::SocketAddr>() {
+                                                            new_addrs.push(addr);
+                                                        }
+                                                    }
+                                                }
+                                                if !new_addrs.is_empty() {
+                                                    if let Ok(mut guard) = dynamic_target_poller.write() {
+                                                        *guard = new_addrs;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                    }
+                });
+
                 let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
 
                 let mut packet_buf = vec![0u8; 4096];
@@ -409,7 +485,8 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let _total_frames_sent: u64 = 0;
                 let _stream_start_time_us: u64 = 0;
 
-                                let stop_net = stop_flag.clone();
+                let stop_net = stop_flag.clone();
+                let dynamic_target_send = dynamic_target_addrs.clone();
 
                 std::thread::spawn(move || {
                     use std::io::Write;
@@ -417,10 +494,15 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         if let Ok(packet) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
                                 if use_udp {
                                     if let Some(ref sock) = udp_socket {
-                                        let sent = sock.send_to(&packet, target_addr);
-                                        match sent {
-                                            Ok(n) => log::debug!("UDP send {} bytes -> {}", n, target_addr),
-                                            Err(e) => log::warn!("UDP send to {} failed: {}", target_addr, e),
+                                        let mut sent_any = false;
+                                        if let Ok(targets) = dynamic_target_send.read() {
+                                            for current_target in targets.iter() {
+                                                let _ = sock.send_to(&packet, *current_target);
+                                                sent_any = true;
+                                            }
+                                        }
+                                        if !sent_any {
+                                            let _ = sock.send_to(&packet, "255.255.255.255:41234");
                                         }
                                     } else {
                                         log::warn!("UDP socket missing while trying to send");
@@ -428,7 +510,6 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                 } else {
                                     if let Ok(mut stream_guard) = tcp_arc.lock() {
                                         if let Some(ref mut stream) = *stream_guard {
-                                            log::debug!("TCP write {} bytes -> {}", packet.len(), target_addr);
                                             if stream.write_all(&packet).is_err() {
                                                 log::error!("TCP connection broken");
                                                 stop_net.store(false, Ordering::Relaxed);

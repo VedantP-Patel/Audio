@@ -50,14 +50,14 @@
         "fullscreen": false,
         "height": 900,
         "resizable": true,
-        "title": "Hi-Fi Lossless Studio — Receiver & Diagnostics v8.0.0",
+        "title": "Hi-Fi Lossless Studio — Broadcaster v8.0.0",
         "width": 1400,
         "minWidth": 1024,
         "minHeight": 700,
         "transparent": true,
         "decorations": true,
         "useHttpsScheme": true,
-        "url": "receiver.html"
+        "url": "broadcaster.html"
       }
     ],
     "trayIcon": {

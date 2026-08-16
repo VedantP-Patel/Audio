@@ -107,11 +107,83 @@ fn decode_and_push(
     hifi_core::dsp::decode_and_push(payload, Some(format), ring, opus_decoder, flac_decoder, fec);
 }
 
+#[derive(Default)]
+pub struct DedupFilter {
+    highest_seq: u32,
+    bitmap: [u32; 16],
+    initialized: bool,
+}
+
+impl DedupFilter {
+    pub fn new() -> Self {
+        Self {
+            highest_seq: 0,
+            bitmap: [0; 16],
+            initialized: false,
+        }
+    }
+
+    pub fn is_duplicate_or_update(&mut self, seq: u32) -> bool {
+        if !self.initialized {
+            self.highest_seq = seq;
+            self.bitmap[0] = 1;
+            self.initialized = true;
+            return false;
+        }
+
+        let diff = seq.wrapping_sub(self.highest_seq) as i32;
+        if diff == 0 {
+            return true;
+        } else if diff > 0 {
+            let udiff = diff as usize;
+            if udiff >= 512 {
+                self.bitmap.fill(0);
+            } else {
+                let word_shift = udiff / 32;
+                let bit_shift = udiff % 32;
+                if word_shift > 0 {
+                    for i in (word_shift..16).rev() {
+                        self.bitmap[i] = self.bitmap[i - word_shift];
+                    }
+                    for i in 0..word_shift.min(16) {
+                        self.bitmap[i] = 0;
+                    }
+                }
+                if bit_shift > 0 {
+                    let mut carry = 0u32;
+                    for i in 0..16 {
+                        let new_carry = self.bitmap[i] >> (32 - bit_shift);
+                        self.bitmap[i] = (self.bitmap[i] << bit_shift) | carry;
+                        carry = new_carry;
+                    }
+                }
+            }
+            self.highest_seq = seq;
+            self.bitmap[0] |= 1;
+            false
+        } else {
+            let age = (-diff) as usize;
+            if age >= 512 {
+                return true;
+            }
+            let word_idx = age / 32;
+            let bit_idx = age % 32;
+            let mask = 1u32 << bit_idx;
+            if (self.bitmap[word_idx] & mask) != 0 {
+                return true;
+            }
+            self.bitmap[word_idx] |= mask;
+            false
+        }
+    }
+}
+
 fn parse_audio_packet(
     packet: &[u8],
     ring: &AudioRingBuffer,
     mut opus_decoder: Option<&mut OpusDecoderWrapper>,
     flac_decoder: Option<&mut FlacDecoderWrapper>,
+    dedup: &mut DedupFilter,
     last_seq: &mut Option<u32>,
 ) {
     ring.packets_recv.fetch_add(1, Ordering::Relaxed);
@@ -136,12 +208,14 @@ fn parse_audio_packet(
     }
     
     let _seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+    if dedup.is_duplicate_or_update(_seq) {
+        return; // Drop duplicate packet
+    }
+
     let mut fec_decode = false;
-    
     if let Some(last) = *last_seq {
-        if _seq > last + 1 {
+        if _seq > last + 1 && _seq.wrapping_sub(last) < 256 {
             fec_decode = true;
-            log::warn!("Packet gap detected: {} -> {}. Triggering FEC.", last, _seq);
         }
     }
     *last_seq = Some(_seq);
@@ -179,19 +253,6 @@ fn parse_audio_packet(
         let buffered_frames = ring.buffered_frames.load(Ordering::Relaxed) as u64;
         let sr = ring.stream_sample_rate.load(Ordering::Relaxed) as u64;
         
-        if clock_offset_us != 0 && sr > 0 {
-            // sender_ts (u64) - clock_offset_us (i64) = ideal_receiver_ts (u64)
-            let sender_ts_i64 = sender_ts as i64;
-            let ideal_receiver_ts = (sender_ts_i64 - clock_offset_us) as u64;
-            
-            // expected playout time according to sender wall-clock + target buffer
-            let ideal_playout_us = ideal_receiver_ts + target_buffer_ms * 1000;
-            // actual playout time based on current receiver wall-clock and buffer fullness
-            let actual_playout_us = hifi_core::dsp::get_time_us() + (buffered_frames * 1_000_000) / sr;
-            
-            let timing_error_us = actual_playout_us as i64 - ideal_playout_us as i64;
-            ring.record_timing_error(timing_error_us);
-        }
     }
 
     // Log ring buffer fill level after decode
@@ -330,35 +391,42 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             }
         };
 
+        #[cfg(target_os = "android")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let fd = udp_socket.as_raw_fd();
+            let size: libc::c_int = 4 * 1024 * 1024; // 4MB UDP receive buffer to prevent packet drops during Wi-Fi bursts
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+
         log::info!("TCP/UDP Receiver listening on 0.0.0.0:{}", port);
         conn_state_clone.store(2, Ordering::Relaxed); // Listening
         
         let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(41234);
 
         if !target_ip_clone.is_empty() {
-            // Spawn HTTP keepalive thread to bypass Windows Firewall
+            let target_ip_opt = Some(target_ip_clone.clone());
+            if let Some(target_ip_ka) = target_ip_opt {
             let is_running_ka = is_running_clone.clone();
-            let target_ip_ka = target_ip_clone.clone();
             std::thread::spawn(move || {
-                let mut last_ka = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                let mut initial_ka = 0;
                 while is_running_ka.load(Ordering::Acquire) {
-                    if last_ka.elapsed().as_millis() >= 1000 {
-                        last_ka = std::time::Instant::now();
-                        for http_port in &[3001, 3002, 3000] {
-                            let clean_ip = normalize_host(target_ip_ka.trim());
-                            if let Ok(server_addr) = format!("{}:{}", clean_ip, http_port).parse::<std::net::SocketAddr>() {
-                                if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(500)) {
-                                    let req = format!("GET /api/register_receiver?port={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", local_port, clean_ip, http_port);
-                                    let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
-                                    log::info!("Sent HTTP registration ping to {}:{} (local port {})", target_ip_ka, http_port, local_port);
-                                    break;
-                                }
+                    let ka_interval = if initial_ka < 3 { 300 } else { 30000 };
+                    for http_port in &[3001, 3002, 3000] {
+                        let clean_ip = normalize_host(target_ip_ka.trim());
+                        if let Ok(server_addr) = format!("{}:{}", clean_ip, http_port).parse::<std::net::SocketAddr>() {
+                            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(300)) {
+                                let req = format!("GET /api/register_receiver?port={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", local_port, clean_ip, http_port);
+                                let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
+                                break;
                             }
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if initial_ka < 3 { initial_ka += 1; }
+                    std::thread::sleep(std::time::Duration::from_millis(ka_interval));
                 }
             });
+        }
         }
 
         let udp_receiver = {
@@ -367,48 +435,44 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             let ring_udp = ring_clone.clone();
             let e2ee_cipher_udp = e2ee_cipher_clone.clone();
             let conn_state_udp = conn_state_clone.clone();
+            let target_ip_udp = target_ip_clone.clone();
             thread::spawn(move || {
                 let _ = udp_socket_for_thread.set_nonblocking(false);
-                let _ = udp_socket_for_thread.set_read_timeout(Some(Duration::from_millis(1)));
+                let _ = udp_socket_for_thread.set_read_timeout(Some(Duration::from_millis(50)));
                 let mut buf = [0u8; 16384];
                 let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
                 let mut flac_decoder = FlacDecoderWrapper::new();
+                let mut dedup_filter = DedupFilter::new();
                 let mut last_seq: Option<u32> = None;
                 let mut last_ping = std::time::Instant::now();
                 let mut active_sender: Option<std::net::SocketAddr> = None;
-                let mut last_stats_calc = std::time::Instant::now();
-                let mut last_pkts_recv = ring_udp.packets_recv.load(Ordering::Relaxed);
-                let mut last_drops = ring_udp.dropped_frames.load(Ordering::Relaxed);
                 let mut initial_pings_sent = 0;
+                
+                let fallback_ping_addr = if target_ip_udp.contains(':') {
+                    target_ip_udp.trim().to_string()
+                } else {
+                    format!("{}:41234", target_ip_udp.trim())
+                };
+                let parsed_fallback = fallback_ping_addr.parse::<std::net::SocketAddr>().ok();
 
                 while is_running_udp.load(Ordering::Relaxed) {
-                    let ping_interval = if initial_pings_sent < 10 { 50 } else { 1000 };
+                    let ping_interval = if initial_pings_sent < 5 { 100 } else { 15000 };
                     if last_ping.elapsed().as_millis() >= ping_interval {
                         last_ping = std::time::Instant::now();
-                        if let Some(addr) = active_sender {
-                            if initial_pings_sent < 10 { initial_pings_sent += 1; }
+                        if initial_pings_sent < 5 { initial_pings_sent += 1; }
+                        
+                        let ping_dest = active_sender.or(parsed_fallback);
+                        
+                        if let Some(dest) = ping_dest {
+                            let _ = udp_socket_for_thread.send_to(b"HIFI_PING", dest);
                             let mut ping_buf = [0u8; 32];
                             ping_buf[0] = 0xFF;
                             ping_buf[1] = 0; // PING
-                            
-                            // Compute loss % over the last second
-                            let current_recv = ring_udp.packets_recv.load(Ordering::Relaxed);
-                            let current_drops = ring_udp.dropped_frames.load(Ordering::Relaxed);
-                            let recv_delta = current_recv.saturating_sub(last_pkts_recv);
-                            let drops_delta = current_drops.saturating_sub(last_drops);
-                            last_pkts_recv = current_recv;
-                            last_drops = current_drops;
-                            
-                            let mut loss_pct: u8 = 0;
-                            let total_expected = recv_delta + drops_delta;
-                            if total_expected > 0 {
-                                loss_pct = ((drops_delta as f32 / total_expected as f32) * 100.0).min(100.0) as u8;
-                            }
-                            ping_buf[2] = loss_pct; // RTCP-like telemetry payload
+                            ping_buf[2] = 0;
                             
                             let t1 = hifi_core::dsp::get_time_us();
                             ping_buf[8..16].copy_from_slice(&t1.to_le_bytes());
-                            let _ = udp_socket_for_thread.send_to(&ping_buf, addr);
+                            let _ = udp_socket_for_thread.send_to(&ping_buf, dest);
                         }
                     }
 
@@ -434,15 +498,15 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             let payload = &mut buf[..len];
                             let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                             if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_udp, seq) {
-                                parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut last_seq);
+                                parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut dedup_filter, &mut last_seq);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                            // Tight loop, no sleep for 1ms timeouts
+                            // Non-blocking timeout, continue looping
                         }
                         Err(e) => {
                             log::warn!("UDP receive error: {}", e);
-                            thread::sleep(Duration::from_millis(100));
+                            thread::sleep(Duration::from_millis(10));
                         }
                     }
                 }
@@ -469,6 +533,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     let mut len_buf = [0u8; 4];
                     let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
                     let mut flac_decoder = FlacDecoderWrapper::new();
+                    let mut dedup_filter = DedupFilter::new();
                     let mut last_seq: Option<u32> = None;
                     while is_running_clone.load(Ordering::Relaxed) {
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
@@ -483,7 +548,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             if read_full(&mut stream, payload, &is_running_clone).is_ok() {
                                 let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                                 if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_clone, seq) {
-                                    parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut last_seq);
+                                    parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut dedup_filter, &mut last_seq);
                                 }
                             } else {
                                 log::error!("TCP connection lost while reading payload");
@@ -542,7 +607,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             // `burst * 2` gives the Android audio subsystem enough safety margin.
             let burst = stream.get_frames_per_burst();
             if burst > 0 {
-                let target = burst * 1;
+                let target = burst * 2;
                 match stream.set_buffer_size_in_frames(target) {
                     Ok(actual) => log::info!("OPT-2: Oboe buffer set to {} frames ({} bursts × {})", actual, actual / burst.max(1), burst),
                     Err(e)     => log::warn!("OPT-2: Could not set Oboe buffer size: {:?}", e),
@@ -920,11 +985,13 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_rebuildAudioStre
             builder = builder.set_sample_rate(sr);
         }
 
+        context.ring.playback_started.store(false, Ordering::Relaxed);
+
         match builder.set_callback(callback).open_stream() {
             Ok(mut new_stream) => {
                 let burst = new_stream.get_frames_per_burst();
                 if burst > 0 {
-                    let target = burst * 1;
+                    let target = burst * 2;
                     let _ = new_stream.set_buffer_size_in_frames(target);
                 }
                 let _ = new_stream.start();

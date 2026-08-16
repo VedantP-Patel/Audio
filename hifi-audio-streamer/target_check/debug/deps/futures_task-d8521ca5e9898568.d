@@ -1,0 +1,11 @@
+D:\Audio\hifi-audio-streamer\target_check\debug\deps\futures_task-d8521ca5e9898568.d: C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\lib.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\spawn.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\arc_wake.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker_ref.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\future_obj.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\noop_waker.rs
+
+D:\Audio\hifi-audio-streamer\target_check\debug\deps\libfutures_task-d8521ca5e9898568.rmeta: C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\lib.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\spawn.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\arc_wake.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker_ref.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\future_obj.rs C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\noop_waker.rs
+
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\lib.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\spawn.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\arc_wake.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\waker_ref.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\future_obj.rs:
+C:\Users\Vedan\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-task-0.3.33\src\noop_waker.rs:

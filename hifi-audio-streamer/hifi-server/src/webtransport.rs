@@ -37,7 +37,7 @@ pub async fn start_webtransport_server(state: AppState) {
         }
     };
 
-    info!("✔ HTTP/3 WebTransport (QUIC) Engine listening on UDP port 4433");
+    info!("[OK] HTTP/3 WebTransport (QUIC) Engine listening on UDP port 4433");
 
     loop {
         let incoming = endpoint.accept().await;

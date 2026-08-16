@@ -94,9 +94,8 @@ impl AsrcPllEngine {
 
     /// Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
     pub fn set_ppm_offset(&mut self, ppm: f32) {
-        // Clamp the PPM strictly to ±500 PPM to prevent audible pitch shifts (wow and flutter).
-        // 500 PPM = 0.05% pitch change, which is completely inaudible, ensuring studio-grade audio quality.
-        self.ppm_offset = ppm.clamp(-500.0, 500.0);
+        // Clamp the PPM to ±5000 PPM (±0.5%) for fast, smooth, click-free backlog recovery without dropping audio chunks.
+        self.ppm_offset = ppm.clamp(-5000.0, 5000.0);
         self.phase_increment = (self.in_rate as f64) / (self.sample_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
     }
 

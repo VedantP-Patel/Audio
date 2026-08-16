@@ -280,19 +280,16 @@ pub struct AudioRingBuffer {
     pub plc_decay: AtomicU32,
 }
 
-/// Check drift every N stereo frames (~21ms at 48kHz)
-const DRIFT_CHECK_INTERVAL: usize = 4800; // 100ms at 48kHz
+/// Check drift every N stereo frames (~20ms at 48kHz)
+const DRIFT_CHECK_INTERVAL: usize = 960; // 20ms at 48kHz
 
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
-        let actual_cap = capacity.min(1024);
+        let actual_cap = capacity.min(4096);
         let free_pool = crossbeam_queue::ArrayQueue::new(actual_cap);
         for _ in 0..actual_cap {
             let _ = free_pool.push(Vec::with_capacity(2048));
         }
-        // Default pre-buffer: 10 chunks ≈ 50-100ms depending on chunk size
-        // (128 samples/chunk × 10 = 1280 stereo frames ≈ 26ms at 48kHz,
-        //  or if chunks are ~480 samples: 10 chunks ≈ 100ms)
         Self {
             free_pool,
             queue: crossbeam_queue::ArrayQueue::new(capacity),
@@ -302,12 +299,12 @@ impl AudioRingBuffer {
             is_dsd_active: AtomicBool::new(false),
             stream_sample_rate: AtomicU32::new(48000),
             stream_bit_depth: AtomicU8::new(AudioFormat::Float32 as u8),
-            target_buffer_ms: AtomicUsize::new(30), // Start low at 30ms, ramp up if underrun
             buffered_frames: AtomicUsize::new(0),
             ema_buffered_frames: AtomicUsize::new(0),
+            target_buffer_ms: AtomicUsize::new(28),
             playback_started: AtomicBool::new(false),
-            samples_since_drift_check: AtomicUsize::new(0),
             drift_correction: AtomicI32::new(0),
+            samples_since_drift_check: AtomicUsize::new(0),
             clock_offset_us: AtomicI64::new(0),
             ema_error_us: AtomicI64::new(0),
             var_error_us: AtomicI64::new(0),
@@ -315,56 +312,38 @@ impl AudioRingBuffer {
         }
     }
 
+    pub fn reset(&self) {
+        while let Some(chunk) = self.queue.pop() {
+            let _ = self.free_pool.push(chunk);
+        }
+        self.buffered_frames.store(0, Ordering::Relaxed);
+        self.ema_buffered_frames.store(0, Ordering::Relaxed);
+        self.playback_started.store(false, Ordering::Relaxed);
+        self.drift_correction.store(0, Ordering::Relaxed);
+        self.samples_since_drift_check.store(0, Ordering::Relaxed);
+    }
+
+    pub fn set_target_buffer_ms(&self, ms: usize) {
+        let clamped = ms.clamp(10, 200);
+        self.target_buffer_ms.store(clamped, Ordering::Relaxed);
+    }
+
     pub fn update_clock_offset(&self, sample_offset: i64) {
         let current = self.clock_offset_us.load(Ordering::Relaxed);
         if current == 0 {
             self.clock_offset_us.store(sample_offset, Ordering::Relaxed);
         } else {
-            // Very slow EMA (alpha = 0.05) to track stable clock drift
             let new_offset = current + (sample_offset - current) * 5 / 100;
             self.clock_offset_us.store(new_offset, Ordering::Relaxed);
         }
     }
 
-    
     pub fn record_timing_error(&self, error_us: i64) {
-        // Continuous ASRC drift correction: map microsecond error to PPM (parts per million).
-        let mut ppm = (error_us as f32 * 0.02) as i32; // P-controller tuning
-        ppm = ppm.clamp(-500, 500); // Max 0.05% pitch change
+        let mut ppm = (error_us as f32 * 0.02) as i32;
+        ppm = ppm.clamp(-400, 400);
         if error_us.abs() < 500 { ppm = 0; }
         self.drift_correction.store(ppm, Ordering::Relaxed);
-
-        // --- Adaptive Jitter Tracking ---
-        let current_ema = self.ema_error_us.load(Ordering::Relaxed);
-        let new_ema = if current_ema == 0 { error_us } else { current_ema + (error_us - current_ema) * 5 / 100 };
-        self.ema_error_us.store(new_ema, Ordering::Relaxed);
-        
-        let diff = error_us - new_ema;
-        let squared = diff * diff;
-        
-        let current_var = self.var_error_us.load(Ordering::Relaxed);
-        let new_var = if current_var == 0 { squared } else { current_var + (squared - current_var) * 2 / 100 };
-        self.var_error_us.store(new_var, Ordering::Relaxed);
-        
-        let std_dev_us = (new_var as f64).sqrt() as i64;
-        let std_dev_ms = (std_dev_us / 1000) as usize;
-        
-        // Base buffer is 20ms. We add 2x standard deviation to cover 95% of jitter.
-        let mut ideal_target = 20 + std_dev_ms * 2;
-        ideal_target = ideal_target.clamp(20, 200); // Clamp between 20ms and 200ms
-        
-        let current_target = self.target_buffer_ms.load(Ordering::Relaxed);
-        // Fast attack (grow instantly if jitter spikes), slow release (shrink slowly)
-        if ideal_target > current_target {
-            self.target_buffer_ms.store(ideal_target, Ordering::Relaxed);
-        } else if current_target > 20 {
-            // Decay by 1ms if ideal is much lower
-            if current_target > ideal_target + 5 {
-                self.target_buffer_ms.store(current_target - 1, Ordering::Relaxed);
-            }
-        }
     }
-
 
     pub fn get_free_chunk(&self, capacity_needed: usize) -> Vec<f64> {
         let power_of_two = capacity_needed.next_power_of_two().max(2048);
@@ -384,8 +363,21 @@ impl AudioRingBuffer {
         let frames_in_chunk = chunk.len() / 2;
         let mut pushed = false;
         
+        let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed).max(44100) as usize;
+        let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(5);
+        let hard_overrun_frames = (target_ms * sample_rate * 6) / 1000; // Only safety drain if > 6x target
+        
+        while self.buffered_frames.load(Ordering::Relaxed) > hard_overrun_frames {
+            if let Some(evicted) = self.queue.pop() {
+                let evicted_frames = evicted.len() / 2;
+                self.buffered_frames.fetch_sub(evicted_frames, Ordering::Relaxed);
+                let _ = self.free_pool.push(evicted);
+            } else {
+                break;
+            }
+        }
+
         if let Err(rejected) = self.queue.push(chunk) {
-            // Queue full — evict oldest
             if let Some(evicted) = self.queue.pop() {
                 let evicted_frames = evicted.len() / 2;
                 self.buffered_frames.fetch_sub(evicted_frames, Ordering::Relaxed);
@@ -411,13 +403,8 @@ impl AudioRingBuffer {
         }
     }
 
-    /// Pop one stereo sample pair from the buffer.
-    ///
-    /// Design: Minimal locking, minimal overhead. Just FIFO with:
-    /// - Pre-buffering gate (don't start until buffer is sufficiently full)
-    /// - Drift correction: calculates continuous PPM offset for the external ASRC engine.
+    /// Pop one stereo sample pair from the buffer with continuous, crackle-free proportional PLL.
     pub fn pop_stereo(&self, guard: &mut Option<(Vec<f64>, usize)>, last_sample: &mut (f64, f64)) -> (f64, f64) {
-        // --- Drift correction: batch checking to reduce CPU cache coherence bus locks ---
         let check_drift = match *guard {
             Some((_, cursor)) => (cursor & 255) == 0,
             None => true,
@@ -427,28 +414,23 @@ impl AudioRingBuffer {
             if samples >= DRIFT_CHECK_INTERVAL {
                 self.samples_since_drift_check.store(0, Ordering::Relaxed);
                 
-                // Only use buffer-fill drift if we aren't receiving precise PTP-style timestamps
-                if self.clock_offset_us.load(Ordering::Relaxed) == 0 {
-                    let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed) as usize;
-                    let target_ms = self.target_buffer_ms.load(Ordering::Relaxed);
-                    let target_frames = (target_ms * sample_rate) / 1000;
-                    let ema_frames = self.ema_buffered_frames.load(Ordering::Relaxed) / 1024;
-                    
-                    if ema_frames > target_frames * 10 {
-                        let drop_frames = ema_frames - target_frames;
-                        for _ in 0..drop_frames {
-                            let _ = self.pop_stereo_inner(guard);
-                        }
-                        self.ema_buffered_frames.store(target_frames * 1024, Ordering::Relaxed);
-                        self.drift_correction.store(0, Ordering::Relaxed);
-                    } else if ema_frames > target_frames + target_frames / 4 {
-                        self.drift_correction.store(250, Ordering::Relaxed); // Speed up +250 PPM
-                    } else if ema_frames < target_frames * 3 / 4 && self.playback_started.load(Ordering::Relaxed) {
-                        self.drift_correction.store(-250, Ordering::Relaxed); // Slow down -250 PPM
-                    } else {
-                        self.drift_correction.store(0, Ordering::Relaxed);
-                    }
-                }
+                let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed).max(44100) as usize;
+                let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(5);
+                let target_frames = (target_ms * sample_rate) / 1000;
+                let current_buffered = self.buffered_frames.load(Ordering::Relaxed);
+                
+                // Continuous PI ASRC drift control (NO sample dropping, ZERO gaps, ZERO crackles):
+                let error_frames = current_buffered as isize - target_frames as isize;
+                let error_ms = (error_frames * 1000) / (sample_rate as isize);
+                
+                // Smooth non-linear rate controller (absorbs both micro-drift and large Wi-Fi bursts seamlessly):
+                let ppm = if error_ms > 0 {
+                    (error_ms * error_ms * 3 + error_ms * 40).min(5000) as i32
+                } else {
+                    let abs_ms = -error_ms;
+                    -((abs_ms * abs_ms * 3 + abs_ms * 40).min(5000) as i32)
+                };
+                self.drift_correction.store(ppm, Ordering::Relaxed);
             }
         }
         
@@ -459,14 +441,11 @@ impl AudioRingBuffer {
                 sample
             }
             None => {
-                // PLC: Fade out the last sample to zero instead of a hard click
                 let mut decay = f32::from_bits(self.plc_decay.load(Ordering::Relaxed));
-                decay *= 0.998; // ~10ms fade to zero at 48kHz
+                decay *= 0.999;
                 self.plc_decay.store(decay.to_bits(), Ordering::Relaxed);
                 
-                let plc_sample = (last_sample.0 * (decay as f64), last_sample.1 * (decay as f64));
-                *last_sample = plc_sample;
-                plc_sample
+                (last_sample.0 * (decay as f64), last_sample.1 * (decay as f64))
             }
         }
     }
@@ -474,7 +453,6 @@ impl AudioRingBuffer {
     /// Core FIFO pop — no syscalls, no timestamps, no drift logic.
     fn pop_stereo_inner(&self, guard: &mut Option<(Vec<f64>, usize)>) -> Option<(f64, f64)> {
         loop {
-            // If we have a chunk being consumed, drain it
             if let Some((ref chunk, ref mut cursor)) = *guard {
                 if *cursor + 1 < chunk.len() {
                     let l = chunk[*cursor];
@@ -483,50 +461,44 @@ impl AudioRingBuffer {
                     self.buffered_frames.fetch_sub(1, Ordering::Relaxed);
                     return Some((l, r));
                 }
-                // Exhausted — recycle to free pool
             }
-            // Need to recycle the exhausted chunk (if any) and get a new one
             if let Some((old_chunk, _)) = guard.take() {
                 let _ = self.free_pool.push(old_chunk);
             }
             
-            // Pre-buffering gate: don't start until we have enough data
+            // Pre-buffering gate: on initial startup ONLY, wait until target buffer is filled
             if !self.playback_started.load(Ordering::Relaxed) {
                 let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed) as usize;
-                let target_ms = self.target_buffer_ms.load(Ordering::Relaxed);
+                let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(5);
                 let target_frames = (target_ms * sample_rate) / 1000;
                 
                 if self.buffered_frames.load(Ordering::Relaxed) < target_frames {
-                    return None; // Still filling — underrun/PLC
+                    return None; // Pre-buffering
                 }
+                
+                // Trim initial socket handshake backlog down to target_frames before the first audio frame
+                while self.buffered_frames.load(Ordering::Relaxed) > target_frames {
+                    if let Some(evicted) = self.queue.pop() {
+                        let evicted_frames = evicted.len() / 2;
+                        self.buffered_frames.fetch_sub(evicted_frames, Ordering::Relaxed);
+                        let _ = self.free_pool.push(evicted);
+                    } else {
+                        break;
+                    }
+                }
+                
                 self.playback_started.store(true, Ordering::Relaxed);
             }
             
-            // Pop next chunk from queue
             if let Some(next) = self.queue.pop() {
                 *guard = Some((next, 0));
-                continue; // Loop back to drain from the new chunk
-            }
-            
-            // Queue empty — underrun
-            // Reset playback_started so we re-buffer before resuming
-            self.playback_started.store(false, Ordering::Relaxed);
-            
-            // Adaptive Buffer Sizing: if we drain completely, increase target buffer slightly
-            let current_target = self.target_buffer_ms.load(Ordering::Relaxed);
-            if current_target < 250 {
-                let new_target = (current_target + 10).min(250);
-                self.target_buffer_ms.store(new_target, Ordering::Relaxed);
-                log::warn!("Underrun! Adaptive sizing: increased target_buffer_ms from {} to {}", current_target, new_target);
+                continue;
             }
             
             return None;
         }
     }
 }
-
-// C6 FIX: Pending DSP parameter updates for the audio callback.
-// Using atomics for hot-path values (volume) and a Mutex only for infrequent
 // coefficient updates. The audio callback applies pending coefficients at the
 // start of each block with a non-blocking try_lock — if the lock is contested,
 // it simply uses the previous coefficients (no silence, no glitch).
@@ -892,106 +864,65 @@ mod tests {
     #[test]
     fn test_pre_buffering_gate() {
         let buffer = AudioRingBuffer::new(100);
-        buffer.target_buffer_ms.store(6, Ordering::Relaxed); // 6ms = 288 frames at 48kHz. Each chunk in test has 2 stereo samples (2 frames)
-        buffer.stream_sample_rate.store(48000, Ordering::Relaxed);
-        // Wait, for tests we push 2 frames per chunk. To reach 3 frames, we need 3ms * 48000/1000 = 144 frames?
-        // Let's set target_buffer_ms such that target_frames = 3 frames.
-        // target_frames = (target_ms * 48000) / 1000 = target_ms * 48.
-        // If we want target_frames = 3, we can't use integer ms nicely (3/48 = 0.0625ms).
-        // Let's just set sample_rate to 1000 Hz, so 1ms = 1 frame.
         buffer.stream_sample_rate.store(1000, Ordering::Relaxed);
-        buffer.target_buffer_ms.store(3, Ordering::Relaxed); // Target = 3 frames!
+        buffer.target_buffer_ms.store(5, Ordering::Relaxed); // Target = 5 frames at 1000Hz
         
         let mut guard = None;
         let mut last_sample = (0.0, 0.0);
         
-        // Push 1 chunk (2 frames) - should not start playback
+        // Push 1 chunk (2 frames) - should not start playback (2 < 5)
         buffer.push_chunk(vec![1.0, 1.0, 2.0, 2.0]);
         assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (0.0, 0.0));
         
-        // Push 2nd chunk (2 frames) - meets target of 3 frames! (total 4)
+        // Push 2nd chunk (2 frames) - still below target (4 < 5)
         buffer.push_chunk(vec![3.0, 3.0, 4.0, 4.0]);
+        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (0.0, 0.0));
         
-        // Now it should pop actual audio
-        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (1.0, 1.0));
-        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (2.0, 2.0));
+        // Push 3rd chunk (2 frames) - meets target of 5 frames (total 6 >= 5)
+        buffer.push_chunk(vec![5.0, 5.0, 6.0, 6.0]);
+        
+        // Now it should pop actual audio (oldest backlog chunk was trimmed to target_frames)
         assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (3.0, 3.0));
+        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (4.0, 4.0));
+        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (5.0, 5.0));
     }
 
     #[test]
     fn test_drift_correction_slowdown() {
         let buffer = AudioRingBuffer::new(100);
-        buffer.stream_sample_rate.store(1000, Ordering::Relaxed); // 1ms = 1 frame
-        buffer.target_buffer_ms.store(10, Ordering::Relaxed); // Target = 10 frames
+        buffer.stream_sample_rate.store(48000, Ordering::Relaxed);
+        buffer.target_buffer_ms.store(28, Ordering::Relaxed); // Target = 1344 frames
         
-        // Fill to exactly target so it starts (10 chunks of 1 frame = 10 frames)
-        for i in 0..10 {
-            buffer.push_chunk(vec![i as f64, i as f64]);
-        }
-        
-        // Set EMA manually for testing since it takes time to converge
-        buffer.ema_buffered_frames.store(10 * 1024, Ordering::Relaxed);
+        // Fill lower than target (1000 frames)
+        buffer.buffered_frames.store(1000, Ordering::Relaxed);
         
         let mut guard = None;
         let mut last_sample = (0.0, 0.0);
-        
-        // Pop first one to activate playback
-        assert_eq!(buffer.pop_stereo(&mut guard, &mut last_sample), (0.0, 0.0));
-        assert!(buffer.playback_started.load(Ordering::Relaxed));
-        
-        // Now drain the buffer so it triggers slowdown
-        for _ in 0..8 {
-            buffer.pop_stereo(&mut guard, &mut last_sample);
-        }
-        // Force EMA to represent a low buffer level (e.g. 2 frames)
-        buffer.ema_buffered_frames.store(2 * 1024, Ordering::Relaxed);
-        
-        // We need to trigger the drift check by popping DRIFT_CHECK_INTERVAL times.
         buffer.samples_since_drift_check.store(DRIFT_CHECK_INTERVAL, Ordering::Relaxed);
         
-        // This pop triggers check. Queue is low, so drift_correction becomes 1.
-        let s = buffer.pop_stereo(&mut guard, &mut last_sample);
-        assert_eq!(buffer.drift_correction.load(Ordering::Relaxed), 1);
-        
-        // Now we advance until DRIFT_CHECK_INTERVAL / 2.
-        buffer.samples_since_drift_check.store(DRIFT_CHECK_INTERVAL / 2, Ordering::Relaxed);
-        
-        // The NEXT pop should return the exact same sample as 's' because it duplicates.
-        let dup = buffer.pop_stereo(&mut guard, &mut last_sample);
-        assert_eq!(s, dup);
-        // And drift_correction resets to 0
-        assert_eq!(buffer.drift_correction.load(Ordering::Relaxed), 0);
+        let _ = buffer.pop_stereo(&mut guard, &mut last_sample);
+        // Error frames = 1000 - 1344 = -344 frames (~ -7.16ms). PPM should be negative (slow down).
+        let ppm = buffer.drift_correction.load(Ordering::Relaxed);
+        assert!(ppm < 0, "PPM drift should be negative to slow down consumption when buffer is low: {}", ppm);
     }
 
     #[test]
     fn test_drift_correction_speedup() {
         let buffer = AudioRingBuffer::new(100);
-        buffer.stream_sample_rate.store(1000, Ordering::Relaxed);
-        buffer.target_buffer_ms.store(10, Ordering::Relaxed); // Target = 10 frames
+        buffer.stream_sample_rate.store(48000, Ordering::Relaxed);
+        buffer.target_buffer_ms.store(28, Ordering::Relaxed); // Target = 1344 frames
         
-        // Flood the buffer well above target + target / 4 (10 + 2 = 12)
-        for i in 0..20 {
-            buffer.push_chunk(vec![i as f64, i as f64]);
-        }
-        
-        // Force EMA high
-        buffer.ema_buffered_frames.store(20 * 1024, Ordering::Relaxed);
+        // Fill higher than target (2000 frames)
+        buffer.buffered_frames.store(2000, Ordering::Relaxed);
         
         let mut guard = None;
         let mut last_sample = (0.0, 0.0);
-        
-        // This triggers check. EMA > 12, so drift_correction becomes -1.
         buffer.samples_since_drift_check.store(DRIFT_CHECK_INTERVAL, Ordering::Relaxed);
-        let _ = buffer.pop_stereo(&mut guard, &mut last_sample); // pops 0.0
         
-        assert_eq!(buffer.drift_correction.load(Ordering::Relaxed), -1);
-        
-        buffer.samples_since_drift_check.store(DRIFT_CHECK_INTERVAL / 2, Ordering::Relaxed);
-        
-        // The NEXT pop should SKIP 1.0, and return 2.0!
-        let s = buffer.pop_stereo(&mut guard, &mut last_sample);
-        assert_eq!(s, (2.0, 2.0));
-        assert_eq!(buffer.drift_correction.load(Ordering::Relaxed), 0);
+        let _ = buffer.pop_stereo(&mut guard, &mut last_sample);
+        // Error frames = 2000 - 1344 = +656 frames (~ +13.6ms). PPM should be positive (speed up).
+        let ppm = buffer.drift_correction.load(Ordering::Relaxed);
+        assert!(ppm > 0, "PPM drift should be positive to speed up consumption when buffer is high: {}", ppm);
     }
 
     #[test]

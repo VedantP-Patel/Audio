@@ -34,4 +34,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 wtransport = "0.7.1"
 lazy_static = "1.5.0"
 mdns-sd = "0.20.3"
+cpal = "0.15"
+hifi-core = { path = "../hifi-core" }
 

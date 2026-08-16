@@ -2446,10 +2446,12 @@ version = "8.0.0"
 dependencies = [
  "axum",
  "axum-extra",
+ "cpal 0.15.3",
  "dashmap",
  "futures-util",
  "governor",
  "headers",
+ "hifi-core",
  "http",
  "if-addrs",
  "image",

@@ -8,7 +8,7 @@ $CaddyConfigDir = $PSScriptRoot
 function Kill-Tree($procName) {
     $procs = Get-CimInstance Win32_Process -Filter "Name like '$procName%'" -ErrorAction SilentlyContinue
     foreach ($p in $procs) {
-        if ($null -ne $p.CommandLine -and $p.CommandLine -match "hifi") {
+        if ($procName -eq "caddy" -or ($null -ne $p.CommandLine -and $p.CommandLine -match "hifi")) {
             Write-Host "==> Stopping $($p.Name) ($($p.ProcessId))..." -ForegroundColor Yellow
             taskkill /F /T /PID $p.ProcessId 2>$null | Out-Null
         }
@@ -96,42 +96,35 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Step 2: Rust backend
-Write-Host "==> [2/5] Starting Rust signaling server..." -ForegroundColor Cyan
-$rustProc = Start-MultiplexedProcess -Name "Rust" -Command "cargo" -ArgList "run --release --manifest-path hifi-server\Cargo.toml" -WorkDir $ProjectRoot -Color Green
-Start-Sleep -Seconds 3
+Write-Host "==> [2/4] Starting Rust signaling server..." -ForegroundColor Cyan
+if (-not (Test-Path "target\release\hifi-server.exe")) {
+    & cmd.exe /c "cargo build --release --manifest-path hifi-server\Cargo.toml"
+}
+$rustProc = Start-MultiplexedProcess -Name "Rust" -Command "target\release\hifi-server.exe" -ArgList "" -WorkDir $ProjectRoot -Color Green
+Start-Sleep -Seconds 1
 
 # Step 3: Vite dev server
-Write-Host "==> [3/5] Starting Vite dev server..." -ForegroundColor Cyan
+Write-Host "==> [3/4] Starting Vite dev server..." -ForegroundColor Cyan
 $viteProc = Start-MultiplexedProcess -Name "Vite" -Command "cmd.exe" -ArgList "/c npx vite --host 127.0.0.1" -WorkDir $ProjectRoot -Color Magenta
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 1
 
 # Step 4: Caddy HTTPS proxy
-Write-Host "==> [4/5] Starting Caddy HTTPS proxy..." -ForegroundColor Cyan
+Write-Host "==> [4/4] Starting Caddy HTTPS proxy..." -ForegroundColor Cyan
 $caddyProc = Start-MultiplexedProcess -Name "Caddy" -Command "caddy" -ArgList "run --config Caddyfile" -WorkDir $CaddyConfigDir -Color Yellow
-Start-Sleep -Seconds 2
-
-# Step 5: Tauri Desktop App (Native Bypass)
-Write-Host "==> [5/5] Launching Native Desktop Bypass App (Tauri)..." -ForegroundColor Cyan
-$tauriDir = Join-Path $ProjectRoot "hifi-streamer-desktop"
-if (Test-Path $tauriDir) {
-    $tauriProc = Start-MultiplexedProcess -Name "Desktop" -Command "cmd.exe" -ArgList "/c npx @tauri-apps/cli dev" -WorkDir $tauriDir -Color Blue
-} else {
-    Write-Host "    hifi-streamer-desktop not found, skipping." -ForegroundColor Yellow
-}
 
 Write-Host ""
 Write-Host "==> All services booting. Waiting for health check..." -ForegroundColor Cyan
 
 $broadcasterUrl = "https://localhost:$($env:PUBLIC_PORT)/broadcaster.html"
 $ready = $false
-for ($i = 0; $i -lt 120; $i++) {
+for ($i = 0; $i -lt 30; $i++) {
     $res    = curl.exe -k -s "https://localhost:$($env:PUBLIC_PORT)/"
     $resApi = curl.exe -k -s "http://127.0.0.1:3001/socket.io/socket.io.js"
-    if (($res -match "ok" -or $res -match "Vite" -or $res -match "broadcaster") -and ($resApi -match "function")) {
+    if (($res -match "ok" -or $res -match "Vite" -or $res -match "broadcaster" -or $res -match "html") -and ($resApi -match "function")) {
         $ready = $true
         break
     }
-    Start-Sleep -Seconds 1
+    Start-Sleep -Milliseconds 500
 }
 
 Write-Host ""
@@ -141,6 +134,13 @@ if ($ready) {
     Write-Host "  Broadcaster : $broadcasterUrl" -ForegroundColor Green
     Write-Host "  Desktop App : Check Native Desktop Bypass box  " -ForegroundColor Green
     Write-Host "=================================================" -ForegroundColor Green
+    
+    # Launch Native Desktop Bypass App (Tauri)
+    $tauriDir = Join-Path $ProjectRoot "hifi-streamer-desktop"
+    if (Test-Path $tauriDir) {
+        Write-Host "==> Launching Native Desktop Bypass App (Tauri)..." -ForegroundColor Cyan
+        Start-Process "cmd.exe" -ArgumentList "/c npx @tauri-apps/cli dev" -WorkingDirectory $tauriDir
+    }
     Start-Process $broadcasterUrl
 } else {
     Write-Host "==> Server did not answer in time." -ForegroundColor Yellow
@@ -162,10 +162,10 @@ finally {
             taskkill /F /T /PID $p.Id 2>$null | Out-Null
         }
     }
+    Kill-Tree "caddy"
     Kill-Tree "hifi-server"
     Kill-Tree "hifi-streamer-desktop"
     Kill-Tree "node"
-    Kill-Tree "caddy"
     Kill-Tree "cargo"
     Write-Host "==> All services stopped." -ForegroundColor Cyan
 }

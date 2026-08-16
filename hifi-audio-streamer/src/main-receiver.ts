@@ -137,37 +137,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         let canvasCtx = null;
         let animFrameId = null;
 
-        // Service Worker Registration  unregister stale first, then register fresh
-        if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.getRegistrations().then(regs => {
-                const stale = regs.filter(r => !r.active || !r.active.scriptURL.includes('sw.js'));
-                return Promise.all(stale.map(r => r.unregister()));
-            }).then(() => {
-                return navigator.serviceWorker.register('/sw.js?v=7'); // bump alongside CACHE_NAME in sw.js
-            }).catch(() => { });
-
-            navigator.serviceWorker.addEventListener('message', (e) => {
-                if (e.data && e.data.type === 'SW_UPDATED') {
-                    if (!isReceiving) {
-                        if (navigator.serviceWorker.controller) {
-                            navigator.serviceWorker.controller.postMessage('skip-waiting');
-                        }
-                    } else {
-                        showSwUpdateBanner(() => {
-                            if (navigator.serviceWorker.controller) {
-                                navigator.serviceWorker.controller.postMessage('skip-waiting');
-                            }
-                        });
-                    }
-                }
-            });
-
-            navigator.serviceWorker.addEventListener('controllerchange', () => {
-                if (isReceiving) {
-                    console.warn('App updated. Reload the page after listening to apply changes.');
-                } else {
-                    window.location.reload();
-                }
+        // Service Worker Registration (background async, no reload loops)
+        if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/sw.js').catch(() => { });
             });
         }
 

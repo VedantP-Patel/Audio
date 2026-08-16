@@ -7,7 +7,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
-import com.audify.ui.AudifyApp
+import com.audify.ui.screens.BottomNavDemoScreen
 import com.audify.ui.theme.AudifyTheme
 import com.audify.ui.theme.Background
 
@@ -21,7 +21,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Background,
                 ) {
-                    AudifyApp()
+                    BottomNavDemoScreen()
                 }
             }
         }
