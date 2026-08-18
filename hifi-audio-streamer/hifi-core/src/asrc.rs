@@ -16,6 +16,12 @@ use wasm_bindgen::prelude::wasm_bindgen;
 pub const ASRC_PHASES: usize = 64;
 pub const ASRC_TAPS: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AsrcMode {
+    FastLinear,
+    PolyphaseSinc,
+}
+
 /// Continuous Asynchronous Sample Rate Conversion (ASRC) Engine.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct AsrcPllEngine {
@@ -30,6 +36,7 @@ pub struct AsrcPllEngine {
     pub in_rate: f32,
     is_1_to_1: bool,
     pending_inputs: Vec<(f64, f64)>,
+    pub mode: AsrcMode,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -48,9 +55,14 @@ impl AsrcPllEngine {
             in_rate: 48000.0,
             is_1_to_1: false,
             pending_inputs: Vec::with_capacity(4096),
+            mode: AsrcMode::PolyphaseSinc,
         };
         engine.init_sinc_table();
         engine
+    }
+
+    pub fn set_mode(&mut self, mode: AsrcMode) {
+        self.mode = mode;
     }
 
     fn init_sinc_table(&mut self) {
@@ -140,22 +152,35 @@ impl AsrcPllEngine {
         let sum_l;
         let sum_r;
 
-        // Force high-quality 64-phase 32-tap Windowed Sinc interpolation for ALL signals.
-        // Bypassing the 1:1 Hermite fast-path eliminates high-frequency phasing and comb filtering,
-        // delivering true studio-grade fidelity even during micro-drifts.
-        let phase_index = ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
-        let table_offset = phase_index * ASRC_TAPS;
+        if self.mode == AsrcMode::FastLinear {
+            // Ultra-fast low-latency linear interpolation.
+            // We interpolate exactly at the center of the window to maintain latency parity with Sinc.
+            let center_idx = self.history_pos + (ASRC_TAPS / 2) - 1;
+            let frac = self.current_phase;
+            
+            let l0 = self.history_l[center_idx];
+            let l1 = self.history_l[center_idx + 1];
+            let r0 = self.history_r[center_idx];
+            let r1 = self.history_r[center_idx + 1];
+            
+            sum_l = l0 + (l1 - l0) * frac;
+            sum_r = r0 + (r1 - r0) * frac;
+        } else {
+            // Force high-quality 64-phase 32-tap Windowed Sinc interpolation for ALL signals.
+            let phase_index = ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
+            let table_offset = phase_index * ASRC_TAPS;
 
-        let mut sl = 0.0f64;
-        let mut sr = 0.0f64;
-        for t in 0..ASRC_TAPS {
-            let hist_idx = self.history_pos + t;
-            let coeff = self.poly_table[table_offset + t];
-            sl += self.history_l[hist_idx] * coeff;
-            sr += self.history_r[hist_idx] * coeff;
+            let mut sl = 0.0f64;
+            let mut sr = 0.0f64;
+            for t in 0..ASRC_TAPS {
+                let hist_idx = self.history_pos + t;
+                let coeff = self.poly_table[table_offset + t];
+                sl += self.history_l[hist_idx] * coeff;
+                sr += self.history_r[hist_idx] * coeff;
+            }
+            sum_l = sl;
+            sum_r = sr;
         }
-        sum_l = sl;
-        sum_r = sr;
 
         self.current_phase += self.phase_increment;
         (sum_l, sum_r)

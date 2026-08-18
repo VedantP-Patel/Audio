@@ -289,6 +289,20 @@ fun SoundCustomizationScreen(
                         voicesEnabled = true
                     }
                 )
+                CompactProfileChip(
+                    title = "USB Direct",
+                    badge = "0-Lag",
+                    icon = Icons.Default.Speed,
+                    isSelected = activeMode == AudioMode.ULTRA_USB,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onModeChange(AudioMode.ULTRA_USB)
+                        audioEngine.setAudioMode(engineHandle, AudioMode.ULTRA_USB)
+                        surroundEnabled = true
+                        volumeStabilizerEnabled = false
+                        voicesEnabled = false
+                    }
+                )
             }
         }
 

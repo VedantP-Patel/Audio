@@ -1416,10 +1416,7 @@
                             <div class="sb-preset-tier"> Native Bit-Perfect</div>
                             <div class="sb-preset-name">32-Bit Float (Zero Quantization Loss)</div>
                         </div>
-                        <div class="sb-preset-card" onclick="applyPreset('float64','auto-max',this)">
-                            <div class="sb-preset-tier"> Double Precision Container</div>
-                            <div class="sb-preset-name">64-Bit Float (Oversampled / 2x Bandwidth)</div>
-                        </div>
+
                         <div class="sb-preset-card" onclick="applyPreset('int24','192000',this)">
                             <div class="sb-preset-tier"> Studio Master</div>
                             <div class="sb-preset-name">24-Bit Studio PCM</div>
@@ -1471,7 +1468,7 @@
                                 <label class="form-label" for="audioFormat">Bit-Depth / Format</label>
                                 <select id="audioFormat" class="sb-select">
                                     <option value="float32" selected> 32-Bit Float (Native Bit-Perfect &amp; Zero Loss)</option>
-                                    <option value="float64"> 64-Bit Float (Oversampled / 2x Bandwidth)</option>
+
                                     <option value="int24"> 24-Bit Studio PCM</option>
                                     <option value="int16"> 16-Bit PCM</option>
                                 </select>
@@ -1481,13 +1478,7 @@
                                 <select id="sampleRateMode" class="sb-select">
                                     <option value="auto-max"> Auto-Max (up to 768kHz)</option>
                                     <option value="native" selected> Auto-Match OS Rate</option>
-                                    <option value="esports"> Esports Ultra-Fast (2.5ms Batching)</option>
-                                    <option value="768000"> 768,000 Hz</option>
-                                    <option value="384000"> 384,000 Hz</option>
-                                    <option value="192000"> 192,000 Hz</option>
-                                    <option value="96000"> 96,000 Hz</option>
-                                    <option value="48000"> 48,000 Hz</option>
-                                    <option value="44100"> 44,100 Hz</option>
+
                                 </select>
                             </div>
                         </div>
@@ -1507,18 +1498,7 @@
                         are bypassed.</p>
                 </div>
 
-                <!-- AI -->
-                <div>
-                    <div class="sb-section-label">AI Automation</div>
-                    <div class="ai-badge">
-                        <div class="ai-dot"></div>
-                        <span class="ai-label">Auto-Sensing Active</span>
-                    </div>
-                    <div style="margin-top:0.5rem;font-size:0.72rem;color:var(--text2);line-height:1.55;"
-                        id="spectralStatusText">
-                        Waiting for broadcast to analyze spectral content...
-                    </div>
-                </div>
+
 
                 <!-- Theme -->
                 <div>

@@ -1,7 +1,6 @@
 package com.example.hifireceive
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -9,7 +8,6 @@ import android.os.Bundle
 import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
@@ -25,27 +23,29 @@ import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 
 class MainActivity : ComponentActivity() {
+
     private val audioEngine = AudioEngine()
-    private var engineHandle: Long = 0L
+    private var engineHandle by mutableLongStateOf(0L)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var sttManager: LiveSpeechToTextManager? = null
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {}
+    ) { permissions ->
+        // Permissions handled
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
 
-        try { actionBar?.hide() } catch (_: Exception) {}
-
-        val permissions = mutableListOf<String>()
+        val permissionsToRequest = mutableListOf(
+            Manifest.permission.RECORD_AUDIO
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        
-        val missing = permissions.filter { 
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED 
+        val missing = permissionsToRequest.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
             requestPermissionLauncher.launch(missing.toTypedArray())
@@ -62,14 +62,30 @@ class MainActivity : ComponentActivity() {
                 ) {
                     val scope = rememberCoroutineScope()
                     var liveLyrics by remember { mutableStateOf("Ready to Stream") }
+                    var liveTranscript by remember { mutableStateOf("") }
+                    var isTranscribing by remember { mutableStateOf(false) }
+
+                    // Initialize Speech-to-Text Manager
+                    DisposableEffect(Unit) {
+                        sttManager = LiveSpeechToTextManager(this@MainActivity) { text, isFinal ->
+                            liveTranscript = text
+                            if (text.isNotBlank()) {
+                                liveLyrics = text
+                            }
+                        }
+                        onDispose {
+                            sttManager?.destroy()
+                            sttManager = null
+                        }
+                    }
                     
                     var connState by remember { mutableIntStateOf(0) }
                     var visualizerData by remember { mutableFloatStateOf(0f) }
                     val fftSpectrum = remember { FloatArray(28) }
                     var activeMode by remember { mutableStateOf(AudioMode.MOVIE) }
-                    var customBufferMs by remember { mutableIntStateOf(15) }
+                    var customBufferMs by remember { mutableIntStateOf(25) }
 
-                    // 30 FPS Polling Loop for the new UI's ParticleSphere
+                    // 30 FPS Polling Loop for Visualizer & Stats
                     var currentSampleRate by remember { mutableIntStateOf(0) }
                     LaunchedEffect(engineHandle) {
                         currentSampleRate = 0
@@ -94,7 +110,21 @@ class MainActivity : ComponentActivity() {
                         connState = connState,
                         fftSpectrum = fftSpectrum,
                         visualizerData = visualizerData,
-                        liveLyrics = liveLyrics,
+                        liveLyrics = if (isTranscribing && liveTranscript.isNotBlank()) liveTranscript else liveLyrics,
+                        isTranscribing = isTranscribing,
+                        onToggleTranscription = { enabled ->
+                            isTranscribing = enabled
+                            if (enabled) {
+                                sttManager?.startListening()
+                            } else {
+                                sttManager?.stopListening()
+                            }
+                        },
+                        onClearTranscription = {
+                            sttManager?.clearTranscript()
+                            liveTranscript = ""
+                            liveLyrics = if (connState == 3) "Lossless Audio Stream" else "Ready to Stream"
+                        },
                         activeMode = activeMode,
                         onModeChange = { 
                             activeMode = it
@@ -109,7 +139,7 @@ class MainActivity : ComponentActivity() {
                         onConnect = {
                             liveLyrics = "Scanning network..."
                             scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                val ip = NetworkDiscovery.discoverBroadcaster(this@MainActivity, audioEngine, "10.39.12.236")
+                                val ip = NetworkDiscovery.discoverBroadcaster(this@MainActivity, audioEngine, "10.58.189.31")
                                 
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                                     val h = audioEngine.startEngine(ip)
@@ -144,9 +174,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        sttManager?.destroy()
+        sttManager = null
         if (engineHandle != 0L) audioEngine.stopEngine(engineHandle)
         if (wakeLock?.isHeld == true) wakeLock?.release()
         stopService(Intent(this, AudioService::class.java))
     }
 }
-

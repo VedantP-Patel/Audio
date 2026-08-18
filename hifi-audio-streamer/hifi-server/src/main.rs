@@ -217,7 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let config = cpal::StreamConfig {
                         channels: channels as u16,
                         sample_rate,
-                        buffer_size: cpal::BufferSize::Default,
+                        buffer_size: cpal::BufferSize::Fixed(128),
                     };
 
                     let mut seq = 0u32;

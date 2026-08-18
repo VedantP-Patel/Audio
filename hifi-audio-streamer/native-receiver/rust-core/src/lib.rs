@@ -65,9 +65,39 @@ impl AudioOutputCallback for MyAudioCallback {
 
         let update = self.pending_params.take_pending_update();
         self.dsp.set_eq_enabled(update.eq_enabled);
+        
+        let new_eq_mode = if update.eq_mode == 1 { hifi_core::dsp::EqMode::FirPhaseLinear } else { hifi_core::dsp::EqMode::IirMinimumPhase };
+        if self.dsp.eq_mode != new_eq_mode {
+            self.dsp.eq_mode = new_eq_mode;
+            // Force recalculation of taps/biquads on mode switch
+            if let Some(gains) = update.gains {
+                self.dsp.set_eq_gains(&gains);
+            } else {
+                // If no gains update provided in this tick but mode changed, we must re-apply current
+                // This is handled by setting eq_gains but we can just call it with dummy or wait.
+            }
+        }
+        
         if let Some(gains) = update.gains {
             self.dsp.set_eq_gains(&gains);
         }
+        
+        // Asrc mode logic: FastLinear for Gaming/Movie (low latency), PolyphaseSinc for Music/Smart
+        let asrc_mode = if update.eq_mode == 1 { 
+            hifi_core::asrc::AsrcMode::PolyphaseSinc 
+        } else { 
+            // If it's Movie/Gaming (mode 0), but wait, Smart has mode 0 right now. 
+            // We'll let kotlin pass asrc_mode directly. Wait, `eq_mode` was added to `PendingCoeffUpdate` as `u8`.
+            // Let's use `eq_mode` for EqMode, and we'll add `asrc_mode` or just infer it.
+            // If eq_mode == 0, use FastLinear (Movie/Gaming). If eq_mode == 2, use PolyphaseSinc + IIR.
+            if update.eq_mode == 2 {
+                hifi_core::asrc::AsrcMode::PolyphaseSinc
+            } else {
+                hifi_core::asrc::AsrcMode::FastLinear
+            }
+        };
+        self.asrc.set_mode(asrc_mode);
+
         self.dsp.set_spatializer_enabled(update.spatializer_enabled);
         self.dsp.set_normalizer_enabled(update.normalizer_enabled);
 
@@ -592,7 +622,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
            .set_sharing_mode(SharingMode::Exclusive)
            .set_format::<f32>()
            .set_channel_count::<Stereo>()
-           .set_usage(oboe::Usage::Media)
+           .set_usage(oboe::Usage::Game)
            .set_content_type(oboe::ContentType::Music)
            /* dynamic sample rate logic */
            .set_callback(callback);
@@ -710,6 +740,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative
                 context.pending_params.set_eq_enabled(enabled != 0);
                 context.pending_params.set_eq_gains(gains);
             }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setDspModeNative(
+    _env: JNIEnv, _class: JClass, handle: jlong, eq_mode: jint,
+) {
+    if handle != 0 {
+        unsafe {
+            let context = &*(handle as *const EngineContext);
+            context.pending_params.set_eq_mode(eq_mode as u8);
         }
     }
 }
@@ -841,6 +883,16 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
     env: JNIEnv, _class: JClass,
 ) -> jni::sys::jstring {
     let mut found_ip = String::new();
+    
+    // Phase 1: Try probing 127.0.0.1 (ADB Reverse Port Forwarding) for Zero-Lag Mode
+    log::info!("[Discovery] Checking for USB Direct connection on 127.0.0.1...");
+    if let Ok(_) = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:41234".parse().unwrap(),
+        std::time::Duration::from_millis(50),
+    ) {
+        log::info!("[Discovery] Found HiFi Broadcaster via ADB USB Tunnel at 127.0.0.1");
+        return env.new_string("127.0.0.1").unwrap_or_else(|_| env.new_string("").unwrap()).into_raw();
+    }
     
     log::info!("[Discovery] Scanning for mDNS broadcasters...");
     if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {

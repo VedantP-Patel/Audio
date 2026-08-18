@@ -1,8 +1,13 @@
 package com.example.hifireceive.ui
 
-import androidx.compose.animation.*
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
@@ -32,6 +37,9 @@ fun AudifyApp(
     fftSpectrum: FloatArray,
     visualizerData: Float,
     liveLyrics: String,
+    isTranscribing: Boolean = false,
+    onToggleTranscription: (Boolean) -> Unit = {},
+    onClearTranscription: () -> Unit = {},
     activeMode: AudioMode,
     onModeChange: (AudioMode) -> Unit,
     customBufferMs: Int,
@@ -90,18 +98,28 @@ fun AudifyApp(
                     )
                     AppState.Profile -> ProfileScreen(
                         activeMode = activeMode,
+                        isTranscribing = isTranscribing,
+                        onToggleTranscription = onToggleTranscription,
                         onNavigateToSound = { selectedTab = 2 }
                     )
                     AppState.Player -> PlayerScreen(
                         visualizerData = visualizerData,
                         liveLyrics = liveLyrics,
+                        isTranscribing = isTranscribing,
+                        onClearTranscription = onClearTranscription,
                         activeMode = activeMode,
                         onOpenProfile = { selectedTab = 2 },
                         onBack = onDisconnect
                     )
-                    AppState.Listening -> ListeningScreen(visualizerData, liveLyrics)
+                    AppState.Listening -> ListeningScreen(
+                        visualizerData = visualizerData,
+                        liveLyrics = liveLyrics,
+                        isTranscribing = isTranscribing
+                    )
                     AppState.Idle -> IdleScreen(
                         activeMode = activeMode,
+                        isTranscribing = isTranscribing,
+                        liveLyrics = liveLyrics,
                         onOpenProfile = { selectedTab = 2 },
                         onIdentify = onConnect
                     )

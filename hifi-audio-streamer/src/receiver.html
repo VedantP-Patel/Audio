@@ -2038,8 +2038,8 @@
                     <div class="sb-preset-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
                         <div style="font-size:0.6rem;font-weight:800;color:var(--amber);text-transform:uppercase;">
-                            Double Precision</div>
-                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">64-Bit Float Container</div>
+                            Stability Mode</div>
+                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">150ms Jitter Buffer</div>
                     </div>
                     <div class="sb-preset-card" onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', this)"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
@@ -2049,6 +2049,19 @@
                             Deadband</div>
                     </div>
                 </div>
+            </div>
+        </aside>
+
+        <!--  Header  -->
+        <header class="header">
+            <div style="display:flex; align-items:center; gap:0.6rem; color:var(--text2);">
+                <button class="mob-menu-btn" onclick="openSidebar()" aria-label="Open Sidebar" style="background:transparent;border:none;color:var(--text2);cursor:pointer;display:none;">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="3" y1="12" x2="21" y2="12" />
+                        <line x1="3" y1="6" x2="21" y2="6" />
+                        <line x1="3" y1="18" x2="21" y2="18" />
+                    </svg>
+                </button>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="7" height="7" />
                     <rect x="14" y="3" width="7" height="7" />
@@ -2113,22 +2126,7 @@
             </div>
         </header>
 
-        <!-- Mobile Tab Navigation Bar (< 768px) -->
-        <div class="mob-tab-bar" id="mobTabBar"
-            style="display:none; padding:0.45rem 0.65rem; background:var(--surface2); border-bottom:1px solid var(--border); gap:0.35rem; overflow-x:auto; flex-shrink:0;">
-            <button class="mob-nav-tab active" onclick="switchNavTab('dashboard', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--cyan); background:var(--cyan); color:#000; font-weight:700; font-size:0.75rem; cursor:pointer;">
-                Dashboard</button>
-            <button class="mob-nav-tab" onclick="switchNavTab('telemetry', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
-                Telemetry</button>
-            <button class="mob-nav-tab" onclick="switchNavTab('hardware', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
-                Runtime Logs</button>
-            <button class="mob-nav-tab" onclick="switchNavTab('settings', this)"
-                style="padding:0.4rem 0.75rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.75rem; cursor:pointer;">
-                Settings</button>
-        </div>
+
 
         <!--  Main Workspace  -->
         <main class="main-workspace" id="mainWorkspace">
@@ -2171,7 +2169,7 @@
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:#f43f5e; text-transform:uppercase; margin-bottom:0.2rem;">
                                  Instant</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">&lt; 2 ms</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">&lt; 45 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Zero Buffer
                                 Pass-Through</div>
                         </button>
@@ -2180,7 +2178,7 @@
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:0.2rem;">
                                  Esports</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~3.5 ms</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~55 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Ultra-Low Gaming Sync
                             </div>
                         </button>
@@ -2189,7 +2187,7 @@
                             <div
                                 style="font-size:0.68rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
                                  Studio</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~5 ms</div>
+                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~60 ms</div>
                             <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Bit-Perfect Wasm DSP
                             </div>
                         </button>
@@ -2245,16 +2243,7 @@
                                 </label>
                             </div>
 
-                            <div class="param-row">
-                                <div class="param-info">
-                                    <span class="param-label">DSD BITSTREAM PASS-THROUGH <span style="font-size:0.6rem; background:rgba(139,92,246,0.2); color:var(--purple); padding:0.1rem 0.3rem; border-radius:4px; margin-left:0.3rem;">AUDIOPHILE</span></span>
-                                    <span class="param-desc">Enable DSD64/128/256 over DoP. Bypasses all DSP.</span>
-                                </div>
-                                <label class="toggle-switch">
-                                    <input type="checkbox" id="dopToggle" onchange="handleDopToggle(this.checked)">
-                                    <span class="toggle-slider"></span>
-                                </label>
-                            </div>
+
 
                             <div class="param-row">
                                 <div class="param-info">

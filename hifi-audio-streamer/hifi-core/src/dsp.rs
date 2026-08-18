@@ -276,6 +276,10 @@ pub struct AudioRingBuffer {
     pub clock_offset_us: AtomicI64,
     pub ema_error_us: AtomicI64,
     pub var_error_us: AtomicI64,
+    /// Kalman state (PPM estimate)
+    pub kalman_x: std::sync::atomic::AtomicU64,
+    /// Kalman covariance
+    pub kalman_p: std::sync::atomic::AtomicU64,
     /// Packet loss concealment (PLC) decay state (f32 bits)
     pub plc_decay: AtomicU32,
 }
@@ -301,13 +305,15 @@ impl AudioRingBuffer {
             stream_bit_depth: AtomicU8::new(AudioFormat::Float32 as u8),
             buffered_frames: AtomicUsize::new(0),
             ema_buffered_frames: AtomicUsize::new(0),
-            target_buffer_ms: AtomicUsize::new(28),
+            target_buffer_ms: AtomicUsize::new(12),
             playback_started: AtomicBool::new(false),
             drift_correction: AtomicI32::new(0),
             samples_since_drift_check: AtomicUsize::new(0),
             clock_offset_us: AtomicI64::new(0),
             ema_error_us: AtomicI64::new(0),
             var_error_us: AtomicI64::new(0),
+            kalman_x: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
+            kalman_p: std::sync::atomic::AtomicU64::new(1f64.to_bits()),
             plc_decay: AtomicU32::new(1.0f32.to_bits()),
         }
     }
@@ -419,17 +425,38 @@ impl AudioRingBuffer {
                 let target_frames = (target_ms * sample_rate) / 1000;
                 let current_buffered = self.buffered_frames.load(Ordering::Relaxed);
                 
-                // Continuous PI ASRC drift control (NO sample dropping, ZERO gaps, ZERO crackles):
+                // 1D Kalman Filter for estimating continuous clock drift from jittery buffer levels
                 let error_frames = current_buffered as isize - target_frames as isize;
                 let error_ms = (error_frames * 1000) / (sample_rate as isize);
                 
-                // Smooth non-linear rate controller (absorbs both micro-drift and large Wi-Fi bursts seamlessly):
-                let ppm = if error_ms > 0 {
-                    (error_ms * error_ms * 3 + error_ms * 40).min(5000) as i32
+                let mut x = f64::from_bits(self.kalman_x.load(Ordering::Relaxed));
+                let mut p = f64::from_bits(self.kalman_p.load(Ordering::Relaxed));
+                
+                let q = 1e-4; // Process noise (how fast true drift changes)
+                let r = 250.0; // Measurement noise (Wi-Fi jitter variance)
+                
+                // Predict
+                p += q;
+                
+                // Update
+                let k = p / (p + r);
+                x += k * (error_ms as f64 - x);
+                p *= 1.0 - k;
+                
+                self.kalman_x.store(x.to_bits(), Ordering::Relaxed);
+                self.kalman_p.store(p.to_bits(), Ordering::Relaxed);
+                
+                // Proportional + Integral (Kalman smoothed state) Controller
+                // P-term reacts instantly to sudden network bursts, I-term (x) locks onto hardware crystal drift
+                let p_term = if error_ms > 0 {
+                    (error_ms * error_ms * 2 + error_ms * 20).min(3000) as f64
                 } else {
                     let abs_ms = -error_ms;
-                    -((abs_ms * abs_ms * 3 + abs_ms * 40).min(5000) as i32)
+                    -((abs_ms * abs_ms * 2 + abs_ms * 20).min(3000) as f64)
                 };
+                
+                let i_term = x * 35.0; 
+                let ppm = (p_term + i_term).clamp(-5000.0, 5000.0) as i32;
                 self.drift_correction.store(ppm, Ordering::Relaxed);
             }
         }
@@ -505,6 +532,7 @@ impl AudioRingBuffer {
 pub struct PendingDspParams {
     target_vol_bits: AtomicU32,
     eq_enabled: AtomicBool,
+    eq_mode: AtomicU8,
     spatializer_enabled: AtomicBool,
     normalizer_enabled: AtomicBool,
     eq_gains_update: crossbeam_queue::ArrayQueue<[f32; 10]>,
@@ -512,6 +540,7 @@ pub struct PendingDspParams {
 
 pub struct PendingCoeffUpdate {
     pub eq_enabled: bool,
+    pub eq_mode: u8,
     pub gains: Option<[f32; 10]>,
     pub spatializer_enabled: bool,
     pub normalizer_enabled: bool,
@@ -522,6 +551,7 @@ impl PendingDspParams {
         Self {
             target_vol_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_enabled: AtomicBool::new(false),
+            eq_mode: AtomicU8::new(0),
             spatializer_enabled: AtomicBool::new(false),
             normalizer_enabled: AtomicBool::new(false),
             eq_gains_update: crossbeam_queue::ArrayQueue::new(10),
@@ -538,6 +568,10 @@ impl PendingDspParams {
 
     pub fn set_eq_enabled(&self, enabled: bool) {
         self.eq_enabled.store(enabled, Ordering::Relaxed);
+    }
+    
+    pub fn set_eq_mode(&self, mode: u8) {
+        self.eq_mode.store(mode, Ordering::Relaxed);
     }
 
     pub fn set_eq_gains(&self, gains: [f32; 10]) {
@@ -563,10 +597,62 @@ impl PendingDspParams {
     pub fn take_pending_update(&self) -> PendingCoeffUpdate {
         PendingCoeffUpdate {
             eq_enabled: self.eq_enabled.load(Ordering::Relaxed),
+            eq_mode: self.eq_mode.load(Ordering::Relaxed),
             gains: self.eq_gains_update.pop(),
             spatializer_enabled: self.spatializer_enabled.load(Ordering::Relaxed),
             normalizer_enabled: self.normalizer_enabled.load(Ordering::Relaxed),
         }
+    }
+}
+
+use rustfft::{FftPlanner, num_complex::Complex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EqMode {
+    IirMinimumPhase,
+    FirPhaseLinear,
+}
+
+pub struct FirEngine {
+    taps: Vec<f64>,
+    hist_l: Vec<f64>,
+    hist_r: Vec<f64>,
+    pos: usize,
+}
+
+impl FirEngine {
+    fn new(taps: usize) -> Self {
+        let mut s = Self {
+            taps: vec![0.0; taps],
+            hist_l: vec![0.0; taps],
+            hist_r: vec![0.0; taps],
+            pos: 0,
+        };
+        if taps > 0 { s.taps[taps / 2] = 1.0; } // Default flat impulse
+        s
+    }
+
+    #[inline(always)]
+    fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let taps_len = self.taps.len();
+        if taps_len == 0 { return (l, r); }
+        
+        self.hist_l[self.pos] = l;
+        self.hist_r[self.pos] = r;
+        
+        let mut out_l = 0.0;
+        let mut out_r = 0.0;
+        
+        for i in 0..taps_len {
+            let idx = if self.pos >= i { self.pos - i } else { self.pos + taps_len - i };
+            let coeff = self.taps[i];
+            out_l += self.hist_l[idx] * coeff;
+            out_r += self.hist_r[idx] * coeff;
+        }
+        
+        self.pos += 1;
+        if self.pos >= taps_len { self.pos = 0; }
+        (out_l, out_r)
     }
 }
 
@@ -575,10 +661,12 @@ pub struct DspEngine {
     current_vol: f64,
     target_vol: f64,
     eq_enabled: bool,
+    pub eq_mode: EqMode,
     eq_gains: [f64; 10],
     coeffs: [BiquadCoeffs; 10],
     state_l: [BiquadState; 10],
     state_r: [BiquadState; 10],
+    fir_engine: FirEngine,
     spectrum: SpectrumAnalyzer,
     spatializer: BinauralSpatializer,
     normalizer: LoudnessNormalizer,
@@ -593,10 +681,12 @@ impl DspEngine {
             current_vol: 1.0,
             target_vol: 1.0,
             eq_enabled: true,
+            eq_mode: EqMode::IirMinimumPhase,
             eq_gains: [0.0; 10],
             coeffs: [BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }; 10],
             state_l: [BiquadState::default(); 10],
             state_r: [BiquadState::default(); 10],
+            fir_engine: FirEngine::new(2048),
             spectrum: SpectrumAnalyzer::new(sample_rate),
             spatializer: BinauralSpatializer::new(sample_rate),
             normalizer: LoudnessNormalizer::new(),
@@ -644,6 +734,62 @@ impl DspEngine {
             );
         }
         self.eq_active = self.eq_enabled && active;
+
+        if self.eq_mode == EqMode::FirPhaseLinear {
+            let taps = self.fir_engine.taps.len();
+            let mut planner = FftPlanner::new();
+            let fft = planner.plan_fft_inverse(taps);
+            let mut spectrum = vec![Complex { re: 0.0, im: 0.0 }; taps];
+            
+            // Generate frequency magnitude response (discarding phase for Phase-Linearity)
+            for i in 0..=taps/2 {
+                let freq = (i as f64) * self.sample_rate / (taps as f64);
+                let w = 2.0 * core::f64::consts::PI * freq / self.sample_rate;
+                let z1_re = w.cos();
+                let z1_im = -w.sin();
+                let z2_re = (2.0 * w).cos();
+                let z2_im = -(2.0 * w).sin();
+                
+                let mut total_re = 1.0;
+                let mut total_im = 0.0;
+                
+                for b in 0..10 {
+                    let c = &self.coeffs[b];
+                    let num_re = c.b0 + c.b1 * z1_re + c.b2 * z2_re;
+                    let num_im = c.b1 * z1_im + c.b2 * z2_im;
+                    let den_re = 1.0 + c.a1 * z1_re + c.a2 * z2_re;
+                    let den_im = c.a1 * z1_im + c.a2 * z2_im;
+                    
+                    let den_mag2 = den_re * den_re + den_im * den_im;
+                    let h_re = (num_re * den_re + num_im * den_im) / den_mag2;
+                    let h_im = (num_im * den_re - num_re * den_im) / den_mag2;
+                    
+                    let new_re = total_re * h_re - total_im * h_im;
+                    let new_im = total_re * h_im + total_im * h_re;
+                    total_re = new_re;
+                    total_im = new_im;
+                }
+                
+                let mag = (total_re * total_re + total_im * total_im).sqrt();
+                spectrum[i] = Complex { re: mag, im: 0.0 };
+                if i > 0 && i < taps/2 {
+                    spectrum[taps - i] = Complex { re: mag, im: 0.0 };
+                }
+            }
+            
+            fft.process(&mut spectrum);
+            
+            // Shift to center (make causal) and apply Blackman window
+            for i in 0..taps {
+                let shifted_idx = (i + taps / 2) % taps;
+                let val = spectrum[shifted_idx].re / (taps as f64);
+                
+                let x = (i as f64) / ((taps - 1) as f64);
+                let window = 0.42 - 0.5 * (2.0 * core::f64::consts::PI * x).cos() + 0.08 * (4.0 * core::f64::consts::PI * x).cos();
+                
+                self.fir_engine.taps[i] = val * window;
+            }
+        }
     }
 
     #[inline(always)]
@@ -656,9 +802,15 @@ impl DspEngine {
         if r_samp.is_nan() || r_samp.is_infinite() { r_samp = 0.0; }
 
         if self.eq_active {
-            for i in 0..10 {
-                l_samp = self.state_l[i].process(l_samp, &self.coeffs[i]);
-                r_samp = self.state_r[i].process(r_samp, &self.coeffs[i]);
+            if self.eq_mode == EqMode::FirPhaseLinear {
+                let (fl, fr) = self.fir_engine.process(l_samp, r_samp);
+                l_samp = fl;
+                r_samp = fr;
+            } else {
+                for i in 0..10 {
+                    l_samp = self.state_l[i].process(l_samp, &self.coeffs[i]);
+                    r_samp = self.state_r[i].process(r_samp, &self.coeffs[i]);
+                }
             }
         }
 

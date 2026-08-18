@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Memory
@@ -35,6 +36,8 @@ import com.example.hifireceive.ui.theme.*
 @Composable
 fun ProfileScreen(
     activeMode: AudioMode,
+    isTranscribing: Boolean = false,
+    onToggleTranscription: (Boolean) -> Unit = {},
     onNavigateToSound: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -185,9 +188,94 @@ fun ProfileScreen(
             }
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
 
-        // Audio Engine Hardware Section (Moved from Sound tab to Profile)
+        // Sound-to-Text / Live Captions (CC) Toggle Card in Profile
+        Text(
+            text = "ACCESSIBILITY & CAPTIONS",
+            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp, fontWeight = FontWeight.Bold),
+            color = TextMuted
+        )
+        Spacer(Modifier.height(8.dp))
+
+        Surface(
+            color = SurfaceElevated,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(if (isTranscribing) Color(0xFF064E3B) else Color(0xFF1E1E2D)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ClosedCaption,
+                            contentDescription = "Sound to Text (CC)",
+                            tint = if (isTranscribing) Color(0xFF10B981) else TextMuted,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Sound to Text (CC)",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary
+                            )
+                            if (isTranscribing) {
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    color = Color(0xFF10B981).copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "ACTIVE",
+                                        color = Color(0xFF10B981),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Real-time speech transcription & live subtitles",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Switch(
+                    checked = isTranscribing,
+                    onCheckedChange = { onToggleTranscription(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = White,
+                        checkedTrackColor = Color(0xFF10B981),
+                        uncheckedThumbColor = Color(0xFF94A3B8),
+                        uncheckedTrackColor = Color(0xFF1E1E2D)
+                    )
+                )
+            }
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        // Audio Engine Hardware Section
         Text(
             text = "AUDIO ENGINE HARDWARE",
             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp, fontWeight = FontWeight.Bold),
@@ -255,7 +343,7 @@ fun ProfileScreen(
             }
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
 
         // Device & Network System
         Text(
@@ -295,7 +383,7 @@ fun ProfileScreen(
             icon = Icons.Default.Security
         )
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
 
         // App Version
         Text(

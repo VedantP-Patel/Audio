@@ -2419,6 +2419,7 @@ dependencies = [
  "libflac-rs",
  "log",
  "opus",
+ "rustfft",
 ]
 
 [[package]]

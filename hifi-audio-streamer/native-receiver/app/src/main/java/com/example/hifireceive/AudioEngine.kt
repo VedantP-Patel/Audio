@@ -13,7 +13,7 @@ enum class AudioMode(
     SMART(
         title = "Smart (Adaptive AI)",
         subtitle = "Intelligent dynamic auto-tuning for volume leveling, dialogue clarity & balanced bass.",
-        bufferMs = 25,
+        bufferMs = 18,
         badge = "Smart AI",
         isLipSync = true,
         normalizer = true,
@@ -32,9 +32,9 @@ enum class AudioMode(
     ),
     MOVIE(
         title = "Movie & Cinema",
-        subtitle = "Zero lip-sync latency, dynamic dialogue isolation, and 3D immersive cinema surround soundstage.",
-        bufferMs = 25,
-        badge = "25ms Cinema",
+        subtitle = "Minimal lip-sync latency (~20ms), dynamic dialogue isolation, and 3D immersive cinema surround soundstage.",
+        bufferMs = 18,
+        badge = "~20ms Cinema",
         isLipSync = true,
         normalizer = true,
         spatializer = true,
@@ -42,9 +42,9 @@ enum class AudioMode(
     ),
     GAMING(
         title = "Gaming (Positional Audio)",
-        subtitle = "Ultra-fast 15ms zero-latency buffer, elevated footstep & gunshot cues (2-6kHz) with reduced boominess.",
+        subtitle = "Ultra-low ~15ms end-to-end latency, elevated footstep & gunshot cues (2-6kHz) with reduced boominess.",
         bufferMs = 15,
-        badge = "15ms Pro Game",
+        badge = "~15ms Gaming",
         isLipSync = true,
         normalizer = false,
         spatializer = true,
@@ -53,12 +53,22 @@ enum class AudioMode(
     COMMUNICATION(
         title = "Communication & Voice",
         subtitle = "Crystal-clear speech intelligibility, low-end rumble suppression (<150Hz) and ambient noise isolation.",
-        bufferMs = 20,
+        bufferMs = 15,
         badge = "Voice Isolation",
         isLipSync = true,
         normalizer = true,
         spatializer = false,
         eqGains = floatArrayOf(-6.0f, -4.0f, -2.0f, 1.0f, 3.0f, 4.5f, 5.0f, 3.5f, 1.0f, -2.0f)
+    ),
+    ULTRA_USB(
+        title = "Ultra Zero-Lag (USB/Direct)",
+        subtitle = "Absolute minimum 8ms buffer. Use ONLY with USB tethering or PC Mobile Hotspot.",
+        bufferMs = 8,
+        badge = "8ms Ultra",
+        isLipSync = true,
+        normalizer = false,
+        spatializer = true,
+        eqGains = floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f)
     )
 }
 
@@ -80,6 +90,7 @@ class AudioEngine {
     private external fun stopEngineNative(handle: Long)
     private external fun setVolumeNative(handle: Long, volume: Float)
     private external fun setEqGainsNative(handle: Long, gains: FloatArray, enabled: Boolean)
+    private external fun setDspModeNative(handle: Long, eqMode: Int)
     private external fun setSpatializerEnabledNative(handle: Long, enabled: Boolean)
     private external fun setLoudnessNormalizerEnabledNative(handle: Long, enabled: Boolean)
     private external fun setMinBufferFrames(handle: Long, frames: Int)
@@ -103,6 +114,12 @@ class AudioEngine {
             setMinBufferFrames(handle, mode.bufferMs * 48)
             setLoudnessNormalizerEnabledNative(handle, mode.normalizer)
             setSpatializerEnabledNative(handle, mode.spatializer)
+            
+            // Map AudioMode to EqMode for DSP Engine
+            // Always use 0 (IirMinimumPhase) because 2048-tap FIR truncates bass frequencies and causes severe distortion.
+            val eqMode = 0
+            setDspModeNative(handle, eqMode)
+            
             setEqGainsNative(handle, mode.eqGains, true)
         }
     }
