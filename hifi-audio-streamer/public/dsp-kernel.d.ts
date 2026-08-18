@@ -79,7 +79,7 @@ export class DspKernel {
      * Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
      * Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
      */
-    process_batch_capture(frames: number, apply_limiter: boolean): number;
+    process_batch_capture(frames: number, apply_limiter: boolean, apply_denoise: boolean): number;
     /**
      * Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
      */
@@ -95,6 +95,11 @@ export class DspKernel {
      * three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
      */
     push_stereo(l: number, r: number): void;
+    /**
+     * Pushes a batch of interleaved [L0, R0, L1, R1, ...] float samples into the ring buffer
+     * with a single pointer modulo update at the end.
+     */
+    push_stereo_interleaved_slice(interleaved: Float32Array): void;
     /**
      * Enable or disable the 4096-tap FIR room correction.
      */
@@ -176,13 +181,13 @@ export class FatKernel {
      * This is the primary metric used by the AudioWorklet PLL to measure buffer health.
      */
     get_buffered_samples(): number;
+    get_dropped_packets(): number;
+    get_out_of_order_packets(): number;
     get_output_l_ptr(): number;
     get_output_r_ptr(): number;
     get_read_idx(): number;
+    get_recovered_packets(): number;
     get_true_peak_db(): number;
-    /**
-     * Returns the total number of audio underruns (buffer starvation events).
-     */
     get_underruns(): number;
     constructor(capacity: number);
     /**
@@ -377,10 +382,11 @@ export interface InitOutput {
     readonly dspkernel_get_true_peak_db: (a: number) => number;
     readonly dspkernel_get_write_idx: (a: number) => number;
     readonly dspkernel_new: (a: number) => number;
-    readonly dspkernel_process_batch_capture: (a: number, b: number, c: number) => number;
+    readonly dspkernel_process_batch_capture: (a: number, b: number, c: number, d: number) => number;
     readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
     readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => number;
     readonly dspkernel_push_stereo: (a: number, b: number, c: number) => void;
+    readonly dspkernel_push_stereo_interleaved_slice: (a: number, b: number, c: number) => void;
     readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
     readonly dspkernel_set_fir_taps: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly dspkernel_set_read_idx: (a: number, b: number) => void;
@@ -401,9 +407,12 @@ export interface InitOutput {
     readonly ecdhkeypair_new: () => number;
     readonly encrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly fatkernel_get_buffered_samples: (a: number) => number;
+    readonly fatkernel_get_dropped_packets: (a: number) => number;
+    readonly fatkernel_get_out_of_order_packets: (a: number) => number;
     readonly fatkernel_get_output_l_ptr: (a: number) => number;
     readonly fatkernel_get_output_r_ptr: (a: number) => number;
     readonly fatkernel_get_read_idx: (a: number) => number;
+    readonly fatkernel_get_recovered_packets: (a: number) => number;
     readonly fatkernel_get_true_peak_db: (a: number) => number;
     readonly fatkernel_get_underruns: (a: number) => number;
     readonly fatkernel_new: (a: number) => number;

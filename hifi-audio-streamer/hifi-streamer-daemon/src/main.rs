@@ -293,7 +293,7 @@ fn setup_default_audio_stream(
     let stream = match sample_format {
         SampleFormat::F32 => {
             // C1 FIX: Instantiate DspEngine ONCE outside the hot audio loop
-            let mut dsp = DspEngine::new();
+            let dsp = DspEngine::new();
             let mut last_val = (0.0, 0.0);
             device.build_output_stream(
                 &stream_config,

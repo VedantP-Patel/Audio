@@ -58,6 +58,9 @@ fun SoundCustomizationScreen(
 ) {
     val scrollState = rememberScrollState()
 
+    // Master Volume Control
+    var masterVolume by remember { mutableFloatStateOf(100f) }
+
     // Nahimic Acoustic States
     var surroundEnabled by remember { mutableStateOf(activeMode.spatializer) }
     var surroundLevel by remember { mutableFloatStateOf(75f) }
@@ -74,39 +77,62 @@ fun SoundCustomizationScreen(
     var volumeStabilizerEnabled by remember { mutableStateOf(activeMode.normalizer) }
     var nightModeEnabled by remember { mutableStateOf(false) }
 
+    val currentGains by remember(
+        activeMode, nightModeEnabled, bassEnabled, bassLevel, 
+        voicesEnabled, voicesLevel, trebleEnabled, trebleLevel
+    ) {
+        derivedStateOf {
+            val gains = activeMode.eqGains.clone()
+            if (nightModeEnabled) {
+                gains[0] = (gains[0] - 4f).coerceIn(-12f, 12f)
+                gains[1] = (gains[1] - 3f).coerceIn(-12f, 12f)
+                gains[5] = (gains[5] + 2.5f).coerceIn(-12f, 12f)
+                gains[6] = (gains[6] + 2.5f).coerceIn(-12f, 12f)
+            } else {
+                if (bassEnabled) {
+                    val bassBoost = (bassLevel / 100f) * 6f
+                    gains[0] = (gains[0] + bassBoost).coerceIn(-12f, 12f)
+                    gains[1] = (gains[1] + bassBoost * 0.8f).coerceIn(-12f, 12f)
+                    gains[2] = (gains[2] + bassBoost * 0.5f).coerceIn(-12f, 12f)
+                }
+                if (voicesEnabled) {
+                    val voiceBoost = (voicesLevel / 100f) * 5f
+                    gains[5] = (gains[5] + voiceBoost).coerceIn(-12f, 12f)
+                    gains[6] = (gains[6] + voiceBoost).coerceIn(-12f, 12f)
+                    gains[7] = (gains[7] + voiceBoost * 0.6f).coerceIn(-12f, 12f)
+                }
+                if (trebleEnabled) {
+                    val trebleBoost = (trebleLevel / 100f) * 5f
+                    gains[7] = (gains[7] + trebleBoost * 0.5f).coerceIn(-12f, 12f)
+                    gains[8] = (gains[8] + trebleBoost).coerceIn(-12f, 12f)
+                    gains[9] = (gains[9] + trebleBoost).coerceIn(-12f, 12f)
+                }
+            }
+            gains
+        }
+    }
+
     // Helper to calculate and push final 10-band EQ curve to native Rust DSP
     fun applyDspTuning() {
-        val gains = activeMode.eqGains.clone()
         if (nightModeEnabled) {
-            // Night mode: attenuate low boominess (<125Hz), compress peaks, elevate soft speech
-            gains[0] = (gains[0] - 4f).coerceIn(-12f, 12f)
-            gains[1] = (gains[1] - 3f).coerceIn(-12f, 12f)
-            gains[5] = (gains[5] + 2.5f).coerceIn(-12f, 12f)
-            gains[6] = (gains[6] + 2.5f).coerceIn(-12f, 12f)
             audioEngine.setLoudnessNormalizerEnabled(engineHandle, true)
         } else {
-            if (bassEnabled) {
-                val bassBoost = (bassLevel / 100f) * 6f
-                gains[0] = (gains[0] + bassBoost).coerceIn(-12f, 12f)
-                gains[1] = (gains[1] + bassBoost * 0.8f).coerceIn(-12f, 12f)
-                gains[2] = (gains[2] + bassBoost * 0.5f).coerceIn(-12f, 12f)
-            }
-            if (voicesEnabled) {
-                val voiceBoost = (voicesLevel / 100f) * 5f
-                gains[5] = (gains[5] + voiceBoost).coerceIn(-12f, 12f)
-                gains[6] = (gains[6] + voiceBoost).coerceIn(-12f, 12f)
-                gains[7] = (gains[7] + voiceBoost * 0.6f).coerceIn(-12f, 12f)
-            }
-            if (trebleEnabled) {
-                val trebleBoost = (trebleLevel / 100f) * 5f
-                gains[7] = (gains[7] + trebleBoost * 0.5f).coerceIn(-12f, 12f)
-                gains[8] = (gains[8] + trebleBoost).coerceIn(-12f, 12f)
-                gains[9] = (gains[9] + trebleBoost).coerceIn(-12f, 12f)
-            }
             audioEngine.setLoudnessNormalizerEnabled(engineHandle, volumeStabilizerEnabled)
         }
         audioEngine.setSpatializerEnabled(engineHandle, surroundEnabled && !nightModeEnabled)
-        audioEngine.setEqGains(engineHandle, gains, true)
+        audioEngine.setEqGains(engineHandle, currentGains, true)
+        audioEngine.setVolume(engineHandle, masterVolume / 100f)
+    }
+
+    LaunchedEffect(activeMode) {
+        surroundEnabled = activeMode.spatializer
+        voicesEnabled = activeMode == AudioMode.COMMUNICATION || activeMode == AudioMode.MOVIE
+        volumeStabilizerEnabled = activeMode.normalizer
+        applyDspTuning()
+    }
+
+    LaunchedEffect(masterVolume) {
+        applyDspTuning()
     }
 
     Column(
@@ -205,6 +231,54 @@ fun SoundCustomizationScreen(
                     text = activeMode.subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFCBD5E1)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(22.dp))
+
+        // Master Volume Control
+        Text(
+            text = "MASTER VOLUME",
+            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp, fontWeight = FontWeight.Bold),
+            color = TextMuted
+        )
+        Spacer(Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF1E293B))
+                .padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = "Volume",
+                    tint = Accent,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Slider(
+                    value = masterVolume,
+                    onValueChange = { masterVolume = it },
+                    valueRange = 0f..200f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Accent,
+                        activeTrackColor = Accent,
+                        inactiveTrackColor = Color(0xFF334155)
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "${masterVolume.toInt()}%",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.width(44.dp)
                 )
             }
         }
@@ -488,6 +562,11 @@ fun SoundCustomizationScreen(
             }
         }
 
+        Spacer(Modifier.height(16.dp))
+        
+        // 10-Band EQ Curve Visualizer
+        EqVisualizerCard(currentGains)
+
         Spacer(Modifier.height(48.dp))
     }
 }
@@ -707,6 +786,84 @@ fun AcousticToggleCard(
                     uncheckedTrackColor = Color(0xFF1E1E2D)
                 )
             )
+        }
+    }
+}
+
+
+@Composable
+fun EqVisualizerCard(gains: FloatArray) {
+    val freqs = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
+    
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1B4B))
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.GraphicEq,
+                    contentDescription = null,
+                    tint = Color(0xFF10B981),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Exact 10-Band EQ Curve",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Live view of DSP parametric gains across frequencies.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted
+            )
+            
+            Spacer(Modifier.height(24.dp))
+            
+            Row(
+                modifier = Modifier.fillMaxWidth().height(120.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                gains.forEachIndexed { index, gain ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Bottom,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        // Max gain is +12dB, Min is -12dB. Range is 24dB.
+                        val normalizedHeight = ((gain + 12f) / 24f).coerceIn(0f, 1f)
+                        val heightDp = 80.dp * normalizedHeight
+                        
+                        Box(
+                            modifier = Modifier
+                                .width(12.dp)
+                                .height(heightDp.coerceAtLeast(4.dp))
+                                .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(Color(0xFF34D399), Color(0xFF059669))
+                                    )
+                                )
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = freqs[index],
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = TextMuted
+                        )
+                        Text(
+                            text = "${if(gain>0) "+" else ""}${gain.toInt()}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            color = if(gain > 0) Color(0xFF34D399) else if(gain < 0) Color(0xFFF87171) else TextMuted
+                        )
+                    }
+                }
+            }
         }
     }
 }

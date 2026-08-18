@@ -6,7 +6,7 @@ use wtransport::Endpoint;
 use wtransport::ServerConfig;
 use wtransport::tls::Identity;
 
-use crate::signaling::AppState;
+use crate::state::AppState;
 
 lazy_static::lazy_static! {
     // Lock-free concurrent sharded map of session_id -> Arc<wtransport::Connection>
@@ -95,8 +95,8 @@ async fn handle_incoming_session(incoming: IncomingSession, state: AppState) {
             match connection.receive_datagram().await {
                 Ok(datagram) => {
                     let targets: Vec<String> = {
-                        let recs = state.receivers.read().await;
-                        recs.values()
+                        let recs = &state.receivers;
+                        recs.iter().map(|r| r.value().clone())
                             .filter(|r| r.pin == pin)
                             .map(|r| r.session_id.clone())
                             .collect()

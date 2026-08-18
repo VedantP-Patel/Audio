@@ -1484,9 +1484,22 @@
                         </div>
                     </details>
                     <div class="form-group" style="margin-top:0.8rem;">
-                        <label class="form-label" for="customPinInput">Custom Room PIN (Optional 6 digits)</label>
+                        <label class="form-label" for="customPinInput">Custom Room PIN (Optional 8 digits)</label>
                         <input id="customPinInput" type="text" class="sb-select"
-                            placeholder="e.g. 123456 (Blank for Auto)" maxlength="6" pattern="\d{6}">
+                            placeholder="e.g. 12345678 (Blank for Auto)" maxlength="8" pattern="\d{8}">
+                    </div>
+                </div>
+
+                <!-- Volume Control -->
+                <div>
+                    <div class="sb-section-label">Master Volume</div>
+                    <div class="form-group" style="background:rgba(99, 102, 241, 0.05); border:1px solid rgba(99, 102, 241, 0.2); border-radius:10px; padding:0.8rem;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+                            <label class="form-label" style="margin:0; color:#818cf8;">Room Gain</label>
+                            <span id="volumeValueLabel" style="font-size:0.8rem; font-weight:700; color:var(--text); font-variant-numeric: tabular-nums;">100%</span>
+                        </div>
+                        <input type="range" id="masterVolumeSlider" min="0" max="100" value="100" style="width:100%; accent-color:#6366f1; cursor:pointer;" oninput="updateMasterVolume(this.value)">
+                        <div style="font-size:0.65rem; color:var(--text2); margin-top:0.4rem; text-align:center;">Real-time sync to all Receivers</div>
                     </div>
                 </div>
 

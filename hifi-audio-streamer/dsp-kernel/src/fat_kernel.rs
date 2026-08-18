@@ -1,10 +1,10 @@
-use wasm_bindgen::prelude::*;
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::format;
 
 use crate::AudioCrypto;
 use crate::DspKernel;
+use wasm_bindgen::prelude::*;
 
 const MAX_REORDER_WINDOW: usize = 128;
 const MAX_PAYLOAD_SIZE: usize = 1500;
@@ -192,16 +192,23 @@ impl FatKernel {
         
         if final_packet.len() <= 8 { return; }
         
-        // 2. Parse Header
-        let flags = final_packet[0];
+        // 2. Parse RTP Header
+        let header_len = 28;
+        if final_packet.len() <= header_len { return; }
+
+        // Flags are stored in the first byte of the extension header data (offset 24)
+        let flags = final_packet[24];
         let has_fec1 = (flags & 0x80) != 0;
         let has_fec2 = (flags & 0x40) != 0;
-        let has_ptp = (flags & 0x20) != 0;
-        let format_tag = flags & 0x1F;
+        let _has_ptp = (flags & 0x20) != 0;
+        let format_tag = flags & 0x0F;
         
-        let seq = u32::from_le_bytes([final_packet[4], final_packet[5], final_packet[6], final_packet[7]]);
-        let header_len = 16;
-        if final_packet.len() <= header_len { return; }
+        // Sequence number is u16 in RTP header, but we need monotonic.
+        // For simple jitter buffering, u16 is often enough if handled carefully,
+        // but previously it was u32. Let's just cast u16 to u32 for the jitter buffer
+        // since MAX_REORDER_WINDOW is small.
+        let seq_u16 = u16::from_be_bytes([final_packet[2], final_packet[3]]);
+        let seq = seq_u16 as u32; // In a full implementation, we'd unwrap the rollover.
         
         let payload = &final_packet[header_len..];
         
@@ -387,9 +394,20 @@ impl FatKernel {
         if buffered < 0.0 { buffered + cap } else { buffered }
     }
 
-    /// Returns the total number of audio underruns (buffer starvation events).
     pub fn get_underruns(&self) -> u32 {
         self.underrun_count
+    }
+
+    pub fn get_dropped_packets(&self) -> u32 {
+        self.dropped_packets
+    }
+
+    pub fn get_recovered_packets(&self) -> u32 {
+        self.recovered_packets
+    }
+
+    pub fn get_out_of_order_packets(&self) -> u32 {
+        self.out_of_order_packets
     }
 
     /// Pulls ready audio frames out of the DLL tracker

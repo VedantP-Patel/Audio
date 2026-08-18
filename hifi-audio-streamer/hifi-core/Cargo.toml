@@ -1,16 +1,19 @@
 [package]
 name = "hifi-core"
-version = "1.0.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 crossbeam-queue = "0.3.11"
 chacha20poly1305 = "0.11.0"
 log = "0.4"
 opus = "0.3"
-claxon = "0.4.3"
+symphonia = { version = "0.5.3", default-features = false, features = ["flac"] }
 libflac-rs = "0.143.1"
 flacenc = "0.5.1"
 rustfft = "6.2"
+rubato.workspace = true
 [dev-dependencies]
 hound = "3.5.1"
+proptest = "1.11.0"
+

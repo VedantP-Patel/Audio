@@ -32,7 +32,7 @@ fn toggle_hud_mode(_window: tauri::Window, _enable: bool) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Arc;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 mod e2e_test;
 
@@ -63,7 +63,7 @@ fn build_receiver_tcp_candidates(target_ip: &str, preferred_port: u16) -> Vec<St
 
 /// Global WASAPI bypass state: the background capture thread's stop flag and join handle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-static WASAPI_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+static WASAPI_RUNNING: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
 
 /// OPT-4: Start a WASAPI Exclusive Mode loopback capture.
 /// Opens the default Windows output device in loopback mode (bit-perfect, bypassing the mixer),
@@ -73,8 +73,10 @@ static WASAPI_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLoc
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
+    XChaCha20Poly1305, XNonce,
 };
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 /// Volume is controlled via the Android app or physical amplifier — Windows volume slider has no
 /// effect on the captured stream.
@@ -85,27 +87,42 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
         // Prevent double-start
-        if let Some(flag) = WASAPI_RUNNING.get() {
-            if flag.load(Ordering::Relaxed) {
-                return Ok("WASAPI bypass already running".to_string());
+        let stop_flag = {
+            let mut guard = WASAPI_RUNNING.lock().unwrap();
+            if let Some(flag) = guard.as_ref() {
+                if flag.load(Ordering::Relaxed) {
+                    return Ok("WASAPI bypass already running".to_string());
+                }
             }
-        }
-
-        let stop_flag = Arc::new(AtomicBool::new(true));
-        let _ = WASAPI_RUNNING.set(stop_flag.clone());
-        stop_flag.store(true, Ordering::Relaxed);
+            let sf = Arc::new(AtomicBool::new(true));
+            *guard = Some(sf.clone());
+            sf
+        };
 
         let pin_clone = pin.clone();
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
                 unsafe {
                     let thread_handle = GetCurrentThread();
                     let _ = SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL);
                 }
                 log::info!("Elevated WASAPI capture thread to THREAD_PRIORITY_TIME_CRITICAL");
             }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 63;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 99;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+            }
+
 
             let pin = pin_clone;
             let format_str = format.clone();
@@ -115,11 +132,6 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 let stream_error_flag = Arc::new(AtomicBool::new(false));
                 let stream_error_clone = stream_error_flag.clone();
 
-                // Use the WASAPI host for exclusive mode access.
-                #[cfg(target_os = "windows")]
-                let host = cpal::host_from_id(cpal::HostId::Wasapi)
-                    .unwrap_or_else(|_| cpal::default_host());
-                #[cfg(not(target_os = "windows"))]
                 let host = cpal::default_host();
 
                 // Default output device in loopback captures what's actually playing.
@@ -221,6 +233,10 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                 
                 let udp_socket = if use_udp {
                     let s = std::net::UdpSocket::bind("0.0.0.0:41234").or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0")).ok();
+                    if let Some(sock) = &s {
+                        let socket2_sock = socket2::Socket::from(sock.try_clone().unwrap());
+                        let _ = socket2_sock.set_tos(0xB8); // DSCP Expedited Forwarding
+                    }
                     if let Some(ref sock) = s {
                         let _ = sock.set_broadcast(true);
                     }
@@ -268,18 +284,18 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
 
                 let mut opus_accumulator = Vec::<f32>::with_capacity(4096 * 4);
                 let opus_encoder = if format_str == "opus" {
-                    hifi_core::codec::OpusEncoderWrapper::new(48000).ok()
+                    hifi_core::codec::OpusEncoderWrapper::new(48000, 192000).ok()
                 } else { None };
                 
                 let flac_encoder = if format_str == "flac" {
-                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate).ok()
+                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate, 24).ok()
                 } else { None };
                 
                 // Emit the live tracking frequency to the UI
                 let _ = window.emit("live-sample-rate", sample_rate);
 
-                // Sequence number for our packet header
-                let seq = Arc::new(AtomicU32::new(0));
+                let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let ssrc: u32 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
                 let seq_clone = seq.clone();
                 
                 let tcp_arc = Arc::new(std::sync::Mutex::new(tcp_stream));
@@ -343,10 +359,9 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                         peer_pub.copy_from_slice(&resp[2..34]);
                                         let shared = secret.diffie_hellman(&PublicKey::from(peer_pub));
                                         
+                                        let hk = Hkdf::<Sha256>::new(Some(&static_kb), shared.as_bytes());
                                         let mut final_key = [0u8; 32];
-                                        for i in 0..32 {
-                                            final_key[i] = shared.as_bytes()[i] ^ static_kb[i];
-                                        }
+                                        hk.expand(b"hifi-audio-stream-key", &mut final_key).unwrap();
                                         derived_key = Some(final_key);
                                         log::info!("ECDH TCP Handshake Complete");
                                     }
@@ -374,10 +389,9 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                         peer_pub.copy_from_slice(&buf[2..34]);
                                         let shared = secret.diffie_hellman(&PublicKey::from(peer_pub));
                                         
+                                        let hk = Hkdf::<Sha256>::new(Some(&static_kb), shared.as_bytes());
                                         let mut final_key = [0u8; 32];
-                                        for i in 0..32 {
-                                            final_key[i] = shared.as_bytes()[i] ^ static_kb[i];
-                                        }
+                                        hk.expand(b"hifi-audio-stream-key", &mut final_key).unwrap();
                                         derived_key = Some(final_key);
                                         break;
                                     }
@@ -466,7 +480,11 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                     }
                 });
 
-                let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
+                let cipher = key_bytes.map(|kb| {
+                    let mut prefix = [0u8; 16];
+                    prefix.copy_from_slice(&kb[0..16]);
+                    (XChaCha20Poly1305::new(&kb.into()), prefix)
+                });
 
                 let mut packet_buf = vec![0u8; 4096];
                 
@@ -565,7 +583,7 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                             }
                         }
                         
-                        let chunk_size = if format_flag == 6 { 4096 } else { 960 };
+                        let chunk_size = if format_flag == 6 { 4096 } else { 240 }; // 5ms Opus frame
                         while opus_accumulator.len() >= chunk_size * 2 {
                             let frame_data: Vec<f32> = opus_accumulator.drain(..chunk_size * 2).collect();
                             let encoded_opt = if format_flag == 6 {
@@ -580,75 +598,48 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                     if use_udp && !prev_payload1.is_empty() { flags |= 0x80; }
                                     if use_udp && !prev_payload2.is_empty() { flags |= 0x40; }
                                     
-                                    let payload_bytes = encoded.len();
-                                    let mut packet_size = 16 + 2 + payload_bytes;
-                                    if flags & 0x80 != 0 { packet_size += 2 + prev_payload1.len(); }
-                                    if flags & 0x40 != 0 { packet_size += 2 + prev_payload2.len(); }
-                                    
-                                    if packet_buf.len() < packet_size + 16 {
-                                        packet_buf.resize(packet_size + 16, 0);
-                                    }
-                                    packet_buf[0] = flags;
-                                    let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
-                                    packet_buf[1] = (sr & 0xFF) as u8;
-                                    packet_buf[2] = ((sr >> 8) & 0xFF) as u8;
-                                    packet_buf[3] = ((sr >> 16) & 0xFF) as u8;
-                                    
-                                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                    packet_buf[4] = (sv & 0xFF) as u8;
-                                    packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
-                                    packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
-                                    packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
-                                    let current_time_us = hifi_core::dsp::get_time_us();
-                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
-                                    
-                                    packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
-                                    
-                                    let mut current_offset = 16;
-                                    packet_buf[current_offset..current_offset + 2].copy_from_slice(&(payload_bytes as u16).to_le_bytes());
-                                    current_offset += 2;
-                                    
-                                    packet_buf[current_offset..current_offset + payload_bytes].copy_from_slice(&encoded);
-                                    let primary_payload_offset = current_offset;
-                                    current_offset += payload_bytes;
+                                    let mut full_payload = Vec::new();
+                                    full_payload.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
+                                    full_payload.extend_from_slice(&encoded);
+                                    let primary_start = 2;
                                     
                                     if flags & 0x80 != 0 {
                                         let len = prev_payload1.len();
-                                        packet_buf[current_offset..current_offset + 2].copy_from_slice(&(len as u16).to_le_bytes());
-                                        current_offset += 2;
-                                        
-                                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload1);
-                                        let min_len = payload_bytes.min(len);
-                                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_payload_offset + i]; }
-                                        current_offset += len;
+                                        full_payload.extend_from_slice(&(len as u16).to_le_bytes());
+                                        let p_start = full_payload.len();
+                                        full_payload.extend_from_slice(&prev_payload1);
+                                        let min_len = encoded.len().min(len);
+                                        for i in 0..min_len { full_payload[p_start + i] ^= full_payload[primary_start + i]; }
                                     }
+                                    
                                     if flags & 0x40 != 0 {
                                         let len = prev_payload2.len();
-                                        packet_buf[current_offset..current_offset + 2].copy_from_slice(&(len as u16).to_le_bytes());
-                                        current_offset += 2;
-                                        
-                                        packet_buf[current_offset..current_offset + len].copy_from_slice(&prev_payload2);
-                                        let min_len = payload_bytes.min(len);
-                                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_payload_offset + i]; }
-                                        current_offset += len;
+                                        full_payload.extend_from_slice(&(len as u16).to_le_bytes());
+                                        let p_start = full_payload.len();
+                                        full_payload.extend_from_slice(&prev_payload2);
+                                        let min_len = encoded.len().min(len);
+                                        for i in 0..min_len { full_payload[p_start + i] ^= full_payload[primary_start + i]; }
                                     }
                                     
                                     prev_payload2 = std::mem::take(&mut prev_payload1);
                                     prev_payload1 = encoded;
                                     
-                                    let mut final_size = current_offset;
-                                    if let Some(c) = &cipher {
-                                        let aad = &packet_buf[0..8];
-                                        let pt = &packet_buf[8..packet_size];
-                                        let sv_u64 = sv as u64;
-                                        let mut nbuf = [0u8; 12];
-                                        nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                                        let nonce = Nonce::from(nbuf);
-                                        if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
-                                            packet_buf[8..8+ct.len()].copy_from_slice(&ct);
-                                            final_size = 8 + ct.len();
-                                        }
-                                    }
+                                    let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
+                                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
+                                    let current_time_us = hifi_core::dsp::get_time_us();
+                                    
+                                    packet_buf.clear();
+                                    hifi_core::packet::build_rtp_packet(
+                                        &mut packet_buf,
+                                        flags,
+                                        sr,
+                                        sv,
+                                        current_time_us,
+                                        ssrc,
+                                        &full_payload,
+                                        &cipher,
+                                    );
+                                    let final_size = packet_buf.len();
                                     
                                     let mut final_packet = Vec::with_capacity(4 + final_size);
                                     if !use_udp {
@@ -660,41 +651,22 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                                 } else {
                                     // FLAC or other compressed formats over TCP
                                     let flags = format_flag;
-                                    let payload_bytes = encoded.len();
-                                    let packet_size = 16 + payload_bytes;
-                                    
-                                    if packet_buf.len() < packet_size + 16 {
-                                        packet_buf.resize(packet_size + 16, 0);
-                                    }
-                                    packet_buf[0] = flags;
                                     let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
-                                    packet_buf[1] = (sr & 0xFF) as u8;
-                                    packet_buf[2] = ((sr >> 8) & 0xFF) as u8;
-                                    packet_buf[3] = ((sr >> 16) & 0xFF) as u8;
-                                    
                                     let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                    packet_buf[4] = (sv & 0xFF) as u8;
-                                    packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
-                                    packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
-                                    packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
                                     let current_time_us = hifi_core::dsp::get_time_us();
-                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
                                     
-                                    packet_buf[16..16 + payload_bytes].copy_from_slice(&encoded);
-                                    
-                                    let mut final_size = 16 + payload_bytes;
-                                    if let Some(c) = &cipher {
-                                        let aad = &packet_buf[0..8];
-                                        let pt = &packet_buf[8..packet_size];
-                                        let sv_u64 = sv as u64;
-                                        let mut nbuf = [0u8; 12];
-                                        nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                                        let nonce = Nonce::from(nbuf);
-                                        if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
-                                            packet_buf[8..8+ct.len()].copy_from_slice(&ct);
-                                            final_size = 8 + ct.len();
-                                        }
-                                    }
+                                    packet_buf.clear();
+                                    hifi_core::packet::build_rtp_packet(
+                                        &mut packet_buf,
+                                        flags,
+                                        sr,
+                                        sv,
+                                        current_time_us,
+                                        ssrc,
+                                        &encoded,
+                                        &cipher,
+                                    );
+                                    let final_size = packet_buf.len();
                                     
                                     let mut final_packet = Vec::with_capacity(4 + final_size);
                                     if !use_udp {
@@ -739,31 +711,10 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         if flags & 0x80 != 0 { packet_size += payload_bytes; }
                         if flags & 0x40 != 0 { packet_size += payload_bytes; }
                     
-                    if packet_buf.len() < packet_size + 16 { // +16 for potential MAC
-                        packet_buf.resize(packet_size + 16, 0);
-                    }
+
                     
-                    packet_buf[0] = flags;
-                    let sr = sample_rate;
-                    packet_buf[1] = (sr & 0xFF) as u8;
-                    packet_buf[2] = ((sr >> 8) & 0xFF) as u8;
-                    packet_buf[3] = ((sr >> 16) & 0xFF) as u8;
-                    
-                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                    packet_buf[4] = (sv & 0xFF) as u8;
-                    packet_buf[5] = ((sv >> 8) & 0xFF) as u8;
-                    packet_buf[6] = ((sv >> 16) & 0xFF) as u8;
-                    packet_buf[7] = ((sv >> 24) & 0xFF) as u8;
-                    
-                    // PTS (Presentation Timestamps) removed in Phase 1
-                    // Receiver now uses a jitter buffer, so we just pad the PTS bytes with 0
-                    let current_time_us = hifi_core::dsp::get_time_us();
-                                    packet_buf[8..16].copy_from_slice(&current_time_us.to_le_bytes());
-                    
-                    // Write primary payload
-                    let primary_start = header_size;
-                    let primary_end = primary_start + payload_bytes;
-                    let primary_slice = &mut packet_buf[primary_start..primary_end];
+                    let mut payload_vec = vec![0u8; payload_bytes];
+                    let primary_slice = &mut payload_vec;
                     
                     // Convert and pack data
                     for i in 0..frames {
@@ -818,40 +769,38 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
                         }
                     }
                     
-                    let mut current_offset = primary_end;
                     if flags & 0x80 != 0 {
+                        let p_start = payload_vec.len();
+                        payload_vec.extend_from_slice(&prev_payload1);
                         let min_len = payload_bytes.min(prev_payload1.len());
-                        packet_buf[current_offset..current_offset + min_len].copy_from_slice(&prev_payload1[..min_len]);
-                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
-                        current_offset += payload_bytes; // Advance by exactly payload_bytes to ensure alignment
+                        for i in 0..min_len { payload_vec[p_start + i] ^= payload_vec[i]; }
                     }
                     if flags & 0x40 != 0 {
+                        let p_start = payload_vec.len();
+                        payload_vec.extend_from_slice(&prev_payload2);
                         let min_len = payload_bytes.min(prev_payload2.len());
-                        packet_buf[current_offset..current_offset + min_len].copy_from_slice(&prev_payload2[..min_len]);
-                        for i in 0..min_len { packet_buf[current_offset + i] ^= packet_buf[primary_start + i]; }
-                        current_offset += payload_bytes; // Advance by exactly payload_bytes to ensure alignment
+                        for i in 0..min_len { payload_vec[p_start + i] ^= payload_vec[i]; }
                     }
                     
                     prev_payload2 = std::mem::take(&mut prev_payload1);
-                    prev_payload1 = packet_buf[primary_start..primary_end].to_vec();
+                    prev_payload1 = payload_vec[0..payload_bytes].to_vec();
                     
-                    let mut final_size = current_offset;
+                    let sr = sample_rate;
+                    let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
+                    let current_time_us = hifi_core::dsp::get_time_us();
                     
-                    // Phase 7 E2EE Encryption
-                    if let Some(c) = &cipher {
-                        let aad = &packet_buf[0..8];
-                        let pt = &packet_buf[8..final_size];
-                        
-                        let sv = sv as u64;
-                        let mut nbuf = [0u8; 12];
-                        nbuf[0..8].copy_from_slice(&sv.to_le_bytes());
-                        let nonce = Nonce::from(nbuf);
-                        
-                        if let Ok(ct) = c.encrypt(&nonce, Payload { msg: pt, aad }) {
-                            packet_buf[8..8+ct.len()].copy_from_slice(&ct);
-                            final_size = 8 + ct.len();
-                        }
-                    }
+                    packet_buf.clear();
+                    hifi_core::packet::build_rtp_packet(
+                        &mut packet_buf,
+                        flags,
+                        sr,
+                        sv,
+                        current_time_us,
+                        ssrc,
+                        &payload_vec,
+                        &cipher,
+                    );
+                    let final_size = packet_buf.len();
 
                     // Prefix packet with its 4-byte length if TCP
                     let mut final_packet = Vec::with_capacity(4 + final_size);
@@ -938,7 +887,8 @@ mod tests {
 async fn stop_native_audio() -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if let Some(flag) = WASAPI_RUNNING.get() {
+        let guard = WASAPI_RUNNING.lock().unwrap();
+        if let Some(flag) = guard.as_ref() {
             flag.store(false, Ordering::Relaxed);
             log::info!("OPT-4: Stop signal sent to WASAPI loopback thread");
         }
@@ -948,6 +898,10 @@ async fn stop_native_audio() -> Result<String, String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static RECEIVER_RUNNING: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static RECEIVER_VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1065353216); // 1.0f32
+
 
 #[tauri::command]
 async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<String, String> {
@@ -972,7 +926,11 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
         let pending_params = Arc::new(dsp::PendingDspParams::new());
 
         let udp = match UdpSocket::bind("0.0.0.0:0") {
-            Ok(s) => s,
+            Ok(s) => {
+                let socket2_sock = socket2::Socket::from(s.try_clone().unwrap());
+                let _ = socket2_sock.set_tos(0xB8);
+                s
+            },
             Err(e) => return Err(format!("UDP bind failed: {}", e)),
         };
 
@@ -996,7 +954,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                 }
                 Some(b)
             } else { None };
-            let cipher = key_bytes.map(|kb| ChaCha20Poly1305::new(&kb.into()));
+            let cipher = key_bytes.map(|kb| XChaCha20Poly1305::new(&kb.into()));
 
             let mut buf = [0u8; 8192];
             let _ = udp_recv.set_read_timeout(Some(std::time::Duration::from_millis(200)));
@@ -1008,11 +966,12 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                     let mut packet_size = size;
                     
                     if let Some(c) = cipher.as_ref() {
-                        let mut nbuf = [0u8; 12];
+                        let mut nbuf = [0u8; 24];
                         let sv = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
                         let sv_u64 = sv as u64;
                         nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                        let nonce = Nonce::from(nbuf);
+                        if let Some(ref key) = key_bytes { nbuf[8..24].copy_from_slice(&key[0..16]); }
+                        let nonce = XNonce::from(nbuf);
                         
                         let aad = &buf[0..8];
                         let ct = &buf[8..packet_size];
@@ -1103,7 +1062,7 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                 &conf,
                 move |data: &mut [f32], _| {
                     if let Ok(mut dsp_engine) = dsp_clone.try_lock() {
-                        let new_vol = params_clone.get_volume();
+                        let new_vol = f32::from_bits(RECEIVER_VOLUME.load(std::sync::atomic::Ordering::Relaxed));
                         dsp_engine.set_target_volume(new_vol);
 
                         let update = params_clone.take_pending_update();
@@ -1165,6 +1124,15 @@ async fn stop_native_receiver() -> Result<String, String> {
         }
     }
     Ok("Native receiver stopped".to_string())
+}
+
+#[tauri::command]
+async fn set_native_receiver_volume(volume: f32) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        RECEIVER_VOLUME.store(volume.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1260,7 +1228,8 @@ pub fn run() {
             start_native_audio, 
             stop_native_audio, 
             start_native_receiver, 
-            stop_native_receiver
+            stop_native_receiver,
+            set_native_receiver_volume
         ])
         .plugin(tauri_plugin_shell::init());
 

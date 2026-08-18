@@ -12,6 +12,8 @@ mod worker;
 pub use worker::*;
 mod packet_pool;
 pub use packet_pool::*;
+mod convolver;
+pub use convolver::*;
 mod asrc;
 pub use asrc::*;
 mod ecdh;
@@ -61,12 +63,9 @@ pub struct DspKernel {
     lookahead_l: [f32; LOOKAHEAD_SAMPLES],
     lookahead_r: [f32; LOOKAHEAD_SAMPLES],
     lookahead_idx: usize,
-    /// 4096-Tap Phase-Linear Room Correction (FIR Convolution)
-    fir_taps_l_rev: Vec<f32>,
-    fir_taps_r_rev: Vec<f32>,
-    fir_hist_l: Vec<f32>,
-    fir_hist_r: Vec<f32>,
-    fir_idx: usize,
+    /// 4096-Tap Phase-Linear Room Correction (FFT Convolution)
+    fir_l: FftConvolver,
+    fir_r: FftConvolver,
     fir_enabled: bool,
     loudness: EbuR128LoudnessMeter,
     denoiser: SpectralDenoiser,
@@ -106,11 +105,8 @@ impl DspKernel {
             lookahead_l: [0.0; LOOKAHEAD_SAMPLES],
             lookahead_r: [0.0; LOOKAHEAD_SAMPLES],
             lookahead_idx: 0,
-            fir_taps_l_rev: vec![0.0; 4096],
-            fir_taps_r_rev: vec![0.0; 4096],
-            fir_hist_l: vec![0.0; 8192],
-            fir_hist_r: vec![0.0; 8192],
-            fir_idx: 0,
+            fir_l: FftConvolver::new(&[0.0; 4096], 256),
+            fir_r: FftConvolver::new(&[0.0; 4096], 256),
             fir_enabled: false,
             loudness: EbuR128LoudnessMeter::new(),
             denoiser: SpectralDenoiser::new(),
@@ -119,8 +115,10 @@ impl DspKernel {
         kernel.init_true_peak_table();
         
         // Setup default transparent FIR (impulse at center)
-        kernel.fir_taps_l_rev[2048] = 1.0;
-        kernel.fir_taps_r_rev[2048] = 1.0;
+        let mut default_taps = vec![0.0; 4096];
+        default_taps[2048] = 1.0;
+        kernel.fir_l.set_taps(&default_taps);
+        kernel.fir_r.set_taps(&default_taps);
         
         kernel
     }
@@ -246,53 +244,21 @@ impl DspKernel {
 
     /// Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
     pub fn set_fir_taps(&mut self, taps_l: &[f32], taps_r: &[f32]) {
-        if taps_l.len() == 4096 && taps_r.len() == 4096 {
-            for i in 0..4096 {
-                self.fir_taps_l_rev[4095 - i] = taps_l[i];
-                self.fir_taps_r_rev[4095 - i] = taps_r[i];
-            }
-        }
+        self.fir_l.set_taps(taps_l);
+        self.fir_r.set_taps(taps_r);
     }
 
     /// Process a single stereo sample through the 4096-Tap FIR fast convolution engine.
     #[inline(always)]
-    fn process_fir(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+    fn process_fir(&mut self, l: f32, r: f32) -> (f32, f32) {
         if !self.fir_enabled {
             return (l, r);
         }
 
-        // Store sample in double-buffer for contiguous read access
-        self.fir_hist_l[self.fir_idx] = l;
-        self.fir_hist_l[self.fir_idx + 4096] = l;
-        self.fir_hist_r[self.fir_idx] = r;
-        self.fir_hist_r[self.fir_idx + 4096] = r;
+        let l_out = self.fir_l.process_sample(l);
+        let r_out = self.fir_r.process_sample(r);
 
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        unsafe {
-            // Compute direct dot product over the 4096 slice:
-            // Since we write to `fir_idx` and `fir_idx + 4096`, the contiguous history from
-            // `fir_idx + 1` to `fir_idx + 4096 + 1` represents the 4096 oldest to newest samples!
-            let slice_l = &self.fir_hist_l[(self.fir_idx + 1)..(self.fir_idx + 4097)];
-            let slice_r = &self.fir_hist_r[(self.fir_idx + 1)..(self.fir_idx + 4097)];
-            l = simd_ops::simd_fir_dot_product(slice_l, &self.fir_taps_l_rev);
-            r = simd_ops::simd_fir_dot_product(slice_r, &self.fir_taps_r_rev);
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        {
-            let slice_l = &self.fir_hist_l[(self.fir_idx + 1)..(self.fir_idx + 4097)];
-            let slice_r = &self.fir_hist_r[(self.fir_idx + 1)..(self.fir_idx + 4097)];
-            let mut sum_l = 0.0;
-            let mut sum_r = 0.0;
-            for i in 0..4096 {
-                sum_l += slice_l[i] * self.fir_taps_l_rev[i];
-                sum_r += slice_r[i] * self.fir_taps_r_rev[i];
-            }
-            l = sum_l;
-            r = sum_r;
-        }
-
-        self.fir_idx = (self.fir_idx + 1) & 4095; // Wrap modulo 4096
-        (l, r)
+        (l_out, r_out)
     }
 
     /// 6-Point 5th-Order Lagrange polynomial spline interpolation using SIMD optimization when available.

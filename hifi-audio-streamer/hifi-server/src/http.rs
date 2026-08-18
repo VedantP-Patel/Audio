@@ -5,7 +5,8 @@ use axum::{
 };
 use axum_extra::extract::TypedHeader;
 use headers::{authorization::Bearer, Authorization};
-use crate::signaling::{AppState, classify_receiver_ip};
+use crate::state::AppState;
+use crate::signaling::classify_receiver_ip;
 
 pub async fn status_handler() -> impl IntoResponse {
     axum::Json(serde_json::json!({
@@ -125,7 +126,7 @@ pub struct RegisterParams {
 /// Allows Android to register its UDP listener port via HTTP, bypassing
 /// Windows Firewall inbound UDP drops.
 pub async fn register_receiver_handler(
-    axum::extract::State(state): axum::extract::State<crate::signaling::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Query(params): axum::extract::Query<RegisterParams>,
@@ -141,7 +142,16 @@ pub async fn register_receiver_handler(
         .map(|s| s.to_string())
         .unwrap_or_else(|| addr.ip().to_string());
 
-    if state.ip_rate_limiter.check_key(&client_ip_str).is_err() {
+    use std::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+    let ua_str = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let mut hasher = DefaultHasher::new();
+    ua_str.hash(&mut hasher);
+    let ua_hash = hasher.finish();
+    
+    let limiter_key = format!("{}:{}", client_ip_str, ua_hash);
+
+    if state.ip_rate_limiter.check_key(&limiter_key).is_err() {
         return (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(serde_json::json!({ "error": "Rate limit exceeded" }))).into_response();
     }
 
@@ -153,9 +163,9 @@ pub async fn register_receiver_handler(
             state.native_listeners.remove(&oldest);
         }
     }
-    state.native_listeners.insert(udp_addr, std::time::Instant::now());
+    state.native_listeners.insert(udp_addr.ip(), (udp_addr.port(), std::time::Instant::now()));
     if state.native_listeners.len() > 32 {
-        state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
+        state.native_listeners.retain(|_, time| time.1.elapsed().as_secs() < 300);
     }
     
     log::info!("✔ Registered native Android UDP listener via HTTP at {}", udp_addr);
@@ -183,8 +193,8 @@ pub async fn receivers_handler(
 
     let mut is_authorized = false;
     {
-        let r_guard = state.rooms.read().await;
-        for room in r_guard.values() {
+        let r_guard = &state.rooms;
+        for room in r_guard.iter().map(|r| r.value().clone()) {
             if room.token == token {
                 is_authorized = true;
                 break;
@@ -196,8 +206,9 @@ pub async fn receivers_handler(
         return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Invalid token" }))).into_response();
     }
 
-    let recs = state.receivers.read().await;
-    let list: Vec<serde_json::Value> = recs.iter().map(|(id, info)| {
+    let recs = state.receivers;
+    let list: Vec<serde_json::Value> = recs.iter().map(|r| {
+        let (id, info) = (r.key(), r.value());
         serde_json::json!({
             "id": id,
             "sessionId": info.session_id,
@@ -213,7 +224,7 @@ pub async fn receivers_handler(
 }
 
 pub async fn listeners_handler(State(state): State<AppState>) -> impl IntoResponse {
-    state.native_listeners.retain(|_, time| time.elapsed().as_secs() < 60);
+    state.native_listeners.retain(|_, time| time.1.elapsed().as_secs() < 60);
     let mut addrs = Vec::new();
     for entry in state.native_listeners.iter() {
         addrs.push(entry.key().to_string());
@@ -284,8 +295,8 @@ pub async fn metrics_handler(
 
     let mut is_authorized = false;
     {
-        let r_guard = state.rooms.read().await;
-        for room in r_guard.values() {
+        let r_guard = &state.rooms;
+        for room in r_guard.iter().map(|r| r.value().clone()) {
             if room.token == token {
                 is_authorized = true;
                 break;
@@ -297,10 +308,10 @@ pub async fn metrics_handler(
         return (http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "Invalid token" }))).into_response();
     }
 
-    let rm_guard = state.rooms.read().await;
-    let b_guard = state.broadcasters.read().await;
-    let r_guard = state.receivers.read().await;
-    let c_guard = state.clients.read().await;
+    let rm_guard = &state.rooms;
+    let b_guard = &state.broadcasters;
+    let r_guard = &state.receivers;
+    let c_guard = &state.clients;
     
     metrics::gauge!("hifi_streamer_rooms").set(rm_guard.len() as f64);
     metrics::gauge!("hifi_streamer_broadcasters").set(b_guard.len() as f64);

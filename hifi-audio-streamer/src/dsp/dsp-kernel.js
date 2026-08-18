@@ -252,10 +252,11 @@ export class DspKernel {
      * Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
      * @param {number} frames
      * @param {boolean} apply_limiter
+     * @param {boolean} apply_denoise
      * @returns {number}
      */
-    process_batch_capture(frames, apply_limiter) {
-        const ret = wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter);
+    process_batch_capture(frames, apply_limiter, apply_denoise) {
+        const ret = wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter, apply_denoise);
         return ret;
     }
     /**
@@ -304,6 +305,16 @@ export class DspKernel {
      */
     push_stereo(l, r) {
         wasm.dspkernel_push_stereo(this.__wbg_ptr, l, r);
+    }
+    /**
+     * Pushes a batch of interleaved [L0, R0, L1, R1, ...] float samples into the ring buffer
+     * with a single pointer modulo update at the end.
+     * @param {Float32Array} interleaved
+     */
+    push_stereo_interleaved_slice(interleaved) {
+        const ptr0 = passArrayF32ToWasm0(interleaved, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.dspkernel_push_stereo_interleaved_slice(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * Enable or disable the 4096-tap FIR room correction.
@@ -568,6 +579,20 @@ export class FatKernel {
     /**
      * @returns {number}
      */
+    get_dropped_packets() {
+        const ret = wasm.fatkernel_get_dropped_packets(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get_out_of_order_packets() {
+        const ret = wasm.fatkernel_get_out_of_order_packets(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
     get_output_l_ptr() {
         const ret = wasm.fatkernel_get_output_l_ptr(this.__wbg_ptr);
         return ret >>> 0;
@@ -589,12 +614,18 @@ export class FatKernel {
     /**
      * @returns {number}
      */
+    get_recovered_packets() {
+        const ret = wasm.fatkernel_get_recovered_packets(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
     get_true_peak_db() {
         const ret = wasm.fatkernel_get_true_peak_db(this.__wbg_ptr);
         return ret;
     }
     /**
-     * Returns the total number of audio underruns (buffer starvation events).
      * @returns {number}
      */
     get_underruns() {
@@ -1503,7 +1534,7 @@ async function __wbg_init(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('dsp-kernel_bg.wasm', /* @vite-ignore */ import.meta.url);
+        module_or_path = new URL('dsp-kernel_bg.wasm', import.meta.url);
     }
     const imports = __wbg_get_imports();
 

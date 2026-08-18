@@ -30,7 +30,7 @@ object NetworkDiscovery {
     suspend fun discoverBroadcaster(
         context: Context,
         audioEngine: AudioEngine,
-        manualFallbackIp: String = "10.58.189.243"
+        manualFallbackIp: String = ""
     ): String = withContext(Dispatchers.IO) {
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val multicastLock = wifiManager?.createMulticastLock("HiFiBroadcasterDiscovery")?.apply {
@@ -73,53 +73,16 @@ object NetworkDiscovery {
                 return@withContext nativeFound
             }
 
-            // Tier 4: Parallel Subnet Sweep across local network interfaces
-            val localPrefixes = getAllLocalSubnetPrefixes(context)
-            val foundDeferred = CompletableDeferred<String>()
+            // Tier 4 (Parallel Subnet Sweep) has been removed to prevent 
+            // 254 simultaneous TCP connections which exhausted the IO dispatcher.
 
-            val sweepJob = launch {
-                for (prefix in localPrefixes) {
-                    for (host in 1..254) {
-                        val target = "$prefix$host"
-                        if (isLocalSelfIp(target)) continue
-                        launch(Dispatchers.IO) {
-                            if (foundDeferred.isCompleted) return@launch
-                            if (isServerPortOpen(target, 250)) {
-                                foundDeferred.complete(target)
-                            }
-                        }
-                    }
-                }
-                // Common priority tethering host IPs
-                val priorityHosts = listOf(
-                    "10.58.189.243", "10.58.189.1", "10.58.189.211",
-                    "192.168.137.1", "192.168.43.1", "192.168.1.1", "192.168.0.1", "10.0.2.2"
-                )
-                for (host in priorityHosts) {
-                    launch(Dispatchers.IO) {
-                        if (foundDeferred.isCompleted) return@launch
-                        if (isServerPortOpen(host, 200)) {
-                            foundDeferred.complete(host)
-                        }
-                    }
-                }
+            val finalFallback = if (manualFallbackIp.isNotBlank()) manualFallbackIp else ""
+            if (finalFallback.isNotBlank()) {
+                Log.w(TAG, "Discovery timed out, using fallback: $finalFallback")
+                saveLastIp(context, finalFallback)
+            } else {
+                Log.w(TAG, "Discovery completely failed. Manual IP entry required.")
             }
-
-            val sweepResult = withTimeoutOrNull(2500) {
-                foundDeferred.await()
-            }
-            sweepJob.cancel()
-
-            if (!sweepResult.isNullOrBlank()) {
-                Log.i(TAG, "Discovered broadcaster via concurrent sweep: $sweepResult")
-                saveLastIp(context, sweepResult)
-                return@withContext sweepResult
-            }
-
-            // Final fallback to verified reachable manualFallbackIp
-            val finalFallback = if (manualFallbackIp.isNotBlank()) manualFallbackIp else "10.58.189.243"
-            Log.w(TAG, "Discovery timed out, using fallback: $finalFallback")
-            saveLastIp(context, finalFallback)
             return@withContext finalFallback
         } finally {
             try {

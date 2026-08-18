@@ -34,6 +34,11 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         this.smoothedCount = this.TARGET_HEADROOM;
         this.framesSinceReport = 0;
         this.framesSinceJitterUpdate = 0;
+        
+        // Adaptive Jitter State
+        this.lastDroppedPackets = 0;
+        this.lastOutOfOrder = 0;
+        this.baseHeadroom = this.TARGET_HEADROOM;
 
         // Pre-allocated scratch buffers to avoid GC pressure in audio hot path
         this._prefixScratch = new Uint8Array(4);
@@ -104,6 +109,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 'auto': 1440         // default 30ms — balanced latency vs. stability
             };
             this.TARGET_HEADROOM = (rates[this.profile] || 2400) * this.scale;
+            this.baseHeadroom = this.TARGET_HEADROOM;
             if (this.useWasm && this.fatKernel && data.key) {
                 this.fatKernel.set_crypto_key(data.key);
             }
@@ -223,6 +229,23 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             this.jitterStats.idx = (this.jitterStats.idx + 1) % 300;
             if (this.jitterStats.count < 300) this.jitterStats.count++;
             
+            // UDP Packet Loss Adaptive NetEQ Metrics
+            const dropped = this.fatKernel.get_dropped_packets();
+            const outOfOrder = this.fatKernel.get_out_of_order_packets();
+            const lossEvents = (dropped - this.lastDroppedPackets) + (outOfOrder - this.lastOutOfOrder);
+            this.lastDroppedPackets = dropped;
+            this.lastOutOfOrder = outOfOrder;
+
+            // Increase target headroom quickly on packet loss
+            if (lossEvents > 0) {
+                // Add 10ms of headroom per loss event, maxing out at 150ms
+                this.baseHeadroom = Math.min(this.baseHeadroom + (480 * this.scale * lossEvents), 7200 * this.scale);
+            } else {
+                // Slowly decay back to profile default if network is healthy
+                const defaultHeadroom = (this.profile === 'audiophile') ? (48 * this.scale) : ((this.profile === 'studio') ? (240 * this.scale) : (1440 * this.scale));
+                this.baseHeadroom = Math.max(defaultHeadroom, this.baseHeadroom - (1.0 * this.scale));
+            }
+
             this.framesSinceJitterUpdate++;
             
             // Recompute jitter variance every 60 callbacks (~150ms-200ms)
@@ -239,15 +262,14 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 
                 // Adaptive target headroom (NetEQ)
                 // Base target + 1.25x the measured jitter variance, bounded by profile limits
-                let baseTarget = (this.profile === 'audiophile') ? (48 * this.scale) : ((this.profile === 'studio') ? (240 * this.scale) : (1440 * this.scale));
-                let maxTarget = baseTarget * 4;
+                let maxTarget = this.baseHeadroom * 4;
                 
-                let dynamicTarget = baseTarget + (jitterVariance * 1.25);
-                dynamicTarget = Math.max(baseTarget, Math.min(dynamicTarget, maxTarget));
+                let dynamicTarget = this.baseHeadroom + (jitterVariance * 1.25);
+                dynamicTarget = Math.max(this.baseHeadroom, Math.min(dynamicTarget, maxTarget));
                 
                 // Smoothly adapt the TARGET_HEADROOM to prevent ASRC shock (except in audiophile mode)
                 if (this.profile === 'audiophile') {
-                    this.TARGET_HEADROOM = baseTarget; // Strict 1ms target, no drift adaptation
+                    this.TARGET_HEADROOM = this.baseHeadroom; // Strict 1ms target, no drift adaptation
                 } else {
                     this.TARGET_HEADROOM = (this.TARGET_HEADROOM * 0.95) + (dynamicTarget * 0.05);
                 }

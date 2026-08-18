@@ -8,7 +8,8 @@ pub struct ExtractorKernel {
     out_buf: Vec<u8>,
     mode_tag: u8,
     sample_rate_code: u32,
-    seq: u32,
+    seq: u64,
+    ssrc: u32,
     
     // Legacy DC blocking filter states (if needed for integer modes without DspKernel limiter)
     dc_x_l: f32,
@@ -29,7 +30,7 @@ pub struct ExtractorKernel {
 #[wasm_bindgen]
 impl ExtractorKernel {
     #[wasm_bindgen(constructor)]
-    pub fn new(capacity: usize, sample_rate: u32, mode_tag: u8) -> Self {
+    pub fn new(capacity: usize, sample_rate: u32, mode_tag: u8, ssrc: u32) -> Self {
         // High pass filter coefficient at ~10Hz
         let dc_coeff = 1.0 - (10.0 * 2.0 * core::f32::consts::PI / (sample_rate as f32));
         
@@ -39,6 +40,7 @@ impl ExtractorKernel {
             mode_tag,
             sample_rate_code: sample_rate,
             seq: 0,
+            ssrc,
             
             dc_x_l: 0.0,
             dc_y_l: 0.0,
@@ -87,7 +89,7 @@ impl ExtractorKernel {
         if frames == 0 { return 0; }
         
         self.dsp.set_write_idx(0);
-        self.dsp.process_batch_capture(frames, apply_limiter);
+        self.dsp.process_batch_capture(frames, apply_limiter, false);
         
         // Calculate payload size based on mode
         let frame_size = match self.mode_tag {
@@ -101,7 +103,7 @@ impl ExtractorKernel {
         let has_fec1 = self.fec_redundancy > 0 && self.prev_payload_1.len() == payload_len;
         let has_fec2 = self.fec_redundancy > 1 && self.prev_payload_2.len() == payload_len;
         
-        let header_len = 16;
+        let header_len = 28; // RTP Header + Ext
         let total_bytes = header_len + payload_len + (if has_fec1 { payload_len } else { 0 }) + (if has_fec2 { payload_len } else { 0 });
         
         if self.out_buf.len() < total_bytes {
@@ -113,18 +115,24 @@ impl ExtractorKernel {
         if has_fec2 { flags |= 0x40; }
         flags |= 0x20; // has_ptp
         
-        // Write header
-        self.out_buf[0] = flags;
-        self.out_buf[1] = (self.sample_rate_code & 0xFF) as u8;
-        self.out_buf[2] = ((self.sample_rate_code >> 8) & 0xFF) as u8;
-        self.out_buf[3] = ((self.sample_rate_code >> 16) & 0xFF) as u8;
-        self.out_buf[4] = (self.seq & 0xFF) as u8;
-        self.out_buf[5] = ((self.seq >> 8) & 0xFF) as u8;
-        self.out_buf[6] = ((self.seq >> 16) & 0xFF) as u8;
-        self.out_buf[7] = ((self.seq >> 24) & 0xFF) as u8;
+        let ptp_time_u64 = ptp_time as u64;
+
+        // Write RTP header
+        self.out_buf[0] = 0x90;
+        self.out_buf[1] = 0x60;
+        let seq_u16 = (self.seq & 0xFFFF) as u16;
+        self.out_buf[2..4].copy_from_slice(&seq_u16.to_be_bytes());
+        let rtp_ts = (ptp_time_u64 & 0xFFFFFFFF) as u32;
+        self.out_buf[4..8].copy_from_slice(&rtp_ts.to_be_bytes());
+        self.out_buf[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
         
-        let time_bytes = ptp_time.to_le_bytes();
-        self.out_buf[8..16].copy_from_slice(&time_bytes);
+        self.out_buf[12..14].copy_from_slice(&0x1234u16.to_be_bytes());
+        self.out_buf[14..16].copy_from_slice(&0x0003u16.to_be_bytes());
+        self.out_buf[16..24].copy_from_slice(&ptp_time_u64.to_le_bytes());
+        self.out_buf[24] = flags;
+        self.out_buf[25] = (self.sample_rate_code & 0xFF) as u8;
+        self.out_buf[26] = ((self.sample_rate_code >> 8) & 0xFF) as u8;
+        self.out_buf[27] = ((self.sample_rate_code >> 16) & 0xFF) as u8;
         
         // Quantize and write payload
         // Note: dsp.get_ring_l_ptr() gives a pointer, but in Rust we can just access the memory safely
@@ -136,7 +144,7 @@ impl ExtractorKernel {
         let l_slice = unsafe { core::slice::from_raw_parts(l_ptr, frames) };
         let r_slice = unsafe { core::slice::from_raw_parts(r_ptr, frames) };
         
-        let payload_start = 16;
+        let payload_start = header_len;
         let payload_slice = &mut self.out_buf[payload_start..payload_start + payload_len];
         
         let mut lcg_state = self.lcg_state;

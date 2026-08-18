@@ -34,7 +34,7 @@ fn main() {
     dump_wav("2_post_asrc.wav", sample_rate_opus, &post_asrc);
 
     println!("Running Opus Encode & Decode at {}Hz...", sample_rate_opus);
-    let encoder = OpusEncoderWrapper::new(sample_rate_opus).unwrap();
+    let encoder = OpusEncoderWrapper::new(sample_rate_opus, 192000).unwrap();
     let mut decoder = OpusDecoderWrapper::new(sample_rate_opus).unwrap();
 
     let mut post_opus = Vec::new();

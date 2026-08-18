@@ -226,53 +226,53 @@ pub unsafe fn simd_asrc_dot_product(
 }
 
 /// SIMD-128 4x True-Peak / Inter-Sample Peak (ISP) Polyphase Interpolator.
-/// Reconstructs 4 phases across 16 taps using 128-bit vector dot products.
+/// Reconstructs 4 phases across 12 taps using 128-bit vector dot products.
 #[cfg(target_arch = "wasm32")]
 #[cfg(target_feature = "simd128")]
 #[inline(always)]
-pub unsafe fn simd_true_peak_channel(hist: &[f32; 16], hist_idx: usize, coeffs: &[f32]) -> f32 {
-    let mut unrolled = [0.0f32; 16];
-    for t in 0..16 {
-        unrolled[t] = hist[(hist_idx + 16 - t) & 15];
+pub unsafe fn simd_true_peak_channel(hist: &[f32; 12], hist_idx: usize, coeffs: &[f32]) -> f32 {
+    let mut unrolled = [0.0f32; 12];
+    for t in 0..12 {
+        unrolled[t] = hist[(hist_idx + 12 - t) % 12];
     }
     let h0 = v128_load(unrolled.as_ptr() as *const v128);
     let h1 = v128_load(unrolled.as_ptr().add(4) as *const v128);
     let h2 = v128_load(unrolled.as_ptr().add(8) as *const v128);
-    let h3 = v128_load(unrolled.as_ptr().add(12) as *const v128);
 
     let mut peak = 0.0f32;
     for p in 0..4 {
-        let base = p * 16;
+        let base = p * 12;
         let c0 = v128_load(coeffs.as_ptr().add(base) as *const v128);
         let c1 = v128_load(coeffs.as_ptr().add(base + 4) as *const v128);
         let c2 = v128_load(coeffs.as_ptr().add(base + 8) as *const v128);
-        let c3 = v128_load(coeffs.as_ptr().add(base + 12) as *const v128);
 
         #[cfg(target_feature = "relaxed-simd")]
-        let (v0, v1, v2, v3) = {
+        let (v0, v1, v2) = {
             (
                 f32x4_relaxed_madd(h0, c0, f32x4_splat(0.0)),
                 f32x4_relaxed_madd(h1, c1, f32x4_splat(0.0)),
                 f32x4_relaxed_madd(h2, c2, f32x4_splat(0.0)),
-                f32x4_relaxed_madd(h3, c3, f32x4_splat(0.0)),
             )
         };
         #[cfg(not(target_feature = "relaxed-simd"))]
-        let (v0, v1, v2, v3) = (
-            f32x4_mul(h0, c0),
-            f32x4_mul(h1, c1),
-            f32x4_mul(h2, c2),
-            f32x4_mul(h3, c3),
-        );
+        let (v0, v1, v2) = {
+            (
+                f32x4_mul(h0, c0),
+                f32x4_mul(h1, c1),
+                f32x4_mul(h2, c2),
+            )
+        };
 
-        let sum_vec = f32x4_add(f32x4_add(v0, v1), f32x4_add(v2, v3));
-        let acc = f32x4_extract_lane::<0>(sum_vec)
-                + f32x4_extract_lane::<1>(sum_vec)
-                + f32x4_extract_lane::<2>(sum_vec)
-                + f32x4_extract_lane::<3>(sum_vec);
-        let a = acc.abs();
-        if a > peak { peak = a; }
+        let sum = f32x4_add(f32x4_add(v0, v1), v2);
+        let out = f32x4_extract_lane::<0>(sum)
+                + f32x4_extract_lane::<1>(sum)
+                + f32x4_extract_lane::<2>(sum)
+                + f32x4_extract_lane::<3>(sum);
+
+        let abs = if out < 0.0 { -out } else { out };
+        if abs > peak {
+            peak = abs;
+        }
     }
     peak
 }
-

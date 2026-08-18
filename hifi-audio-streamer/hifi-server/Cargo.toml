@@ -1,7 +1,7 @@
-[package]
+﻿[package]
 name = "hifi-server"
-version = "8.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "High-Performance Zero-Delay Rust Async Server with socket2 tuning, Axum WebSockets, and DSCP QoS"
 
@@ -34,6 +34,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 wtransport = "0.7.1"
 lazy_static = "1.5.0"
 mdns-sd = "0.20.3"
-cpal = "0.15"
+cpal.workspace = true
 hifi-core = { path = "../hifi-core" }
+
 

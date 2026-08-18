@@ -6,16 +6,16 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer, opus_decoder: Option<&OpusDecoderWrapper>) {
+    fn parse_audio_packet(packet: &[u8], ring: &AudioRingBuffer, opus_decoder: Option<&mut OpusDecoderWrapper>, flac_decoder: Option<&mut hifi_core::codec::FlacDecoderWrapper>) {
         ring.packets_recv.fetch_add(1, Ordering::Relaxed);
-        if packet.len() < 16 { return; }
+        if packet.len() < 28 { return; }
         
-        let sample_rate = (packet[1] as u32) | ((packet[2] as u32) << 8) | ((packet[3] as u32) << 16);
+        let sample_rate = (packet[25] as u32) | ((packet[26] as u32) << 8) | ((packet[27] as u32) << 16);
         if sample_rate > 0 {
             ring.stream_sample_rate.store(sample_rate, Ordering::Relaxed);
         }
         
-        let flags = packet[0];
+        let flags = packet[24];
         let has_fec1 = flags & 0x80 != 0;
         let format_tag = flags & 0x0F;
         
@@ -25,7 +25,7 @@ mod tests {
             None => return,
         };
         
-        let full_payload = &packet[16..];
+        let full_payload = &packet[28..];
         
         let primary = if has_fec1 && format == AudioFormat::Opus {
             if full_payload.len() < 2 { return; }
@@ -39,7 +39,7 @@ mod tests {
             full_payload
         };
         
-        hifi_core::dsp::decode_and_push(primary, format_opt, ring, opus_decoder);
+        hifi_core::dsp::decode_and_push(primary, format_opt, ring, opus_decoder, flac_decoder, false);
     }
 
     fn run_pipeline(sample_rate: u32, format_tag: u8, test_amplitude: f32) {
@@ -76,8 +76,9 @@ mod tests {
             flat_float.push(r as f32);
         }
 
-        let opus_enc = OpusEncoderWrapper::new(48000).unwrap();
-        let opus_dec = OpusDecoderWrapper::new(48000).unwrap();
+        let opus_enc = OpusEncoderWrapper::new(48000, 192000).unwrap();
+        let mut opus_dec = OpusDecoderWrapper::new(48000).unwrap();
+        let mut flac_dec = hifi_core::codec::FlacDecoderWrapper::new();
         let ring = Arc::new(AudioRingBuffer::new(1024));
         ring.playback_started.store(true, Ordering::Relaxed);
 
@@ -85,14 +86,14 @@ mod tests {
         let mut packets = Vec::new();
 
         // 3. Encoder & Payload Builder (Simulate broadcaster loop)
-        let frames_per_packet = if is_opus { 480 } else { 1024 }; // Opus 10ms, PCM/FLAC ~1024 frames
+        let frames_per_packet = if is_opus { 240 } else { 1024 }; // Opus 5ms, PCM/FLAC ~1024 frames
         for chunk in flat_float.chunks(frames_per_packet * 2) {
             if chunk.len() < frames_per_packet * 2 && is_opus { break; } // Opus requires exact frame size
             
             let payload = if is_opus {
                 opus_enc.encode_vec_float(chunk, 1500).unwrap()
             } else if is_flac {
-                let mut flac_enc = hifi_core::codec::FlacEncoderWrapper::new(actual_sr).unwrap();
+                let mut flac_enc = hifi_core::codec::FlacEncoderWrapper::new(actual_sr, 24).unwrap();
                 flac_enc.encode_vec_float(chunk).unwrap()
             } else {
                 let frames = chunk.len() / 2;
@@ -155,20 +156,25 @@ mod tests {
                 pcm
             };
 
-            let header_size = 16;
-            let mut packet_buf = vec![0u8; header_size];
-            packet_buf[0] = format_tag; // Basic format flag, ignoring FEC bit for this matrix
-            packet_buf[1..4].copy_from_slice(&actual_sr.to_le_bytes()[0..3]);
-            packet_buf[4..8].copy_from_slice(&seq.to_le_bytes());
+            let mut packet_buf = Vec::new();
+            hifi_core::packet::build_rtp_packet(
+                &mut packet_buf,
+                format_tag,
+                actual_sr,
+                seq as u64,
+                0,
+                0x12345678,
+                &payload,
+                &None,
+            );
             
-            packet_buf.extend_from_slice(&payload);
             packets.push(packet_buf);
             seq += 1;
         }
 
         // 4. Receiver Parser
         for packet in packets {
-            parse_audio_packet(&packet, &ring, Some(&opus_dec));
+            parse_audio_packet(&packet, &ring, Some(&mut opus_dec), Some(&mut flac_dec));
         }
 
         // 5. DSP Verification

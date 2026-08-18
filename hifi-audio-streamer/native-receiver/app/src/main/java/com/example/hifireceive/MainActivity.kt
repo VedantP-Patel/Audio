@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
                         onConnect = {
                             liveLyrics = "Scanning network..."
                             scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                val ip = NetworkDiscovery.discoverBroadcaster(this@MainActivity, audioEngine, "10.58.189.31")
+                                val ip = NetworkDiscovery.discoverBroadcaster(this@MainActivity, audioEngine, "")
                                 
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                                     val h = audioEngine.startEngine(ip)

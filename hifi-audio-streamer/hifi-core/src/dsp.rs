@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
 pub fn get_time_us() -> u64 {
-    EPOCH.get_or_init(|| std::time::Instant::now()).elapsed().as_micros() as u64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
 }
 
 const EQ_BAND_FREQS: [f64; 10] = [
@@ -137,35 +138,69 @@ impl BiquadCoeffsF32 {
     }
 }
 
+use rustfft::{FftPlanner, Fft};
+use std::sync::Arc;
+use rustfft::num_complex::Complex;
+
 struct SpectrumAnalyzer {
-    band_energies: [f32; 16],
-    filters: [BiquadCoeffsF32; 16],
-    states: [BiquadStateF32; 16],
+    band_energies: [f32; 32],
+    fft: Arc<dyn Fft<f32>>,
+    input_buffer: Vec<f32>,
+    hann_window: Vec<f32>,
     decay: f32,
+    pos: usize,
 }
 
 impl SpectrumAnalyzer {
     fn new(sample_rate: f64) -> Self {
-        let mut filters = [BiquadCoeffsF32::default(); 16];
-        for i in 0..16 {
-            let f64_filter = BiquadCoeffs::bandpass(FFT_BAND_FREQS[i], 1.414, sample_rate);
-            filters[i] = BiquadCoeffsF32::from_f64(&f64_filter);
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(1024);
+        let mut hann_window = vec![0.0; 1024];
+        for i in 0..1024 {
+            hann_window[i] = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / 1023.0).cos());
         }
         Self {
-            band_energies: [0.0; 16],
-            filters,
-            states: [BiquadStateF32::default(); 16],
-            decay: 0.88_f64.powf(48000.0 / sample_rate) as f32,
+            band_energies: [0.0; 32],
+            fft,
+            input_buffer: vec![0.0; 1024],
+            hann_window,
+            decay: 0.85, // block-level decay for smoothness
+            pos: 0,
         }
     }
 
     #[inline(always)]
     fn process(&mut self, sample: f32) {
-        for i in 0..16 {
-            let filtered = self.states[i].process(sample, &self.filters[i]);
-            let amp = filtered.abs().clamp(0.0, 1.0);
-            let prev = self.band_energies[i];
-            self.band_energies[i] = if amp > prev { amp } else { prev * self.decay };
+        self.input_buffer[self.pos] = sample;
+        self.pos += 1;
+        if self.pos >= 1024 {
+            self.pos = 0;
+            
+            // Note: we allocate complex_buffer here to keep it simple, but in hot path we should 
+            // avoid allocations. However, since it only happens every 1024 samples (21ms), it's negligible.
+            let mut complex_buffer = vec![Complex::new(0.0, 0.0); 1024];
+            for i in 0..1024 {
+                complex_buffer[i] = Complex::new(self.input_buffer[i] * self.hann_window[i], 0.0);
+            }
+            self.fft.process(&mut complex_buffer);
+            
+            // Map 512 bins to 32 logarithmic bands
+            for i in 0..32 {
+                // approximate logarithmic mapping
+                let start_bin = (1.2f32.powf(i as f32) * 1.5) as usize;
+                let end_bin = (1.2f32.powf((i + 1) as f32) * 1.5).ceil() as usize;
+                let start_bin = start_bin.clamp(1, 511);
+                let end_bin = end_bin.clamp(start_bin + 1, 512);
+                
+                let mut max_amp = 0.0f32;
+                for j in start_bin..end_bin {
+                    let amp = complex_buffer[j].norm() / 512.0;
+                    if amp > max_amp { max_amp = amp; }
+                }
+                
+                let prev = self.band_energies[i];
+                self.band_energies[i] = if max_amp > prev { max_amp } else { prev * self.decay };
+            }
         }
     }
 }
@@ -176,17 +211,27 @@ struct BinauralSpatializer {
     filter_r: BiquadCoeffs,
     state_l: BiquadState,
     state_r: BiquadState,
+    delay_l: Vec<f64>,
+    delay_r: Vec<f64>,
+    delay_pos: usize,
+    delay_len: usize,
 }
 
 impl BinauralSpatializer {
     fn new(sample_rate: f64) -> Self {
         let lp = BiquadCoeffs::lowpass(700.0, 0.707, sample_rate);
+        let delay_samples = (sample_rate * 0.0005).round() as usize; // ~0.5ms ITD
+        let delay_len = delay_samples.clamp(1, 100);
         Self {
             enabled: false,
             filter_l: lp,
             filter_r: lp,
             state_l: BiquadState::default(),
             state_r: BiquadState::default(),
+            delay_l: vec![0.0; delay_len],
+            delay_r: vec![0.0; delay_len],
+            delay_pos: 0,
+            delay_len,
         }
     }
 
@@ -195,8 +240,21 @@ impl BinauralSpatializer {
         if !self.enabled {
             return (l, r);
         }
-        let cross_l = self.state_l.process(r, &self.filter_l) * 0.3;
-        let cross_r = self.state_r.process(l, &self.filter_r) * 0.3;
+        
+        self.delay_l[self.delay_pos] = l;
+        self.delay_r[self.delay_pos] = r;
+        
+        self.delay_pos += 1;
+        if self.delay_pos >= self.delay_len {
+            self.delay_pos = 0;
+        }
+        
+        let delayed_l = self.delay_l[self.delay_pos];
+        let delayed_r = self.delay_r[self.delay_pos];
+        
+        let cross_l = self.state_l.process(delayed_r, &self.filter_l) * 0.4;
+        let cross_r = self.state_r.process(delayed_l, &self.filter_r) * 0.4;
+        
         let out_l = l * 0.85 + cross_l;
         let out_r = r * 0.85 + cross_r;
         (out_l, out_r)
@@ -213,7 +271,7 @@ impl LoudnessNormalizer {
     fn new() -> Self {
         Self {
             enabled: false,
-            integrated_power: 0.04,
+            integrated_power: 0.2,
             current_gain: 1.0,
         }
     }
@@ -226,7 +284,7 @@ impl LoudnessNormalizer {
         let power = (l * l + r * r) * 0.5;
         self.integrated_power += (power - self.integrated_power) * 0.00001;
 
-        let target_lufs_power = 0.04;
+        let target_lufs_power = 0.2;
         let mut target_gain = (target_lufs_power / (self.integrated_power + 1e-6)).sqrt().clamp(0.2, 3.0);
         if power < 0.0001 {
             target_gain = 1.0;
@@ -274,8 +332,8 @@ pub struct AudioRingBuffer {
     // --- Clock Synchronization ---
     /// Smoothed difference between sender wall-clock and our wall-clock in microseconds
     pub clock_offset_us: AtomicI64,
-    pub ema_error_us: AtomicI64,
-    pub var_error_us: AtomicI64,
+    pub ema_error_us: std::sync::atomic::AtomicU64,
+    pub var_error_us: std::sync::atomic::AtomicU64,
     /// Kalman state (PPM estimate)
     pub kalman_x: std::sync::atomic::AtomicU64,
     /// Kalman covariance
@@ -310,8 +368,8 @@ impl AudioRingBuffer {
             drift_correction: AtomicI32::new(0),
             samples_since_drift_check: AtomicUsize::new(0),
             clock_offset_us: AtomicI64::new(0),
-            ema_error_us: AtomicI64::new(0),
-            var_error_us: AtomicI64::new(0),
+            ema_error_us: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
+            var_error_us: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             kalman_x: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             kalman_p: std::sync::atomic::AtomicU64::new(1f64.to_bits()),
             plc_decay: AtomicU32::new(1.0f32.to_bits()),
@@ -445,6 +503,30 @@ impl AudioRingBuffer {
                 
                 self.kalman_x.store(x.to_bits(), Ordering::Relaxed);
                 self.kalman_p.store(p.to_bits(), Ordering::Relaxed);
+                
+                // Adaptive Buffer Sizing based on Jitter Variance
+                let current_ema = f64::from_bits(self.ema_error_us.load(Ordering::Relaxed));
+                let current_var = f64::from_bits(self.var_error_us.load(Ordering::Relaxed));
+                
+                let new_ema = current_ema * 0.95 + (error_ms as f64) * 0.05;
+                let diff = (error_ms as f64) - new_ema;
+                let new_var = current_var * 0.95 + (diff * diff) * 0.05;
+                
+                self.ema_error_us.store(new_ema.to_bits(), Ordering::Relaxed);
+                self.var_error_us.store(new_var.to_bits(), Ordering::Relaxed);
+                
+                // Safe margin = 3 standard deviations of jitter + base latency 5ms
+                let std_dev = new_var.sqrt().max(1.0);
+                let adaptive_target_ms = (5.0 + 3.0 * std_dev).clamp(5.0, 200.0) as usize;
+                
+                let old_target = self.target_buffer_ms.load(Ordering::Relaxed);
+                if adaptive_target_ms > old_target {
+                    // Increase quickly to prevent dropouts during burst interference
+                    self.target_buffer_ms.store(adaptive_target_ms, Ordering::Relaxed);
+                } else if adaptive_target_ms < old_target {
+                    // Decrease slowly to safely recover low latency
+                    self.target_buffer_ms.store(old_target.saturating_sub(1).max(adaptive_target_ms), Ordering::Relaxed);
+                }
                 
                 // Proportional + Integral (Kalman smoothed state) Controller
                 // P-term reacts instantly to sudden network bursts, I-term (x) locks onto hardware crystal drift
@@ -604,9 +686,7 @@ impl PendingDspParams {
         }
     }
 }
-
-use rustfft::{FftPlanner, num_complex::Complex};
-
+// Removed duplicate rustfft imports here
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EqMode {
     IirMinimumPhase,
@@ -614,45 +694,101 @@ pub enum EqMode {
 }
 
 pub struct FirEngine {
-    taps: Vec<f64>,
-    hist_l: Vec<f64>,
-    hist_r: Vec<f64>,
+    pub taps: Vec<f64>,
+    taps_fft: Vec<Complex<f64>>,
+    input_l: Vec<f64>,
+    input_r: Vec<f64>,
+    output_l: Vec<f64>,
+    output_r: Vec<f64>,
     pos: usize,
+    block_size: usize,
+    fft: std::sync::Arc<dyn rustfft::Fft<f64>>,
+    ifft: std::sync::Arc<dyn rustfft::Fft<f64>>,
 }
 
 impl FirEngine {
-    fn new(taps: usize) -> Self {
+    fn new(taps_len: usize) -> Self {
+        let block_size = taps_len;
+        let fft_size = block_size * 2;
+        let mut planner = rustfft::FftPlanner::new();
+        
         let mut s = Self {
-            taps: vec![0.0; taps],
-            hist_l: vec![0.0; taps],
-            hist_r: vec![0.0; taps],
+            taps: vec![0.0; taps_len],
+            taps_fft: vec![Complex { re: 0.0, im: 0.0 }; fft_size],
+            input_l: vec![0.0; fft_size],
+            input_r: vec![0.0; fft_size],
+            output_l: vec![0.0; block_size],
+            output_r: vec![0.0; block_size],
             pos: 0,
+            block_size,
+            fft: planner.plan_fft_forward(fft_size),
+            ifft: planner.plan_fft_inverse(fft_size),
         };
-        if taps > 0 { s.taps[taps / 2] = 1.0; } // Default flat impulse
+        if taps_len > 0 { 
+            s.taps[taps_len / 2] = 1.0; 
+            s.update_fft();
+        }
         s
+    }
+
+    pub fn update_fft(&mut self) {
+        let fft_size = self.block_size * 2;
+        let mut complex_taps = vec![Complex { re: 0.0, im: 0.0 }; fft_size];
+        for i in 0..self.block_size {
+            complex_taps[i].re = self.taps[i];
+        }
+        self.fft.process(&mut complex_taps);
+        self.taps_fft = complex_taps;
     }
 
     #[inline(always)]
     fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
-        let taps_len = self.taps.len();
-        if taps_len == 0 { return (l, r); }
+        if self.block_size == 0 { return (l, r); }
+
+        self.input_l[self.block_size + self.pos] = l;
+        self.input_r[self.block_size + self.pos] = r;
         
-        self.hist_l[self.pos] = l;
-        self.hist_r[self.pos] = r;
-        
-        let mut out_l = 0.0;
-        let mut out_r = 0.0;
-        
-        for i in 0..taps_len {
-            let idx = if self.pos >= i { self.pos - i } else { self.pos + taps_len - i };
-            let coeff = self.taps[i];
-            out_l += self.hist_l[idx] * coeff;
-            out_r += self.hist_r[idx] * coeff;
-        }
+        let out_l = self.output_l[self.pos];
+        let out_r = self.output_r[self.pos];
         
         self.pos += 1;
-        if self.pos >= taps_len { self.pos = 0; }
+        if self.pos >= self.block_size {
+            self.process_block();
+            self.pos = 0;
+        }
+        
         (out_l, out_r)
+    }
+
+    fn process_block(&mut self) {
+        let fft_size = self.block_size * 2;
+        let mut buf_l = vec![Complex { re: 0.0, im: 0.0 }; fft_size];
+        let mut buf_r = vec![Complex { re: 0.0, im: 0.0 }; fft_size];
+        
+        for i in 0..fft_size {
+            buf_l[i].re = self.input_l[i];
+            buf_r[i].re = self.input_r[i];
+        }
+        
+        self.fft.process(&mut buf_l);
+        self.fft.process(&mut buf_r);
+        
+        for i in 0..fft_size {
+            buf_l[i] = buf_l[i] * self.taps_fft[i];
+            buf_r[i] = buf_r[i] * self.taps_fft[i];
+        }
+        
+        self.ifft.process(&mut buf_l);
+        self.ifft.process(&mut buf_r);
+        
+        let scale = 1.0 / (fft_size as f64);
+        for i in 0..self.block_size {
+            self.output_l[i] = buf_l[i + self.block_size].re * scale;
+            self.output_r[i] = buf_r[i + self.block_size].re * scale;
+            
+            self.input_l[i] = self.input_l[i + self.block_size];
+            self.input_r[i] = self.input_r[i + self.block_size];
+        }
     }
 }
 
@@ -673,6 +809,7 @@ pub struct DspEngine {
     sample_rate: f64,
     eq_active: bool,
     spectrum_counter: u8,
+    lcg_state: u32,
 }
 
 impl DspEngine {
@@ -693,6 +830,7 @@ impl DspEngine {
             sample_rate,
             eq_active: false,
             spectrum_counter: 0,
+            lcg_state: 0x12345678,
         };
         engine.recalculate_eq();
         engine
@@ -789,6 +927,7 @@ impl DspEngine {
                 
                 self.fir_engine.taps[i] = val * window;
             }
+            self.fir_engine.update_fft();
         }
     }
 
@@ -842,7 +981,19 @@ impl DspEngine {
         l_samp = limit(l_samp);
         r_samp = limit(r_samp);
 
-        (l_samp, r_samp)
+        // TPDF Dithering for quantization to 24-bit PCM / f32 mantissa
+        let mut lcg = self.lcg_state;
+        let mut next_lcg = || -> f64 {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            (lcg >> 9) as f64 * 1.1920928955078125e-7
+        };
+        
+        let dither_scale24 = 1.0 / 8388608.0;
+        let tpdf_l = (next_lcg() - next_lcg()) * dither_scale24;
+        let tpdf_r = (next_lcg() - next_lcg()) * dither_scale24;
+        self.lcg_state = lcg;
+
+        (l_samp + tpdf_l, r_samp + tpdf_r)
     }
 
     /// SIMD auto-vectorized block processor for bulk hardware buffer rendering.
@@ -869,7 +1020,7 @@ impl DspEngine {
         }
     }
 
-    pub fn get_fft_spectrum(&self) -> [f32; 16] {
+    pub fn get_fft_spectrum(&self) -> [f32; 32] {
         self.spectrum.band_energies
     }
 }

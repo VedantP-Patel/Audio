@@ -478,10 +478,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             if (!isReceiving) {
                 const pinEl = document.getElementById('roomPinInput');
                 const pinVal = pinEl ? pinEl.value.trim() : (activePin || '');
-                if (!pinVal || !/^\d{5,6}$/.test(pinVal)) {
+                if (!pinVal || !/^\d{8}$/.test(pinVal)) {
                     const errEl = document.getElementById('pinErrorBanner');
                     if (errEl) {
-                        errEl.textContent = 'Please enter a valid 6-digit room PIN or scan a Studio QR code.';
+                        errEl.textContent = 'Please enter a valid 8-digit room PIN or scan a Studio QR code.';
                         errEl.style.display = 'block';
                     }
                     if (pinEl) pinEl.focus();
@@ -1899,6 +1899,16 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         socket.on('role-error', ({ message }) => {
             logEvent('ERR', `Role Error: ${message}`);
             const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = `Role Error: ${message}`;
+        });
+
+        socket.on('set-volume', (data) => {
+            if (!data || data.volume === undefined) return;
+            if (playerNode && playerNode.port) {
+                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-volume', volume: data.volume }));
+            }
+            if (window.__TAURI__ && window.__TAURI__.core) {
+                window.__TAURI__.core.invoke('set_native_receiver_volume', { volume: data.volume }).catch(console.error);
+            }
         });
 
         socket.on('dsp-override', (data) => {

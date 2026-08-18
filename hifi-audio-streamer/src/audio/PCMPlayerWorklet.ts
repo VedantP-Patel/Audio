@@ -165,6 +165,12 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
                 }
                 return;
             }
+            if (data && data.command === 'set-volume') {
+                if (data.volume !== undefined) {
+                    this.outputGain = Math.max(0.0, Math.min(2.0, Number(data.volume)));
+                }
+                return;
+            }
             if (data && data.command === 'set-dop') {
                 this.dopEnabled = !!data.enabled;
                 return;

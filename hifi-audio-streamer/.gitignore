@@ -1,0 +1,14 @@
+﻿target/
+node_modules/
+dist/
+*.pem
+*.log
+*.zip
+tmp_apk_extract*/
+target_*/
+"patch*.py"
+fix*.py
+scratch*.txt
+receiver_logic*.rs
+*.cjs
+*.wav

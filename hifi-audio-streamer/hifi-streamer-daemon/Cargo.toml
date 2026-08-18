@@ -1,12 +1,12 @@
-[package]
+﻿[package]
 name = "hifi-streamer-daemon"
-version = "8.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 authors = ["Hi-Fi Audio Engineering Team"]
 description = "Hardware-native WASAPI Exclusive / CoreAudio background daemon for zero-latency DAC bypass"
 
 [dependencies]
-cpal = "0.15"
+cpal.workspace = true
 core_affinity = "0.8.3"
 tokio = { version = "1.38", features = ["full"] }
 tokio-tungstenite = "0.23"
@@ -19,3 +19,4 @@ crossbeam-queue = "0.3.13"
 wtransport = "0.1.13"
 raptorq = "1.8"
 rubato = "0.14"
+

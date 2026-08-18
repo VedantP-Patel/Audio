@@ -2,7 +2,9 @@ mod config;
 mod http;
 mod qos;
 mod relay;
+pub mod state;
 mod signaling;
+mod stun;
 mod webtransport;
 
 use axum::{
@@ -13,17 +15,15 @@ use axum::{
 use governor::{Quota, RateLimiter};
 use log::{info, warn};
 use socket2::{Domain, Socket, Type};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-use crate::config::MULTICAST_ADDR;
+use crate::state::AppState;
 use crate::qos::setup_udp_multicast;
-use crate::signaling::{ws_handler, AppState};
+use crate::signaling::{ws_handler};
 use crate::http::{discover_handler, ice_servers_handler, metrics_handler, network_info_handler, qr_handler, receivers_handler, status_handler, register_receiver_handler, listeners_handler};
 use crate::webtransport::start_webtransport_server;
 
@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let udp_socket = match setup_udp_multicast().await {
         Ok(s) => {
-            info!("[OK] UDP Multicast broadcast engine running on {} (DSCP 0xB8 Voice QoS)", MULTICAST_ADDR);
+            info!("[OK] UDP broadcast engine running on port 41234 (DSCP 0xB8 Voice QoS)");
             Some(Arc::new(s))
         }
         Err(e) => {
@@ -47,14 +47,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    if let Some(public_ip) = stun::fetch_public_ip() {
+        info!("[OK] STUN NAT Traversal active. Public IP: {}", public_ip);
+    } else {
+        warn!("STUN Discovery failed. Server may be unreachable from outside the local network.");
+    }
+
+    let mdns = if let Ok(daemon) = mdns_sd::ServiceDaemon::new() {
+        let mut properties = std::collections::HashMap::new();
+        properties.insert("version".to_string(), "9.0.0".to_string());
+        properties.insert("name".to_string(), "HiFi Audio Streamer Studio".to_string());
+        properties.insert("http_port".to_string(), "3000".to_string());
+        properties.insert("udp_port".to_string(), "41234".to_string());
+
+        if let Ok(service_tcp) = mdns_sd::ServiceInfo::new(
+            "_hifistreamer._tcp.local.",
+            "HiFi-Audio-Server",
+            "hifiserver.local.",
+            "",
+            3000,
+            Some(properties.clone()),
+        ) {
+            let _ = daemon.register(service_tcp);
+        }
+
+        if let Ok(service_udp) = mdns_sd::ServiceInfo::new(
+            "_hifi-streamer._udp.local.",
+            "HiFi-Audio-Server-UDP",
+            "hifiserver.local.",
+            "",
+            41234,
+            Some(properties),
+        ) {
+            let _ = daemon.register(service_udp);
+        }
+
+        info!("[OK] mDNS LAN ZeroConf discovery active (_hifistreamer._tcp & _hifi-streamer._udp)");
+        Some(daemon)
+    } else {
+        None
+    };
+
     let state = AppState {
-        clients: Arc::new(RwLock::new(HashMap::new())),
-        broadcasters: Arc::new(RwLock::new(HashMap::new())),
-        receivers: Arc::new(RwLock::new(HashMap::new())),
-        rooms: Arc::new(RwLock::new(HashMap::new())),
+        clients: dashmap::DashMap::new(),
+        broadcasters: dashmap::DashMap::new(),
+        receivers: dashmap::DashMap::new(),
+        rooms: dashmap::DashMap::new(),
         udp_socket,
-        native_listeners: Arc::new(dashmap::DashMap::new()),
+        native_listeners: dashmap::DashMap::new(),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(Quota::per_second(std::num::NonZeroU32::new(100).unwrap()).allow_burst(std::num::NonZeroU32::new(200).unwrap()))),
+        pin_rate_limiter: Arc::new(RateLimiter::keyed(Quota::with_period(std::time::Duration::from_secs(12)).unwrap().allow_burst(std::num::NonZeroU32::new(5).unwrap()))),
+        mdns,
         prometheus_handle,
     };
 
@@ -64,41 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         start_webtransport_server(state_wt).await;
     });
 
-    // Spawn mDNS LAN Zero-Configuration Discovery Daemon
-    tokio::task::spawn_blocking(|| {
-        if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
-            let mut properties = std::collections::HashMap::new();
-            properties.insert("version".to_string(), "9.0.0".to_string());
-            properties.insert("name".to_string(), "HiFi Audio Streamer Studio".to_string());
-            properties.insert("http_port".to_string(), "3000".to_string());
-            properties.insert("udp_port".to_string(), "41234".to_string());
 
-            if let Ok(service_tcp) = mdns_sd::ServiceInfo::new(
-                "_hifistreamer._tcp.local.",
-                "HiFi-Audio-Server",
-                "hifiserver.local.",
-                "",
-                3000,
-                Some(properties.clone()),
-            ) {
-                let _ = mdns.register(service_tcp);
-            }
-
-            if let Ok(service_udp) = mdns_sd::ServiceInfo::new(
-                "_hifi-streamer._udp.local.",
-                "HiFi-Audio-Server-UDP",
-                "hifiserver.local.",
-                "",
-                41234,
-                Some(properties),
-            ) {
-                let _ = mdns.register(service_udp);
-            }
-
-            info!("[OK] mDNS LAN ZeroConf discovery active (_hifistreamer._tcp & _hifi-streamer._udp)");
-            Box::leak(Box::new(mdns));
-        }
-    });
 
     // Spawn a background task to listen for UDP HIFI_PING from Android clients.
     // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
@@ -134,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let is_text_ping = size >= 9 && &buf[0..9] == b"HIFI_PING";
                         
                         if is_binary_ping || is_text_ping {
-                            listeners_clone.insert(src, std::time::Instant::now());
+                            listeners_clone.insert(src.ip(), (src.port(), std::time::Instant::now()));
                             
                             if is_binary_ping {
                                 let t2 = hifi_core::dsp::get_time_us();
@@ -148,20 +157,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = udp_send_clone.send_to(&pong, src);
                             }
                             
-                            if last_cleanup.elapsed().as_secs() > 60 {
-                                listeners_clone.retain(|_, time| time.elapsed().as_secs() < 60);
+                            if last_cleanup.elapsed().as_secs() > 300 {
+                                listeners_clone.retain(|_, time| time.1.elapsed().as_secs() < 300);
                                 last_cleanup = std::time::Instant::now();
                             }
                         } else if size >= 16 {
                             // Relay audio UDP packets from the Native WASAPI orchestrator to all listeners
-                            // Forward via Multicast
-                            let _ = udp_send_clone.send_to(&buf[..size], MULTICAST_ADDR);
-                            
                             // Forward to known Unicast listeners lock-free without heap allocation
                             for entry in listeners_clone.iter() {
                                 let target = *entry.key();
-                                if entry.value().elapsed().as_secs() < 60 && (target.ip() != src.ip() || target.port() != src.port()) {
-                                    let _ = udp_send_clone.send_to(&buf[..size], target);
+                                let target_addr = std::net::SocketAddr::new(target, entry.value().0);
+                                if entry.value().1.elapsed().as_secs() < 300 && target_addr != src {
+                                    let _ = udp_send_clone.send_to(&buf[..size], target_addr);
                                 }
                             }
                         }
@@ -189,7 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 loop {
-                    if listeners_wasapi.iter().all(|e| e.value().elapsed().as_secs() >= 60) {
+                    if listeners_wasapi.iter().all(|e| e.value().1.elapsed().as_secs() >= 300) {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     }
@@ -217,10 +224,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let config = cpal::StreamConfig {
                         channels: channels as u16,
                         sample_rate,
-                        buffer_size: cpal::BufferSize::Fixed(128),
+                        buffer_size: cpal::BufferSize::Default,
                     };
 
-                    let mut seq = 0u32;
+                    let mut seq = 0u64;
+                    let ssrc: u32 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
                     let udp_tx = udp_send_wasapi.clone();
                     let targets = listeners_wasapi.clone();
                     let sr_val = sample_rate.0;
@@ -232,36 +240,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             
                             // Target format: Float32 (Tag 0x01), 2 channels (Stereo)
                             let frame_count = data.len() / channels;
-                            let mut packet = Vec::with_capacity(16 + frame_count * 8);
-                            packet.push(0x01); // 0x01 = AudioFormat::Float32
-                            packet.push((sr_val & 0xFF) as u8);
-                            packet.push(((sr_val >> 8) & 0xFF) as u8);
-                            packet.push(((sr_val >> 16) & 0xFF) as u8);
-                            packet.extend_from_slice(&seq.to_le_bytes());
-                            seq = seq.wrapping_add(1);
-
-                            let ts = hifi_core::dsp::get_time_us();
-                            packet.extend_from_slice(&ts.to_le_bytes());
-
+                            let mut payload = Vec::with_capacity(frame_count * 8);
+                            
                             if channels == 2 {
                                 for &sample in data {
-                                    packet.extend_from_slice(&sample.to_le_bytes());
+                                    payload.extend_from_slice(&sample.to_le_bytes());
                                 }
                             } else if channels == 1 {
                                 for &sample in data {
-                                    packet.extend_from_slice(&sample.to_le_bytes());
-                                    packet.extend_from_slice(&sample.to_le_bytes());
+                                    payload.extend_from_slice(&sample.to_le_bytes());
+                                    payload.extend_from_slice(&sample.to_le_bytes());
                                 }
                             } else {
                                 for chunk in data.chunks_exact(channels) {
-                                    packet.extend_from_slice(&chunk[0].to_le_bytes());
-                                    packet.extend_from_slice(&chunk[1].to_le_bytes());
+                                    payload.extend_from_slice(&chunk[0].to_le_bytes());
+                                    payload.extend_from_slice(&chunk[1].to_le_bytes());
                                 }
                             }
 
+                            let mut packet = Vec::new();
+                            let ts = hifi_core::dsp::get_time_us();
+                            hifi_core::packet::build_rtp_packet(
+                                &mut packet,
+                                0x01, // AudioFormat::Float32
+                                sr_val,
+                                seq,
+                                ts,
+                                ssrc,
+                                &payload,
+                                &None,
+                            );
+                            seq = seq.wrapping_add(1);
+
                             for entry in targets.iter() {
-                                if entry.value().elapsed().as_secs() < 60 {
-                                    let _ = udp_tx.send_to(&packet, *entry.key());
+                                if entry.value().1.elapsed().as_secs() < 300 {
+                                    let target_addr = std::net::SocketAddr::new(*entry.key(), entry.value().0);
+                                    let _ = udp_tx.send_to(&packet, target_addr);
                                 }
                             }
                         },
@@ -274,7 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(s) = stream {
                         if s.play().is_ok() {
                             log::info!("✔ Windows WASAPI loopback audio stream ACTIVE to native listeners");
-                            while listeners_wasapi.iter().any(|e| e.value().elapsed().as_secs() < 60) {
+                            while listeners_wasapi.iter().any(|e| e.value().1.elapsed().as_secs() < 60) {
                                 std::thread::sleep(std::time::Duration::from_millis(500));
                             }
                         }

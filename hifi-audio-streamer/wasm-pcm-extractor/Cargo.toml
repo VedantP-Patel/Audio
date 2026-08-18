@@ -1,7 +1,7 @@
-[package]
+﻿[package]
 name = "wasm-pcm-extractor"
-version = "8.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Zero-GC Rust AudioWorklet Extractor for HiFi Audio Streamer"
 
 [lib]
@@ -10,4 +10,5 @@ crate-type = ["cdylib"]
 [dependencies]
 wasm-bindgen = "0.2"
 dsp-kernel = { path = "../dsp-kernel" }
+
 

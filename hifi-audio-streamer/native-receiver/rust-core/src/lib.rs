@@ -7,6 +7,8 @@ use jni::sys::{jlong, jint, jfloat, jboolean};
 use oboe::{AudioStream, AudioStreamBuilder, PerformanceMode, SharingMode, AudioOutputCallback, DataCallbackResult, Stereo, AudioOutputStream, AudioStreamBase, AudioStreamSafe};
 use hifi_core::codec::{FlacDecoderWrapper, OpusDecoderWrapper};
 use hifi_core::dsp::*;
+use hifi_core::packet::{parse_audio_packet, decrypt_packet_if_needed, DuplicateFilter};
+
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -16,7 +18,7 @@ use std::time::Duration;
 use crossbeam_queue::ArrayQueue;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
+    XChaCha20Poly1305, Key, XNonce,
 };
 
 // C1 FIX: Import JoinHandle so the UDP thread can be joined before dropping EngineContext.
@@ -32,7 +34,7 @@ struct EngineContext {
     visualizer_data: Arc<AtomicU32>,
     // C1 FIX: Store the UDP thread handle so stopEngine can join it before freeing memory
     udp_thread: Option<JoinHandle<()>>,
-    e2ee_cipher: Arc<RwLock<Option<ChaCha20Poly1305>>>,
+    e2ee_cipher: Arc<RwLock<Option<(XChaCha20Poly1305, [u8; 16])>>>,
 }
 
 struct MyAudioCallback {
@@ -138,160 +140,6 @@ fn decode_and_push(
 }
 
 #[derive(Default)]
-pub struct DedupFilter {
-    highest_seq: u32,
-    bitmap: [u32; 16],
-    initialized: bool,
-}
-
-impl DedupFilter {
-    pub fn new() -> Self {
-        Self {
-            highest_seq: 0,
-            bitmap: [0; 16],
-            initialized: false,
-        }
-    }
-
-    pub fn is_duplicate_or_update(&mut self, seq: u32) -> bool {
-        if !self.initialized {
-            self.highest_seq = seq;
-            self.bitmap[0] = 1;
-            self.initialized = true;
-            return false;
-        }
-
-        let diff = seq.wrapping_sub(self.highest_seq) as i32;
-        if diff == 0 {
-            return true;
-        } else if diff > 0 {
-            let udiff = diff as usize;
-            if udiff >= 512 {
-                self.bitmap.fill(0);
-            } else {
-                let word_shift = udiff / 32;
-                let bit_shift = udiff % 32;
-                if word_shift > 0 {
-                    for i in (word_shift..16).rev() {
-                        self.bitmap[i] = self.bitmap[i - word_shift];
-                    }
-                    for i in 0..word_shift.min(16) {
-                        self.bitmap[i] = 0;
-                    }
-                }
-                if bit_shift > 0 {
-                    let mut carry = 0u32;
-                    for i in 0..16 {
-                        let new_carry = self.bitmap[i] >> (32 - bit_shift);
-                        self.bitmap[i] = (self.bitmap[i] << bit_shift) | carry;
-                        carry = new_carry;
-                    }
-                }
-            }
-            self.highest_seq = seq;
-            self.bitmap[0] |= 1;
-            false
-        } else {
-            let age = (-diff) as usize;
-            if age >= 512 {
-                return true;
-            }
-            let word_idx = age / 32;
-            let bit_idx = age % 32;
-            let mask = 1u32 << bit_idx;
-            if (self.bitmap[word_idx] & mask) != 0 {
-                return true;
-            }
-            self.bitmap[word_idx] |= mask;
-            false
-        }
-    }
-}
-
-fn parse_audio_packet(
-    packet: &[u8],
-    ring: &AudioRingBuffer,
-    mut opus_decoder: Option<&mut OpusDecoderWrapper>,
-    flac_decoder: Option<&mut FlacDecoderWrapper>,
-    dedup: &mut DedupFilter,
-    last_seq: &mut Option<u32>,
-) {
-    ring.packets_recv.fetch_add(1, Ordering::Relaxed);
-
-    if packet.len() < 16 {
-        return;
-    }
-    let flags = packet[0];
-    let has_fec1 = flags & 0x80 != 0; // prev packet XOR parity appended
-    let has_fec2 = flags & 0x40 != 0; // prev-prev packet XOR parity appended
-    
-    let format = match AudioFormat::from_tag(flags) {
-        Some(f) => f,
-        None => return, // Drop corrupted / unknown format packets immediately
-    };
-    ring.stream_bit_depth.store(format as u8, Ordering::Relaxed);
-    
-    // Read 24-bit sample rate code (little-endian)
-    let sample_rate = (packet[1] as u32) | ((packet[2] as u32) << 8) | ((packet[3] as u32) << 16);
-    if sample_rate > 0 {
-        ring.stream_sample_rate.store(sample_rate, Ordering::Relaxed);
-    }
-    
-    let _seq = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
-    if dedup.is_duplicate_or_update(_seq) {
-        return; // Drop duplicate packet
-    }
-
-    let mut fec_decode = false;
-    if let Some(last) = *last_seq {
-        if _seq > last + 1 && _seq.wrapping_sub(last) < 256 {
-            fec_decode = true;
-        }
-    }
-    *last_seq = Some(_seq);
-
-    
-    let payload_start = 16usize;
-    if packet.len() <= payload_start { return; }
-    let full_payload = &packet[payload_start..];
-
-    let mut ts_buf = [0u8; 8];
-    ts_buf.copy_from_slice(&packet[8..16]);
-    let sender_ts = u64::from_le_bytes(ts_buf);
-
-    let primary = extract_primary_payload(full_payload, format, has_fec1, has_fec2);
-    // Log packet arrival for on-device debugging
-    log::debug!(
-        "recv pkt fmt={:?} sr={} payload={} seq={}",
-        format,
-        sample_rate,
-        primary.len(),
-        _seq
-    );
-
-    if fec_decode && matches!(format, AudioFormat::Opus) {
-        if let Some(dec) = opus_decoder.as_deref_mut() {
-            decode_and_push(primary, format, ring, Some(dec), None, true);
-        }
-    }
-    decode_and_push(primary, format, ring, opus_decoder, flac_decoder, false);
-
-    // Timestamp-driven timing error calculation
-    if sender_ts > 0 {
-        let clock_offset_us = ring.clock_offset_us.load(Ordering::Relaxed);
-        let target_buffer_ms = ring.target_buffer_ms.load(Ordering::Relaxed) as u64;
-        let buffered_frames = ring.buffered_frames.load(Ordering::Relaxed) as u64;
-        let sr = ring.stream_sample_rate.load(Ordering::Relaxed) as u64;
-        
-    }
-
-    // Log ring buffer fill level after decode
-    log::debug!(
-        "ring buffered_frames={}",
-        ring.buffered_frames.load(Ordering::Relaxed)
-    );
-}
-
 fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
     let mut total = 0;
     while total < buf.len() && is_running.load(Ordering::Relaxed) {
@@ -325,33 +173,6 @@ fn normalize_host(input: &str) -> String {
     trimmed.to_string()
 }
 
-fn decrypt_packet_if_needed(payload: &mut [u8], e2ee_cipher: &RwLock<Option<ChaCha20Poly1305>>, seq: u32) -> Option<usize> {
-    let mut size = payload.len();
-    if size >= 24 {
-        if let Ok(guard) = e2ee_cipher.read() {
-            if let Some(cipher) = &*guard {
-                let mut nbuf = [0u8; 12];
-                let sv_u64 = seq as u64;
-                nbuf[0..8].copy_from_slice(&sv_u64.to_le_bytes());
-                let nonce = Nonce::from(nbuf);
-
-                let aad = &payload[0..8];
-                let ct = &payload[8..size];
-
-                match cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
-                    Ok(pt) => {
-                        payload[8..8 + pt.len()].copy_from_slice(&pt);
-                        size = 8 + pt.len();
-                        return Some(size);
-                    }
-                    Err(_) => return None,
-                }
-            }
-        }
-    }
-    Some(size)
-}
-
 #[no_mangle]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNative(
     mut env: JNIEnv,
@@ -371,7 +192,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let visualizer_data = Arc::new(AtomicU32::new(0));
     // C6 FIX: Create shared lock-free parameter channel
     let pending_params = Arc::new(PendingDspParams::new());
-    let e2ee_cipher: Arc<RwLock<Option<ChaCha20Poly1305>>> = Arc::new(RwLock::new(None));
+    let e2ee_cipher: Arc<RwLock<Option<(XChaCha20Poly1305, [u8; 16])>>> = Arc::new(RwLock::new(None));
 
     let ring_clone = ring.clone();
     let is_running_clone = is_running.clone();
@@ -472,7 +293,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 let mut buf = [0u8; 16384];
                 let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
                 let mut flac_decoder = FlacDecoderWrapper::new();
-                let mut dedup_filter = DedupFilter::new();
+                let mut dedup_filter = DuplicateFilter::new();
                 let mut last_seq: Option<u32> = None;
                 let mut last_ping = std::time::Instant::now();
                 let mut active_sender: Option<std::net::SocketAddr> = None;
@@ -527,7 +348,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             conn_state_udp.store(3, Ordering::Relaxed);
                             let payload = &mut buf[..len];
                             let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                            if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_udp, seq) {
+                            if let Some(size) = decrypt_packet_if_needed(payload, &*e2ee_cipher_udp, seq) {
                                 parse_audio_packet(&payload[..size], &ring_udp, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut dedup_filter, &mut last_seq);
                             }
                         }
@@ -563,7 +384,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     let mut len_buf = [0u8; 4];
                     let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
                     let mut flac_decoder = FlacDecoderWrapper::new();
-                    let mut dedup_filter = DedupFilter::new();
+                    let mut dedup_filter = DuplicateFilter::new();
                     let mut last_seq: Option<u32> = None;
                     while is_running_clone.load(Ordering::Relaxed) {
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
@@ -577,7 +398,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             let payload = &mut tcp_buf[..packet_len];
                             if read_full(&mut stream, payload, &is_running_clone).is_ok() {
                                 let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                                if let Some(size) = decrypt_packet_if_needed(payload, &e2ee_cipher_clone, seq) {
+                                if let Some(size) = decrypt_packet_if_needed(payload, &*e2ee_cipher_clone, seq) {
                                     parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_mut(), Some(&mut flac_decoder), &mut dedup_filter, &mut last_seq);
                                 }
                             } else {
@@ -858,19 +679,32 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNa
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setMinBufferFrames(
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setTargetBufferMs(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    frames: jint,
+    ms: jint,
 ) {
     if handle == 0 { return; }
     unsafe {
         let context = &*(handle as *const EngineContext);
-        // Convert frames -> ms. At 48kHz, 48 frames == 1 ms (frames are stereo pairs)
-        let ms = ((frames as f32) / 48.0).round() as usize;
+        let ms = ms as usize;
         context.ring.target_buffer_ms.store(ms, Ordering::Relaxed);
-        log::info!("Set target_buffer_ms={} ms from frames={}", ms, frames);
+        log::info!("Set target_buffer_ms={} ms", ms);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolumeNative(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    volume: jfloat,
+) {
+    if handle == 0 { return; }
+    unsafe {
+        let context = &*(handle as *const EngineContext);
+        context.pending_params.set_volume(volume as f32);
     }
 }
 
@@ -981,7 +815,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKey
                 }
                 if valid {
                     if let Ok(mut guard) = context.e2ee_cipher.write() {
-                        *guard = Some(ChaCha20Poly1305::new(Key::from_slice(&b)));
+                        let mut prefix = [0u8; 16];
+                        prefix.copy_from_slice(&b[0..16]);
+                        *guard = Some((XChaCha20Poly1305::new(Key::from_slice(&b)), prefix));
                         log::info!("E2EE Key & Cipher applied natively.");
                     }
                 }
@@ -1055,3 +891,5 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_rebuildAudioStre
         }
     }
 }
+
+

@@ -93,7 +93,7 @@ class AudioEngine {
     private external fun setDspModeNative(handle: Long, eqMode: Int)
     private external fun setSpatializerEnabledNative(handle: Long, enabled: Boolean)
     private external fun setLoudnessNormalizerEnabledNative(handle: Long, enabled: Boolean)
-    private external fun setMinBufferFrames(handle: Long, frames: Int)
+    private external fun setTargetBufferMs(handle: Long, ms: Int)
     private external fun isDsdActiveNative(handle: Long): Boolean
     private external fun getConnectionStateNative(handle: Long): Int
     private external fun getVisualizerDataNative(handle: Long): Float
@@ -111,7 +111,7 @@ class AudioEngine {
     fun setAudioMode(handle: Long, mode: AudioMode) {
         synchronized(lock) {
             if (!isNativeLoaded || isDestroyed || handle == 0L) return
-            setMinBufferFrames(handle, mode.bufferMs * 48)
+            setTargetBufferMs(handle, mode.bufferMs)
             setLoudnessNormalizerEnabledNative(handle, mode.normalizer)
             setSpatializerEnabledNative(handle, mode.spatializer)
             
@@ -127,7 +127,14 @@ class AudioEngine {
     fun setCustomBufferMs(handle: Long, ms: Int) {
         synchronized(lock) {
             if (!isNativeLoaded || isDestroyed || handle == 0L) return
-            setMinBufferFrames(handle, ms.coerceIn(5, 200) * 48)
+            setTargetBufferMs(handle, ms.coerceIn(5, 200))
+        }
+    }
+
+    fun setVolume(handle: Long, volume: Float) {
+        synchronized(lock) {
+            if (!isNativeLoaded || isDestroyed || handle == 0L) return
+            setVolumeNative(handle, volume)
         }
     }
 
@@ -198,7 +205,7 @@ class AudioEngine {
     fun setJitterBufferFrames(handle: Long, frames: Int) {
         synchronized(lock) {
             if (!isNativeLoaded || isDestroyed) return
-            setMinBufferFrames(handle, frames)
+            setTargetBufferMs(handle, frames / 48)
         }
     }
 

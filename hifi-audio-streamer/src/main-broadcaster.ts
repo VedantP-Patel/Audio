@@ -102,6 +102,15 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             }
         });
 
+        window.updateMasterVolume = function(val) {
+            const vol = parseInt(val, 10) / 100.0;
+            const lbl = document.getElementById('volumeValueLabel');
+            if (lbl) lbl.textContent = val + '%';
+            if (socket && isStreaming) {
+                socket.emit('set-volume', { target: 'all', volume: vol, token: broadcasterToken });
+            }
+        };
+
         function copyPin(el) {
             if (!activeRoomPin) return;
             navigator.clipboard.writeText(activeRoomPin).catch(() => { });

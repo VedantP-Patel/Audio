@@ -269,11 +269,11 @@ async fn start_native_audio(window: tauri::Window, pin: String, format: String, 
 
                 let mut opus_accumulator = Vec::<f32>::with_capacity(4096 * 4);
                 let opus_encoder = if format_str == "opus" {
-                    hifi_core::codec::OpusEncoderWrapper::new(48000).ok()
+                    hifi_core::codec::OpusEncoderWrapper::new(48000, 192000).ok()
                 } else { None };
                 
                 let flac_encoder = if format_str == "flac" {
-                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate).ok()
+                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate, 24).ok()
                 } else { None };
                 
                 // Emit the live tracking frequency to the UI
