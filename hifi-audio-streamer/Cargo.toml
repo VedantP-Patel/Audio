@@ -7,41 +7,44 @@ members = [
     "hifi-core",
     "wasm-broadcaster",
     "wasm-pcm-extractor",
-    "hifi-streamer-daemon",
+    # Measurement tooling. In `members` so `--workspace` builds and tests it, out
+    # of `default-members` so a plain `cargo build` of the product does not.
+    "latency-probe",
 ]
 default-members = [
     "hifi-server",
     "hifi-streamer-desktop",
+    "native-receiver/rust-core",
     "dsp-kernel",
     "hifi-core",
     "wasm-broadcaster",
     "wasm-pcm-extractor",
-    "hifi-streamer-daemon",
 ]
 resolver = "2"
 
-# Reduce debug build size (biggest space saver)
+# Retain symbols for profiling
 [profile.dev]
-debug = 0           # no debug symbols
-strip = "debuginfo" # strip residual debug info from output
+debug = 2
 
 # Lean release builds
 [profile.release]
+opt-level = 3
 lto = "thin"        # faster than full LTO, still reduces binary size
 codegen-units = 1   # better optimization
-strip = true        # strip all symbols from release binary
+panic = "abort"     # eliminate unwinding tables, smaller binary and zero unwinding overhead across JNI
+strip = "symbols"   # strip debug symbols from release binaries and Android .so files
 
-[patch.crates-io]
-flexaudio = { path = "vendor/flexaudio/crates/flexaudio" }
-flexaudio-core = { path = "vendor/flexaudio/crates/flexaudio-core" }
-flexaudio-mic = { path = "vendor/flexaudio/crates/flexaudio-mic" }
-flexaudio-os-windows = { path = "vendor/flexaudio/crates/flexaudio-os-windows" }
+
 
 [workspace.package]
-version = "8.0.0"
+version = "9.0.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+# 1.88 is the verified floor: `cargo +1.88.0 check` and `cargo +1.88.0 clippy
+# --workspace --all-targets --all-features -- -D warnings` both pass. The
+# declared 1.85 was aspirational — the code used APIs stabilised later, so the
+# CI toolchain pin never matched what actually compiled.
+rust-version = "1.88"
 repository = "https://github.com/Studio-Sadola/flexaudio"
 authors = ["tubome (Studio Sadola)"]
 
@@ -49,7 +52,74 @@ authors = ["tubome (Studio Sadola)"]
 bitflags = "2"
 ringbuf = "0.4"
 rtrb = "0.3"
-rubato = "3"
+rubato = "5"
 thiserror = "2"
 cpal = "0.16"
 pipewire = "0.10"
+
+[workspace.lints.rust]
+rust_2018_idioms = "warn"
+
+# Lint policy
+# -----------
+# CI runs `cargo clippy --all-targets --all-features -- -D warnings`, so every
+# lint left at "warn" is a build failure. `pedantic` stays on because its
+# correctness-adjacent lints are worth having; the families below are switched
+# off deliberately, with a reason each, rather than left to rot as 800 warnings
+# nobody reads.
+[workspace.lints.clippy]
+# priority -1 so the individual `allow`s below override the group.
+pedantic = { level = "warn", priority = -1 }
+
+# Sample/index math in DSP code casts between usize, i32, f32 and f64 on almost
+# every line. These five lints fire ~700 times across the workspace and flag
+# nothing actionable; range invariants are enforced by the surrounding code.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+
+# Presentation-only lints. Not worth churning the DSP sources over.
+unreadable_literal = "allow"
+excessive_precision = "allow"
+doc_markdown = "allow"
+doc_comment_double_space_linebreaks = "allow"
+empty_line_after_doc_comments = "allow"
+must_use_candidate = "allow"
+missing_panics_doc = "allow"
+missing_errors_doc = "allow"
+new_without_default = "allow"
+items_after_statements = "allow"
+single_match_else = "allow"
+if_not_else = "allow"
+manual_let_else = "allow"
+collapsible_if = "allow"
+collapsible_else_if = "allow"
+redundant_else = "allow"
+redundant_closure_for_method_calls = "allow"
+uninlined_format_args = "allow"
+explicit_iter_loop = "allow"
+explicit_counter_loop = "allow"
+needless_range_loop = "allow"
+default_trait_access = "allow"
+implicit_clone = "allow"
+assigning_clones = "allow"
+comparison_chain = "allow"
+verbose_bit_mask = "allow"
+duration_suboptimal_units = "allow"
+manual_assert = "allow"
+too_many_arguments = "allow"
+
+# Audio maths is written the way the textbooks write it: `l`/`r`, `a1`/`a2`,
+# `b0`/`b1`/`b2`. Renaming those hurts readability rather than helping it.
+similar_names = "allow"
+many_single_char_names = "allow"
+
+# Deliberate in the audio callback path, where a call boundary costs more than
+# the code size does.
+inline_always = "allow"
+
+# Tracked as a refactoring task (see the audit's TGT-04), not a per-commit gate.
+too_many_lines = "allow"
+

@@ -1,1 +1,0 @@
-use mdns_sd::{ServiceDaemon, ServiceInfo}; pub fn start() { let mdns = ServiceDaemon::new().unwrap(); let info = ServiceInfo::new("_hifi-streamer._udp.local.", "Android", "android.local.", "", 41234, None as Option<std::collections::HashMap<String, String>>).unwrap(); mdns.register(info).unwrap(); Box::leak(Box::new(mdns)); }

@@ -8,19 +8,36 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod simd_ops;
-mod worker;
-pub use worker::*;
+// `mod worker;` (DspWorkerOrchestrator) was removed with its only caller,
+// src/workers/dsp-worker.ts. Both were dead — nothing imported the worker, and
+// its `import('./dsp-kernel.js')` target did not exist beside it, so it could
+// never have loaded. Worse, `worker_decode_and_push` parsed a *different* wire
+// format from the one this project sends: an 8- or 16-byte header with the
+// format tag in the low 5 bits of byte 0, against the real 32-byte header whose
+// format byte is at offset 24. Wiring it up would have played every packet as
+// noise. `hifi_core::packet` is the one parser; `FatKernel` is the one receive
+// path. The 6-band room-correction biquad it also carried still exists, on the
+// live path, at `simd_ops::simd_process_biquad`.
 mod packet_pool;
 pub use packet_pool::*;
 mod convolver;
 pub use convolver::*;
 mod asrc;
 pub use asrc::*;
+// The key-exchange module seals the handshake with ChaCha20-Poly1305, so it is
+// part of the `e2ee` feature and not compilable without it. Ungated, it made
+// `--no-default-features` — the configuration the feature exists to offer — fail
+// to build with two unresolved-import errors.
+#[cfg(feature = "e2ee")]
 mod ecdh;
+#[cfg(feature = "e2ee")]
 pub use ecdh::*;
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unused_imports)]
+// Wildcard is deliberate for an intrinsics module: the explicit list clippy
+// suggests has to be edited every time a SIMD helper below changes shape.
+#[allow(clippy::wildcard_imports)]
 use core::arch::wasm32::*;
 
 /// Stereo sample output struct for Wasm ABI compatibility.
@@ -33,7 +50,10 @@ pub struct StereoSample {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl StereoSample {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new(l: f32, r: f32) -> Self {
         Self { l, r }
     }
@@ -69,6 +89,8 @@ pub struct DspKernel {
     fir_enabled: bool,
     loudness: EbuR128LoudnessMeter,
     denoiser: SpectralDenoiser,
+
+    pub target_buffer_ms: f64,
 }
 
 /// Taps per polyphase branch of the 4x true-peak oversampler.
@@ -80,7 +102,10 @@ const TP_PHASES: usize = 4;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl DspKernel {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new(capacity: usize) -> Self {
         // All ring-buffer indexing uses `& (capacity - 1)` as a fast modulo, which is only
         // correct when capacity is a power of two. A non-power-of-two capacity would mask to
@@ -110,23 +135,27 @@ impl DspKernel {
             fir_enabled: false,
             loudness: EbuR128LoudnessMeter::new(),
             denoiser: SpectralDenoiser::new(),
+            target_buffer_ms: 5.0,
         };
         kernel.init_sinc_table(32, 64);
         kernel.init_true_peak_table();
-        
+
         // Setup default transparent FIR (impulse at center)
         let mut default_taps = vec![0.0; 4096];
         default_taps[2048] = 1.0;
         kernel.fir_l.set_taps(&default_taps);
         kernel.fir_r.set_taps(&default_taps);
-        
+
         kernel
     }
 
-    /// Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
-    /// (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
-    /// `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
-    /// three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
+    pub fn get_target_buffer_ms(&self) -> f64 {
+        self.target_buffer_ms
+    }
+
+    pub fn set_target_buffer_ms(&mut self, ms: f64) {
+        self.target_buffer_ms = ms;
+    }
 
     pub fn push_stereo(&mut self, l: f32, r: f32) {
         let mask = self.capacity - 1;
@@ -150,6 +179,10 @@ impl DspKernel {
         self.write_idx = idx;
     }
 
+    /// Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
+    /// (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
+    /// `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
+    /// three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
     fn init_true_peak_table(&mut self) {
         let total = TP_PHASES * TP_TAPS;
         self.tp_coeffs = vec![0.0; total];
@@ -201,9 +234,8 @@ impl DspKernel {
                     let sinc = pi_x.sin() / pi_x;
                     // 4-term Blackman-Harris Window
                     let n = (t as f32) / (taps as f32 - 1.0);
-                    let window = 0.35875 
-                        - 0.48829 * (2.0 * core::f32::consts::PI * n).cos() 
-                        + 0.14128 * (4.0 * core::f32::consts::PI * n).cos() 
+                    let window = 0.35875 - 0.48829 * (2.0 * core::f32::consts::PI * n).cos()
+                        + 0.14128 * (4.0 * core::f32::consts::PI * n).cos()
                         - 0.01168 * (6.0 * core::f32::consts::PI * n).cos();
                     sinc * window
                 };
@@ -263,10 +295,20 @@ impl DspKernel {
 
     /// 6-Point 5th-Order Lagrange polynomial spline interpolation using SIMD optimization when available.
     #[inline(always)]
+    // The `return` in the SIMD arm is load-bearing: the arm is an attributed
+    // block, which parses as a statement rather than a tail expression, so
+    // dropping `return` makes the function yield `()` under +simd128.
+    #[allow(clippy::needless_return)]
     fn interpolate_lagrange_6pt(&self, t: f32, idx_int: usize) -> (f32, f32) {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         unsafe {
-            return simd_ops::simd_lagrange_6pt(&self.ring_l, &self.ring_r, self.capacity, t, idx_int);
+            return simd_ops::simd_lagrange_6pt(
+                &self.ring_l,
+                &self.ring_r,
+                self.capacity,
+                t,
+                idx_int,
+            );
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
@@ -279,22 +321,30 @@ impl DspKernel {
 
             let w_m2 = -t * tm1 * tm2 * tm3 * tp1 * (1.0 / 120.0);
             let w_m1 = t * tm1 * tm2 * tm3 * tp2 * (1.0 / 24.0);
-            let w_0  = -tm1 * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
+            let w_0 = -tm1 * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
             let w_p1 = t * tm2 * tm3 * tp1 * tp2 * (1.0 / 12.0);
             let w_p2 = -t * tm1 * tm3 * tp1 * tp2 * (1.0 / 24.0);
             let w_p3 = t * tm1 * tm2 * tp1 * tp2 * (1.0 / 120.0);
 
             let idx_m2 = (idx_int + self.capacity - 2) & mask;
             let idx_m1 = (idx_int + self.capacity - 1) & mask;
-            let idx_0  = idx_int & mask;
+            let idx_0 = idx_int & mask;
             let idx_p1 = (idx_int + 1) & mask;
             let idx_p2 = (idx_int + 2) & mask;
             let idx_p3 = (idx_int + 3) & mask;
 
-            let out_l = self.ring_l[idx_m2] * w_m2 + self.ring_l[idx_m1] * w_m1 + self.ring_l[idx_0] * w_0 
-                      + self.ring_l[idx_p1] * w_p1 + self.ring_l[idx_p2] * w_p2 + self.ring_l[idx_p3] * w_p3;
-            let out_r = self.ring_r[idx_m2] * w_m2 + self.ring_r[idx_m1] * w_m1 + self.ring_r[idx_0] * w_0 
-                      + self.ring_r[idx_p1] * w_p1 + self.ring_r[idx_p2] * w_p2 + self.ring_r[idx_p3] * w_p3;
+            let out_l = self.ring_l[idx_m2] * w_m2
+                + self.ring_l[idx_m1] * w_m1
+                + self.ring_l[idx_0] * w_0
+                + self.ring_l[idx_p1] * w_p1
+                + self.ring_l[idx_p2] * w_p2
+                + self.ring_l[idx_p3] * w_p3;
+            let out_r = self.ring_r[idx_m2] * w_m2
+                + self.ring_r[idx_m1] * w_m1
+                + self.ring_r[idx_0] * w_0
+                + self.ring_r[idx_p1] * w_p1
+                + self.ring_r[idx_p2] * w_p2
+                + self.ring_r[idx_p3] * w_p3;
 
             (out_l, out_r)
         }
@@ -333,11 +383,13 @@ impl DspKernel {
                 while i < taps {
                     // SAFETY: i in [0, 64) with step 4; all three slices are exactly `taps` long,
                     // so every 16-byte load stays in bounds. Unaligned loads (`*_v128_load`) are
-                    // used because slice starts are not guaranteed 16-byte aligned.
+                    // used because slice starts are not guaranteed 16-byte aligned — which is
+                    // also why `cast_ptr_alignment` does not apply here.
+                    #[allow(clippy::cast_ptr_alignment)]
                     unsafe {
-                        let c = v128_load(coeffs.as_ptr().add(i) as *const v128);
-                        let l = v128_load(sl.as_ptr().add(i) as *const v128);
-                        let r = v128_load(sr.as_ptr().add(i) as *const v128);
+                        let c = v128_load(coeffs.as_ptr().add(i).cast::<v128>());
+                        let l = v128_load(sl.as_ptr().add(i).cast::<v128>());
+                        let r = v128_load(sr.as_ptr().add(i).cast::<v128>());
                         // When built with +relaxed-simd, fuse multiply-add into a single
                         // hardware FMA (f32x4_relaxed_madd) â€” one rounding step instead of
                         // two, and fewer instructions. The strict +simd128 bundle keeps the
@@ -383,7 +435,12 @@ impl DspKernel {
     /// Pushes the new sample into the per-channel history ring, then reconstructs the
     /// `TP_PHASES` sub-sample points via the polyphase FIR and returns max(|y|) across them.
     #[inline(always)]
-    fn true_peak_channel(hist: &mut [f32; TP_TAPS], hist_idx: usize, coeffs: &[f32], sample: f32) -> f32 {
+    fn true_peak_channel(
+        hist: &mut [f32; TP_TAPS],
+        hist_idx: usize,
+        coeffs: &[f32],
+        sample: f32,
+    ) -> f32 {
         hist[hist_idx] = sample;
 
         #[cfg(target_arch = "wasm32")]
@@ -399,12 +456,20 @@ impl DspKernel {
             let base = p * TP_TAPS;
             let mut acc = 0.0f32;
             for t in 0..TP_TAPS {
-                // Power-of-2 bitmask (16 - 1 = 15) replaces slow integer modulo
-                let h = hist[(hist_idx + TP_TAPS - t) & 15];
+                // `& 15` used to stand here, described as a power-of-two fast
+                // modulo — but the history is `TP_TAPS` = 12 samples, not 16, so
+                // the mask produced indices 12..15 and panicked on a bounds
+                // check. Only the SIMD arm above was ever exercised (the
+                // "scalar" wasm bundle was accidentally built with +simd128), so
+                // this never fired in practice. `% TP_TAPS` matches what
+                // `simd_true_peak_channel` does.
+                let h = hist[(hist_idx + TP_TAPS - t) % TP_TAPS];
                 acc += h * coeffs[base + t];
             }
             let a = acc.abs();
-            if a > peak { peak = a; }
+            if a > peak {
+                peak = a;
+            }
         }
         peak
     }
@@ -415,14 +480,22 @@ impl DspKernel {
     /// whose ISP stays under the ceiling pass through at unity gain (bit-perfect).
     fn process_true_peak_and_limiter(&mut self, l: f32, r: f32) -> (f32, f32) {
         self.tp_hist_idx = (self.tp_hist_idx + 1) % TP_TAPS;
-        let isp_l = Self::true_peak_channel(&mut self.tp_hist_l, self.tp_hist_idx, &self.tp_coeffs, l);
-        let isp_r = Self::true_peak_channel(&mut self.tp_hist_r, self.tp_hist_idx, &self.tp_coeffs, r);
+        let isp_l =
+            Self::true_peak_channel(&mut self.tp_hist_l, self.tp_hist_idx, &self.tp_coeffs, l);
+        let isp_r =
+            Self::true_peak_channel(&mut self.tp_hist_r, self.tp_hist_idx, &self.tp_coeffs, r);
 
         // Peak-hold with slow release for the dBTP meter.
-        if isp_l > self.true_peak_l { self.true_peak_l = isp_l; }
-        else { self.true_peak_l = self.true_peak_l * 0.9995 + isp_l * 0.0005; }
-        if isp_r > self.true_peak_r { self.true_peak_r = isp_r; }
-        else { self.true_peak_r = self.true_peak_r * 0.9995 + isp_r * 0.0005; }
+        if isp_l > self.true_peak_l {
+            self.true_peak_l = isp_l;
+        } else {
+            self.true_peak_l = self.true_peak_l * 0.9995 + isp_l * 0.0005;
+        }
+        if isp_r > self.true_peak_r {
+            self.true_peak_r = isp_r;
+        } else {
+            self.true_peak_r = self.true_peak_r * 0.9995 + isp_r * 0.0005;
+        }
 
         // Limit against the reconstructed inter-sample peak, not just the discrete sample, with a
         // ceiling just under 0 dBFS. Content whose ISP is already below the ceiling is untouched.
@@ -441,7 +514,7 @@ impl DspKernel {
 
         let delayed_l = self.lookahead_l[self.lookahead_idx];
         let delayed_r = self.lookahead_r[self.lookahead_idx];
-        
+
         self.lookahead_l[self.lookahead_idx] = l;
         self.lookahead_r[self.lookahead_idx] = r;
         self.lookahead_idx = (self.lookahead_idx + 1) % LOOKAHEAD_SAMPLES;
@@ -449,9 +522,25 @@ impl DspKernel {
         (delayed_l * self.limiter_gain, delayed_r * self.limiter_gain)
     }
 
+    /// The louder of the two channels, in dBTP.
+    ///
+    /// Kept as the max for callers that want one number for a headroom warning. It is
+    /// **not** a per-channel reading, which is what [`Self::get_true_peak_l_db`] and
+    /// [`Self::get_true_peak_r_db`] are for — the worklet used to report this same
+    /// value as both `tpL` and `tpR`, so the right-channel meter was fiction on any
+    /// asymmetric material. Both channels were already tracked separately; only the
+    /// accessor was missing.
     pub fn get_true_peak_db(&self) -> f32 {
         let peak = self.true_peak_l.max(self.true_peak_r).max(1e-6);
         20.0 * peak.log10()
+    }
+
+    pub fn get_true_peak_l_db(&self) -> f32 {
+        20.0 * self.true_peak_l.max(1e-6).log10()
+    }
+
+    pub fn get_true_peak_r_db(&self) -> f32 {
+        20.0 * self.true_peak_r.max(1e-6).log10()
     }
 
     pub fn get_limiter_gain_db(&self) -> f32 {
@@ -460,7 +549,12 @@ impl DspKernel {
 
     /// Batch process capture samples sitting in ring_l/ring_r at [write_idx, write_idx + frames).
     /// Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
-    pub fn process_batch_capture(&mut self, frames: usize, apply_limiter: bool, apply_denoise: bool) -> f32 {
+    pub fn process_batch_capture(
+        &mut self,
+        frames: usize,
+        apply_limiter: bool,
+        apply_denoise: bool,
+    ) -> f32 {
         let mask = self.capacity - 1;
         let mut max_peak: f32 = 0.0;
         for i in 0..frames {
@@ -479,12 +573,16 @@ impl DspKernel {
                 self.ring_l[idx] = out_l;
                 self.ring_r[idx] = out_r;
                 let peak = out_l.abs().max(out_r.abs());
-                if peak > max_peak { max_peak = peak; }
+                if peak > max_peak {
+                    max_peak = peak;
+                }
             } else {
                 self.ring_l[idx] = l;
                 self.ring_r[idx] = r;
                 let peak = l.abs().max(r.abs());
-                if peak > max_peak { max_peak = peak; }
+                if peak > max_peak {
+                    max_peak = peak;
+                }
             }
         }
         self.write_idx = (self.write_idx + frames) & mask;
@@ -504,7 +602,14 @@ impl DspKernel {
     }
 
     /// Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
-    pub fn process_batch_playback(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize, rate_ratio: f64, use_sinc: bool) -> f64 {
+    pub fn process_batch_playback(
+        &mut self,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        rate_ratio: f64,
+        use_sinc: bool,
+    ) -> f64 {
         let len = frames.min(out_l.len()).min(out_r.len());
         for i in 0..len {
             let idx_int = self.read_idx.floor() as usize;
@@ -514,9 +619,9 @@ impl DspKernel {
             } else {
                 self.interpolate_lagrange_6pt(frac, idx_int)
             };
-            
+
             let (l_fir, r_fir) = self.process_fir(l, r);
-            
+
             out_l[i] = l_fir;
             out_r[i] = r_fir;
             self.read_idx += rate_ratio;
@@ -539,11 +644,25 @@ impl DspKernel {
         use_sinc: bool,
     ) -> f64 {
         let drift_error = buffered_frames - target_headroom;
-        // Wider deadband (12%) suppresses micro-corrections on Wi-Fi jitter without
-        // sacrificing long-term drift tracking. Old 8% fired on every packet burst,
-        // keeping the ASRC perpetually in correction mode and causing aliasing artifacts.
-        let deadband = (target_headroom * 0.12).max(8.0);
-        
+        // B3/M9. This was `(target_headroom * 0.12).max(8.0)` — 12% of the target, so a
+        // deep buffer bought a proportionally deeper band: 18 ms of uncorrected depth at
+        // a 150 ms target, and the browser's steady-state error was whatever the band
+        // allowed. A deadband is meant to keep the ASRC off dither-level noise, not to
+        // define the accuracy of the loop, and 12% is a controller that has given up on
+        // convergence.
+        //
+        // 2% floored at a millisecond instead: 48 frames at 48 kHz, which is the
+        // *native* side's resolution after B2 removed its integer dead zone, so both
+        // platforms now converge to the same order. The P-term at the band edge is
+        // `48 * 3e-6` ≈ 144 ppm — well inside the ±600 ppm steady-state clamp below —
+        // so the gains do not need raising to match the tighter band; they were never
+        // the limit.
+        // 48 frames is one millisecond at 48 kHz and 1.09 ms at 44.1 kHz. A literal
+        // rather than a computation because this kernel has no sample rate to compute
+        // from — M8/C7 is the item that threads one through, and the difference between
+        // the two rates is smaller than the quantity being floored.
+        let deadband = (target_headroom * 0.02).max(48.0);
+
         let mut active_drift = 0.0;
         if drift_error.abs() > deadband {
             active_drift = drift_error;
@@ -552,15 +671,21 @@ impl DspKernel {
                 self.ppm_estimate += (drift_error * 0.00000015) as f32;
                 self.ppm_estimate = self.ppm_estimate.clamp(-0.0008, 0.0008);
             }
-        } else {
-            self.ppm_estimate *= 0.995;
         }
-        
+        // B3/M9: the `else` branch used to run `self.ppm_estimate *= 0.995`, decaying the
+        // learned rate offset toward zero whenever the error was inside the deadband.
+        // That is the hunt, mechanised: the integrator's entire job is to hold the
+        // standing crystal difference between sender and receiver — tens of ppm, a real
+        // and persistent physical quantity — so discarding it as soon as the loop is on
+        // target guarantees the buffer walks back off target and the estimate has to be
+        // re-learned, forever. Being inside the band is evidence the estimate is
+        // *correct*. It is held, and the clamp above is the anti-windup.
+
         // Halved P-gain: 0.000003 (was 0.000006). At extreme 80ms drift this is now
         // ~0.0144 read_step change instead of 0.0288, keeping pitch shift sub-audible.
         let p_gain = 0.000003;
         let mut read_step = base_rate_ratio + active_drift * p_gain + (self.ppm_estimate as f64);
-        
+
         // Fast-forward/slow-down for extreme drift (>80ms): tighter clamp for high buffer,
         // wider for low buffer (underrun recovery needs more aggressiveness).
         if active_drift > 4000.0 {
@@ -570,7 +695,7 @@ impl DspKernel {
         } else {
             read_step = read_step.clamp(base_rate_ratio * 0.9994, base_rate_ratio * 1.0006); // steady state: tighter
         }
-        
+
         if active_drift == 0.0 && self.ppm_estimate.abs() < 0.00004 {
             read_step = base_rate_ratio;
         }
@@ -578,39 +703,41 @@ impl DspKernel {
         self.process_batch_playback(out_l, out_r, frames, read_step, use_sinc);
         read_step
     }
-    pub fn xor_recover_batch(&mut self, primary: &[u8], parity: &[u8], out: &mut [u8]) -> usize {
-        simd_xor_recover_batch(primary, parity, out)
-    }
 }
 
-/// SIMD XOR batch recovery function exposed directly to JavaScript / Wasm linear memory.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn simd_xor_recover_batch(primary: &[u8], parity: &[u8], out: &mut [u8]) -> usize {
-    let len = primary.len().min(parity.len()).min(out.len());
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        simd_ops::simd_xor_bytes(&primary[..len], &parity[..len], &mut out[..len]);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for i in 0..len {
-            out[i] = primary[i] ^ parity[i];
-        }
-    }
-    len
-}
+// C6/M7: `DspKernel::xor_recover_batch` and the free `simd_xor_recover_batch` used to
+// live here — an XOR parity reconstructor exported to JavaScript with no caller in any
+// `.ts` file in the repository. The *sender's* XOR parity path was deleted in S0-2
+// (it tripled every UDP payload and no receiver ever recovered a packet from it), so
+// there has been no parity stream to reconstruct from for some time; what remained was
+// an exported API that could only ever be handed the wrong bytes. Deleted along with
+// `FatKernel::recovered_packets`, which nothing incremented, and
+// `simd_ops::simd_xor_bytes`, its only remaining user. Concealment (`hifi_core::plc`)
+// is what actually stands in for a lost packet here.
 
 /// ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub struct EbuR128LoudnessMeter {
     // Stage 1 pre-filter input history (x[n-1], x[n-2])
-    z1_l1: f32, z2_l1: f32, z1_r1: f32, z2_r1: f32,
+    z1_l1: f32,
+    z2_l1: f32,
+    z1_r1: f32,
+    z2_r1: f32,
     // Stage 1 pre-filter output history (y[n-1], y[n-2])
-    w1_l1: f32, w2_l1: f32, w1_r1: f32, w2_r1: f32,
+    w1_l1: f32,
+    w2_l1: f32,
+    w1_r1: f32,
+    w2_r1: f32,
     // Stage 2 RLB high-pass input history
-    z1_l2: f32, z2_l2: f32, z1_r2: f32, z2_r2: f32,
+    z1_l2: f32,
+    z2_l2: f32,
+    z1_r2: f32,
+    z2_r2: f32,
     // Stage 2 RLB high-pass output history
-    w1_l2: f32, w2_l2: f32, w1_r2: f32, w2_r2: f32,
+    w1_l2: f32,
+    w2_l2: f32,
+    w1_r2: f32,
+    w2_r2: f32,
     // Sliding energy accumulators
     energy_sum_l: f64,
     energy_sum_r: f64,
@@ -623,13 +750,28 @@ pub struct EbuR128LoudnessMeter {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl EbuR128LoudnessMeter {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new() -> Self {
         Self {
-            z1_l1: 0.0, z2_l1: 0.0, z1_r1: 0.0, z2_r1: 0.0,
-            w1_l1: 0.0, w2_l1: 0.0, w1_r1: 0.0, w2_r1: 0.0,
-            z1_l2: 0.0, z2_l2: 0.0, z1_r2: 0.0, z2_r2: 0.0,
-            w1_l2: 0.0, w2_l2: 0.0, w1_r2: 0.0, w2_r2: 0.0,
+            z1_l1: 0.0,
+            z2_l1: 0.0,
+            z1_r1: 0.0,
+            z2_r1: 0.0,
+            w1_l1: 0.0,
+            w2_l1: 0.0,
+            w1_r1: 0.0,
+            w2_r1: 0.0,
+            z1_l2: 0.0,
+            z2_l2: 0.0,
+            z1_r2: 0.0,
+            z2_r2: 0.0,
+            w1_l2: 0.0,
+            w2_l2: 0.0,
+            w1_r2: 0.0,
+            w2_r2: 0.0,
             energy_sum_l: 1e-12,
             energy_sum_r: 1e-12,
             cross_sum: 0.0,
@@ -643,28 +785,50 @@ impl EbuR128LoudnessMeter {
     /// Process a stereo sample through ITU-R BS.1770 K-weighting filters and update energy/phase correlation.
     pub fn process_sample(&mut self, l: f32, r: f32) {
         // Stage 1: High shelf filter (coefficients for 48 kHz BS.1770)
-        let b0_1 = 1.53512485958697; let b1_1 = -2.69169618940638; let b2_1 = 1.19839281085285;
-        let a1_1 = -1.69065929318241; let a2_1 = 0.73248077421585;
+        let b0_1 = 1.53512485958697;
+        let b1_1 = -2.69169618940638;
+        let b2_1 = 1.19839281085285;
+        let a1_1 = -1.69065929318241;
+        let a2_1 = 0.73248077421585;
 
-        let k1_l = b0_1 * l + b1_1 * self.z1_l1 + b2_1 * self.z2_l1 - a1_1 * self.w1_l1 - a2_1 * self.w2_l1;
-        self.z2_l1 = self.z1_l1; self.z1_l1 = l;
-        self.w2_l1 = self.w1_l1; self.w1_l1 = k1_l;
+        let k1_l = b0_1 * l + b1_1 * self.z1_l1 + b2_1 * self.z2_l1
+            - a1_1 * self.w1_l1
+            - a2_1 * self.w2_l1;
+        self.z2_l1 = self.z1_l1;
+        self.z1_l1 = l;
+        self.w2_l1 = self.w1_l1;
+        self.w1_l1 = k1_l;
 
-        let k1_r = b0_1 * r + b1_1 * self.z1_r1 + b2_1 * self.z2_r1 - a1_1 * self.w1_r1 - a2_1 * self.w2_r1;
-        self.z2_r1 = self.z1_r1; self.z1_r1 = r;
-        self.w2_r1 = self.w1_r1; self.w1_r1 = k1_r;
+        let k1_r = b0_1 * r + b1_1 * self.z1_r1 + b2_1 * self.z2_r1
+            - a1_1 * self.w1_r1
+            - a2_1 * self.w2_r1;
+        self.z2_r1 = self.z1_r1;
+        self.z1_r1 = r;
+        self.w2_r1 = self.w1_r1;
+        self.w1_r1 = k1_r;
 
         // Stage 2: RLB High-pass filter (~38 Hz cutoff)
-        let b0_2 = 1.0; let b1_2 = -2.0; let b2_2 = 1.0;
-        let a1_2 = -1.99004745483398; let a2_2 = 0.99007225036621;
+        let b0_2 = 1.0;
+        let b1_2 = -2.0;
+        let b2_2 = 1.0;
+        let a1_2 = -1.99004745483398;
+        let a2_2 = 0.99007225036621;
 
-        let k2_l = b0_2 * k1_l + b1_2 * self.z1_l2 + b2_2 * self.z2_l2 - a1_2 * self.w1_l2 - a2_2 * self.w2_l2;
-        self.z2_l2 = self.z1_l2; self.z1_l2 = k1_l;
-        self.w2_l2 = self.w1_l2; self.w1_l2 = k2_l;
+        let k2_l = b0_2 * k1_l + b1_2 * self.z1_l2 + b2_2 * self.z2_l2
+            - a1_2 * self.w1_l2
+            - a2_2 * self.w2_l2;
+        self.z2_l2 = self.z1_l2;
+        self.z1_l2 = k1_l;
+        self.w2_l2 = self.w1_l2;
+        self.w1_l2 = k2_l;
 
-        let k2_r = b0_2 * k1_r + b1_2 * self.z1_r2 + b2_2 * self.z2_r2 - a1_2 * self.w1_r2 - a2_2 * self.w2_r2;
-        self.z2_r2 = self.z1_r2; self.z1_r2 = k1_r;
-        self.w2_r2 = self.w1_r2; self.w1_r2 = k2_r;
+        let k2_r = b0_2 * k1_r + b1_2 * self.z1_r2 + b2_2 * self.z2_r2
+            - a1_2 * self.w1_r2
+            - a2_2 * self.w2_r2;
+        self.z2_r2 = self.z1_r2;
+        self.z1_r2 = k1_r;
+        self.w2_r2 = self.w1_r2;
+        self.w1_r2 = k2_r;
 
         // Accumulate mean square energy and cross correlation
         self.energy_sum_l += (k2_l as f64) * (k2_l as f64);
@@ -704,9 +868,15 @@ impl EbuR128LoudnessMeter {
         }
     }
 
-    pub fn get_short_term_lufs(&self) -> f32 { self.short_term_lufs }
-    pub fn get_integrated_lufs(&self) -> f32 { self.integrated_lufs }
-    pub fn get_phase_correlation(&self) -> f32 { self.phase_correlation }
+    pub fn get_short_term_lufs(&self) -> f32 {
+        self.short_term_lufs
+    }
+    pub fn get_integrated_lufs(&self) -> f32 {
+        self.integrated_lufs
+    }
+    pub fn get_phase_correlation(&self) -> f32 {
+        self.phase_correlation
+    }
 }
 
 /// 3D Binaural HRTF Spatializer using KEMAR/MIT impulse response convolution crossfeed.
@@ -721,7 +891,10 @@ pub struct HrtfBinauralEngine {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl HrtfBinauralEngine {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new() -> Self {
         Self {
             delay_l: [0.0; 6],
@@ -768,7 +941,10 @@ pub struct RoomCorrectionFilter {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl RoomCorrectionFilter {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new() -> Self {
         Self {
             coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0]; 6],
@@ -791,13 +967,23 @@ impl RoomCorrectionFilter {
         }
     }
 
+    // See `interpolate_lagrange_6pt`: the cfg'd SIMD arm needs its `return`.
+    #[allow(clippy::needless_return)]
     pub fn process_calibration(&mut self, l: f32, r: f32) -> StereoSample {
         if !self.enabled {
             return StereoSample { l, r };
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         unsafe {
-            let (out_l, out_r) = simd_ops::simd_process_biquad(&self.coeffs, &mut self.z_l, &mut self.z_r, &mut self.w_l, &mut self.w_r, l, r);
+            let (out_l, out_r) = simd_ops::simd_process_biquad(
+                &self.coeffs,
+                &mut self.z_l,
+                &mut self.z_r,
+                &mut self.w_l,
+                &mut self.w_r,
+                l,
+                r,
+            );
             return StereoSample { l: out_l, r: out_r };
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -807,14 +993,18 @@ impl RoomCorrectionFilter {
 
             for b in 0..6 {
                 let [b0, b1, b2, a1, a2] = self.coeffs[b];
-                let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1] - a1 * self.w_l[b][0] - a2 * self.w_l[b][1];
+                let out_l = b0 * curr_l + b1 * self.z_l[b][0] + b2 * self.z_l[b][1]
+                    - a1 * self.w_l[b][0]
+                    - a2 * self.w_l[b][1];
                 self.z_l[b][1] = self.z_l[b][0];
                 self.z_l[b][0] = curr_l;
                 self.w_l[b][1] = self.w_l[b][0];
                 self.w_l[b][0] = out_l;
                 curr_l = out_l;
 
-                let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1] - a1 * self.w_r[b][0] - a2 * self.w_r[b][1];
+                let out_r = b0 * curr_r + b1 * self.z_r[b][0] + b2 * self.z_r[b][1]
+                    - a1 * self.w_r[b][0]
+                    - a2 * self.w_r[b][1];
                 self.z_r[b][1] = self.z_r[b][0];
                 self.z_r[b][0] = curr_r;
                 self.w_r[b][1] = self.w_r[b][0];
@@ -822,7 +1012,10 @@ impl RoomCorrectionFilter {
                 curr_r = out_r;
             }
 
-            StereoSample { l: curr_l, r: curr_r }
+            StereoSample {
+                l: curr_l,
+                r: curr_r,
+            }
         }
     }
 }
@@ -837,7 +1030,10 @@ pub struct SpectralDenoiser {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl SpectralDenoiser {
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(constructor))]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        wasm_bindgen::prelude::wasm_bindgen(constructor)
+    )]
     pub fn new() -> Self {
         Self {
             z_l: 0.0,
@@ -875,293 +1071,45 @@ impl SpectralDenoiser {
     }
 }
 
-/// Per-Room End-to-End Encryption (ChaCha20-Poly1305 AEAD).
-///
-/// The 256-bit key is a per-room session secret that lives ONLY on the broadcaster and
-/// receivers (e.g. carried in a `#key=` URL fragment, which browsers never send to the
-/// server). Audio frames are encrypted inside the Wasm kernel before packetization and
-/// decrypted inside the receiver's kernel, so the relay/multicast path only ever sees
-/// ciphertext â€” the server cannot read or forge audio even though it forwards every packet.
-///
-/// Nonce discipline: ChaCha20-Poly1305 requires a unique 96-bit nonce per (key, message).
-/// We derive the nonce as `[0u8;4] || counter_le64`, where `counter` is a strictly
-/// monotonic per-sender frame counter. Reusing a nonce under the same key is catastrophic
-/// for this cipher, so the encryptor owns the counter and never repeats it; the decryptor
-/// rejects any counter it has already seen or passed (replay / reorder protection).
-#[cfg(feature = "e2ee")]
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
-};
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-#[cfg(feature = "e2ee")]
-pub struct AudioCrypto {
-    cipher: ChaCha20Poly1305,
-    /// Next nonce counter to use when encrypting (monotonic, never reused).
-    enc_counter: u64,
-    /// Highest counter accepted when decrypting.
-    last_seen_counter: u64,
-    /// 64-bit sliding window bitmap for out-of-order UDP packets.
-    replay_bitmap: u64,
-}
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-#[cfg(feature = "e2ee")]
-impl AudioCrypto {
-    /// Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
-    /// (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
-    /// return `Option`.)
-    pub fn from_key(key_bytes: &[u8]) -> Option<AudioCrypto> {
-        if key_bytes.len() != 32 {
-            return None;
-        }
-        let key = Key::try_from(key_bytes).ok()?;
-        Some(AudioCrypto {
-            cipher: ChaCha20Poly1305::new(&key),
-            enc_counter: 0,
-            last_seen_counter: 0,
-            replay_bitmap: 0,
-        })
-    }
-
-    #[inline]
-    fn nonce_from_counter(counter: u64) -> [u8; 12] {
-        let mut n = [0u8; 12];
-        n[4..12].copy_from_slice(&counter.to_le_bytes());
-        n
-    }
-
-    /// Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
-    /// The 8-byte counter prefix is authenticated as associated data so it cannot be
-    /// tampered with in transit. Returns None only on the (practically impossible) AEAD error.
-    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
-        let counter = self.enc_counter;
-        let nonce_bytes = Self::nonce_from_counter(counter);
-        let nonce = Nonce::from(nonce_bytes);
-        let aad = counter.to_le_bytes();
-        let ct = self
-            .cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: &aad })
-            .ok()?;
-        // Advance the counter only after a successful encrypt so a failure never burns a nonce.
-        self.enc_counter = self.enc_counter.wrapping_add(1);
-
-        let mut out = Vec::with_capacity(8 + ct.len());
-        out.extend_from_slice(&aad);
-        out.extend_from_slice(&ct);
-        Some(out)
-    }
-
-    /// Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
-    /// fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
-    pub fn decrypt_frame(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        if packet.len() < 8 {
-            return None;
-        }
-        let mut cbuf = [0u8; 8];
-        cbuf.copy_from_slice(&packet[0..8]);
-        let counter = u64::from_le_bytes(cbuf);
-
-        // Replay sliding window (64-bit)
-        if counter <= self.last_seen_counter {
-            let diff = self.last_seen_counter - counter;
-            if diff >= 64 {
-                return None; // Too old
-            }
-            if (self.replay_bitmap & (1 << diff)) != 0 {
-                return None; // Replay
-            }
-        }
-
-        let nonce_bytes = Self::nonce_from_counter(counter);
-        let nonce = Nonce::from(nonce_bytes);
-        let pt = self
-            .cipher
-            .decrypt(&nonce, Payload { msg: &packet[8..], aad: &cbuf })
-            .ok()?;
-
-        // Only advance the replay window after successful authentication.
-        if counter > self.last_seen_counter {
-            let diff = counter - self.last_seen_counter;
-            if diff >= 64 {
-                self.replay_bitmap = 1;
-            } else {
-                self.replay_bitmap = (self.replay_bitmap << diff) | 1;
-            }
-            self.last_seen_counter = counter;
-        } else {
-            let diff = self.last_seen_counter - counter;
-            self.replay_bitmap |= 1 << diff;
-        }
-        Some(pt)
-    }
-}
-
-// =============================================================================
-// OPT-3: Native WASM TPDF Dithering Engine
-// =============================================================================
-// These free functions run entirely inside the WebAssembly sandbox, eliminating
-// the expensive per-sample JavaScript Math.random() / nextLCG() loops.
+// `AudioCrypto` used to live here: a second, incompatible AEAD framing
+// (`counter_le64 || ChaCha20-Poly1305(whole frame)`, 96-bit nonce = `0u32 ||
+// counter`) with its own replay window. Nothing has used it since the receiver
+// moved to `hifi_core::packet` — no sender ever produced that framing, so a
+// receiver decoding it could only ever have decoded its own output. It is
+// deleted rather than kept because it was actively dangerous: `enc_counter`
+// restarts at 0 for every instance, so two sessions sharing a room key
+// encrypted different audio under the same (key, nonce) pair, which for
+// ChaCha20-Poly1305 leaks the XOR of both plaintexts and the ability to forge.
 //
-// Algorithm: Triangular Probability Density Function (TPDF) dithering is formed
-// by computing the DIFFERENCE of two uniform random values. This creates a
-// triangular distribution centered on zero, which decorrelates quantisation
-// noise and spreads it evenly across the full audible band. 2nd-order E-weighted
-// noise-shaping then pushes residual noise into the less-sensitive 4-8kHz range.
+// The one construction that ships is `hifi_core::packet`: XChaCha20-Poly1305
+// over the payload only, the 32-byte header as associated data, nonce =
+// `seq_le64 || key[0..16]`, and `DuplicateFilter` for replay. `FatKernel` calls
+// it directly, and `tests/wire_format_interop.test.mjs` holds it to the Rust
+// reference byte for byte.
+
+// =============================================================================
+// The WASM TPDF + noise-shaping dither engine used to live here, as free
+// functions `batch_dither_int16` / `batch_dither_int24` over a `NoiseShaper`.
+// It is gone, and the reason is worth keeping.
+//
+// Nothing called it. It also could not have worked if something had:
+//   * `NoiseShaper::new()` was constructed *inside* each call, so the error
+//     history the filter exists to accumulate was cleared on every 128-frame
+//     block — about 375 times a second.
+//   * `shaped()` fed the *dither* through the feedback filter and wrote the
+//     result into `e1`/`e2`, which `update_error()` then immediately overwrote
+//     with the quantisation error. The filter state was dead on arrival.
+//   * `update_error()` measured the error against the original input rather than
+//     across the quantiser, which is not the error an error-feedback loop can
+//     cancel.
+//   * Both entry points took raw JS pointers into `from_raw_parts` with no
+//     bounds check of any kind — a memory-corruption surface exposed on the
+//     `wasm_bindgen` boundary for a function with no caller.
+//
+// Dither belongs to the sender anyway, and the sender is `wasm-pcm-extractor`:
+// this crate is the *receive* kernel, which is handed integers and never makes
+// them. A correct persistent-state implementation now sits on
+// `ExtractorKernel::quantise`, where the shaper state lives on the long-lived
+// kernel and therefore survives between blocks.
 // =============================================================================
 
-/// Lightweight 64-bit Xorshift PRNG â€” much faster than LCG for WASM since it
-/// avoids the costly multiply-add on 32-bit platforms. Period: 2^64 âˆ’ 1.
-#[inline(always)]
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
-
-/// Return a TPDF noise value in the range (âˆ’1.0, +1.0).
-/// Formed as (U1 âˆ’ U2) where U1, U2 âˆˆ [0, 1).
-#[inline(always)]
-fn tpdf(state: &mut u64) -> f32 {
-    let u1 = (xorshift64(state) >> 11) as f32 * (1.0 / (1u64 << 53) as f32);
-    let u2 = (xorshift64(state) >> 11) as f32 * (1.0 / (1u64 << 53) as f32);
-    u1 - u2
-}
-
-/// State for 2nd-order E-weighted noise shaper (one per channel).
-struct NoiseShaper {
-    e1: f32,
-    e2: f32,
-}
-impl NoiseShaper {
-    const fn new() -> Self { Self { e1: 0.0, e2: 0.0 } }
-    /// Shaped dither = raw_dither âˆ’ feedback of past quantisation errors.
-    /// Coefficients approximate the E-weighting curve standardised in AES17.
-    #[inline(always)]
-    fn shaped(&mut self, raw: f32) -> f32 {
-        // 2nd-order IIR feedback: z = d âˆ’ 2Â·e1 + e2
-        let z = raw - 2.0 * self.e1 + self.e2;
-        self.e2 = self.e1;
-        self.e1 = z;
-        z
-    }
-    fn update_error(&mut self, quantised: f32, original: f32) {
-        self.e2 = self.e1;
-        self.e1 = quantised - original;
-    }
-}
-
-/// **OPT-3: Batch 24-bit TPDF + 2nd-order noise-shaped dithering**  
-/// Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
-/// writing interleaved 24-bit little-endian PCM into `dst` (u8).
-///
-/// Called from JavaScript AudioWorklet via WASM memory:
-/// ```js
-/// kernel.batch_dither_int24(frames, srcLPtr, srcRPtr, dstPtr, seed)
-/// ```
-///
-/// Returns the updated PRNG seed (u64 packed as two u32s via the i64 ABI).
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn batch_dither_int24(
-    frames: usize,
-    src_l_ptr: u32,
-    src_r_ptr: u32,
-    dst_ptr: u32,
-    seed_lo: u32,
-    seed_hi: u32,
-) -> u64 {
-    let mut state = ((seed_hi as u64) << 32) | (seed_lo as u64);
-    if state == 0 { state = 0xDEADBEEFCAFEBABE; }
-
-    let src_l = unsafe { core::slice::from_raw_parts(src_l_ptr as *const f32, frames) };
-    let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
-    let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 6) };
-
-    let scale = 8_388_607.0_f32; // 2^23 âˆ’ 1
-    let dither_scale = 1.0 / scale;
-
-    let mut ns_l = NoiseShaper::new();
-    let mut ns_r = NoiseShaper::new();
-
-    for i in 0..frames {
-        let dl = ns_l.shaped(tpdf(&mut state) * dither_scale);
-        let dr = ns_r.shaped(tpdf(&mut state) * dither_scale);
-
-        let sl = (src_l[i] + dl).clamp(-1.0, 1.0);
-        let sr = (src_r[i] + dr).clamp(-1.0, 1.0);
-
-        let il = (sl * scale) as i32;
-        let ir = (sr * scale) as i32;
-
-        ns_l.update_error(il as f32 / scale, src_l[i]);
-        ns_r.update_error(ir as f32 / scale, src_r[i]);
-
-        let base = i * 6;
-        // Left sample â€” 24-bit LE
-        dst[base]     = (il & 0xFF) as u8;
-        dst[base + 1] = ((il >> 8) & 0xFF) as u8;
-        dst[base + 2] = ((il >> 16) & 0xFF) as u8;
-        // Right sample â€” 24-bit LE
-        dst[base + 3] = (ir & 0xFF) as u8;
-        dst[base + 4] = ((ir >> 8) & 0xFF) as u8;
-        dst[base + 5] = ((ir >> 16) & 0xFF) as u8;
-    }
-
-    state
-}
-
-/// **OPT-3: Batch 16-bit TPDF + 2nd-order E-weighted noise-shaped dithering**  
-/// Processes `frames` stereo pairs from `src_l` / `src_r` (f32),
-/// writing interleaved signed 16-bit LE PCM into `dst` (u8).
-///
-/// Returns the updated PRNG seed.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn batch_dither_int16(
-    frames: usize,
-    src_l_ptr: u32,
-    src_r_ptr: u32,
-    dst_ptr: u32,
-    seed_lo: u32,
-    seed_hi: u32,
-) -> u64 {
-    let mut state = ((seed_hi as u64) << 32) | (seed_lo as u64);
-    if state == 0 { state = 0xCAFEBABE_DEADBEEF; }
-
-    let src_l = unsafe { core::slice::from_raw_parts(src_l_ptr as *const f32, frames) };
-    let src_r = unsafe { core::slice::from_raw_parts(src_r_ptr as *const f32, frames) };
-    let dst   = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u8, frames * 4) };
-
-    let scale = 32_767.0_f32; // 2^15 âˆ’ 1
-    let dither_scale = 1.0 / scale;
-
-    let mut ns_l = NoiseShaper::new();
-    let mut ns_r = NoiseShaper::new();
-
-    for i in 0..frames {
-        let dl = ns_l.shaped(tpdf(&mut state) * dither_scale);
-        let dr = ns_r.shaped(tpdf(&mut state) * dither_scale);
-
-        let sl = (src_l[i] + dl).clamp(-1.0, 1.0);
-        let sr = (src_r[i] + dr).clamp(-1.0, 1.0);
-
-        let il = (sl * scale) as i16;
-        let ir = (sr * scale) as i16;
-
-        ns_l.update_error(il as f32 / scale, src_l[i]);
-        ns_r.update_error(ir as f32 / scale, src_r[i]);
-
-        let base = i * 4;
-        let ul = il as u16;
-        let ur = ir as u16;
-        dst[base]     = (ul & 0xFF) as u8;
-        dst[base + 1] = ((ul >> 8) & 0xFF) as u8;
-        dst[base + 2] = (ur & 0xFF) as u8;
-        dst[base + 3] = ((ur >> 8) & 0xFF) as u8;
-    }
-
-    state
-}

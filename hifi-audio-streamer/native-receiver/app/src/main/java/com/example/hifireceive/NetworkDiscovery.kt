@@ -39,6 +39,23 @@ object NetworkDiscovery {
         }
 
         try {
+            // Tier -1: Direct RNDIS IP bypass from intent
+            if (manualFallbackIp.isNotBlank() && isServerPortOpen(manualFallbackIp, 500)) {
+                Log.i(TAG, "Fast-path connected to provided Intent IP: $manualFallbackIp")
+                return@withContext manualFallbackIp
+            }
+
+            // Tier 0: Check ADB USB Tunnels directly with generous timeout
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", 3000), 1000)
+                    Log.i(TAG, "Discovered broadcaster via ADB USB Tunnel!")
+                    return@withContext "127.0.0.1"
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "ADB USB Tunnel not detected")
+            }
+
             // Tier 1: Check saved last IP (invalidate if no longer reachable)
             val savedIp = getLastSavedIp(context)
             if (savedIp.isNotBlank() && !isLocalSelfIp(savedIp)) {
@@ -52,8 +69,10 @@ object NetworkDiscovery {
                 }
             }
 
-            // Tier 2: Check active default gateways from ConnectivityManager & Wifi
-            val gateways = getGatewayIps(context, wifiManager)
+            // Tier 2: gateway / peer candidates from the active link and, when no
+            // network is validated (local-only AP, PC hotspot, USB tether), from the
+            // interface addresses themselves.
+            val gateways = getGatewayIps(context)
             for (gw in gateways) {
                 if (!isLocalSelfIp(gw) && isServerPortOpen(gw, 150)) {
                     Log.i(TAG, "Discovered broadcaster at default gateway: $gw")
@@ -63,9 +82,15 @@ object NetworkDiscovery {
             }
 
             // Tier 3: Native UDP broadcast sniffing & mDNS
-            val nativeFound = withTimeoutOrNull(500) {
+            val nativeFound = withTimeoutOrNull(5500) {
                 val ip = audioEngine.discoverBroadcasterIp()
-                if (ip.isNotBlank() && !isLocalSelfIp(ip) && isServerPortOpen(ip, 150)) ip else null
+                if (ip == "127.0.0.1") {
+                    ip
+                } else if (ip.isNotBlank() && !isLocalSelfIp(ip) && isServerPortOpen(ip, 150)) {
+                    ip
+                } else {
+                    null
+                }
             }
             if (!nativeFound.isNullOrBlank()) {
                 Log.i(TAG, "Discovered broadcaster via UDP/mDNS: $nativeFound")
@@ -91,38 +116,88 @@ object NetworkDiscovery {
         }
     }
 
-    private fun getGatewayIps(context: Context, wifiManager: WifiManager?): List<String> {
+    private fun getGatewayIps(context: Context): List<String> {
         val gateways = mutableListOf<String>()
+
+        fun offer(ip: String?) {
+            if (ip.isNullOrBlank() || ip == "0.0.0.0") return
+            if (isLocalSelfIp(ip) || gateways.contains(ip)) return
+            gateways.add(ip)
+        }
+
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val activeNetwork = cm?.activeNetwork
             val linkProps = cm?.getLinkProperties(activeNetwork)
             if (linkProps != null) {
                 for (route in linkProps.routes) {
-                    val gw = route.gateway?.hostAddress
-                    if (!gw.isNullOrBlank() && gw != "0.0.0.0" && !isLocalSelfIp(gw) && !gateways.contains(gw)) {
-                        gateways.add(gw)
-                    }
+                    offer(route.gateway?.hostAddress)
                 }
             }
         } catch (_: Exception) {}
 
+        // Derived from the interfaces themselves rather than from `WifiManager`.
+        //
+        // This replaces a `wifiManager.dhcpInfo` block. That API is deprecated from
+        // API 31, where it returns partly fabricated values, and it only ever
+        // described the Wi-Fi link — it saw nothing of Ethernet or of the USB
+        // tethering this app supports. It was also redundant with the routes above
+        // whenever `activeNetwork` was non-null.
+        //
+        // The gap worth covering is the opposite one: `activeNetwork` is null when no
+        // network has been validated, which is the normal state on a local-only
+        // access point or a PC hotspot with no WAN — exactly where this receiver is
+        // used. Then `linkProps` is null, there are no routes, and before this block
+        // Tier 2 produced nothing at all. Interface addresses are still present, need
+        // no permission, and cover every transport.
         try {
-            val dhcp = wifiManager?.dhcpInfo
-            if (dhcp != null && dhcp.gateway != 0) {
-                val gw = String.format(
-                    "%d.%d.%d.%d",
-                    dhcp.gateway and 0xFF,
-                    (dhcp.gateway shr 8) and 0xFF,
-                    (dhcp.gateway shr 16) and 0xFF,
-                    (dhcp.gateway shr 24) and 0xFF
-                )
-                if (!gateways.contains(gw)) gateways.add(gw)
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (iface.isLoopback || !iface.isUp) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val addr = ifAddr.address
+                    if (addr !is java.net.Inet4Address) continue
+                    val prefix = ifAddr.networkPrefixLength.toInt()
+                    // A /31 or /32 has no room for a gateway convention, and anything
+                    // shorter than /16 would put the candidates far outside the LAN.
+                    if (prefix < 16 || prefix > 30) continue
+
+                    val self = ipv4ToInt(addr.address) ?: continue
+                    val mask = -1 shl (32 - prefix)
+                    val network = self and mask
+                    val broadcast = network or mask.inv()
+
+                    // The first host address: the near-universal gateway convention,
+                    // and on a /30 point-to-point link — how RNDIS tethering is
+                    // configured — one of only two hosts, so it is the peer exactly.
+                    offer(ipv4ToString(network + 1))
+                    // The other /30 host, when the phone itself holds the first.
+                    if (prefix == 30) offer(ipv4ToString(network + 2))
+                    // Second convention, seen on consumer routers.
+                    if (prefix <= 29) offer(ipv4ToString(broadcast - 1))
+                }
             }
         } catch (_: Exception) {}
 
         return gateways
     }
+
+    private fun ipv4ToInt(bytes: ByteArray): Int? {
+        if (bytes.size != 4) return null
+        return (bytes[0].toInt() and 0xFF shl 24) or
+            (bytes[1].toInt() and 0xFF shl 16) or
+            (bytes[2].toInt() and 0xFF shl 8) or
+            (bytes[3].toInt() and 0xFF)
+    }
+
+    private fun ipv4ToString(v: Int): String = String.format(
+        "%d.%d.%d.%d",
+        (v ushr 24) and 0xFF,
+        (v ushr 16) and 0xFF,
+        (v ushr 8) and 0xFF,
+        v and 0xFF
+    )
 
     private fun isServerPortOpen(ip: String, timeoutMs: Int): Boolean {
         if (ip.isBlank() || ip == "127.0.0.1" || isLocalSelfIp(ip)) return false
@@ -138,7 +213,14 @@ object NetworkDiscovery {
             val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return false
             for (iface in interfaces) {
                 for (addr in iface.inetAddresses) {
-                    if (addr.hostAddress == ip || addr.hostAddress?.startsWith(ip) == true) return true
+                    // Exact match only. This used to also accept
+                    // `addr.hostAddress.startsWith(ip)`, which makes the phone's own
+                    // `192.168.1.10` report the router's `192.168.1.1` as itself — so
+                    // the one Tier 2 candidate most likely to be right was silently
+                    // discarded on any network where the phone's address extends the
+                    // gateway's as a string. There is no case where a *prefix* of a
+                    // local address is also a local address.
+                    if (addr.hostAddress == ip) return true
                 }
             }
             false
@@ -147,37 +229,10 @@ object NetworkDiscovery {
         }
     }
 
-    private fun getAllLocalSubnetPrefixes(context: Context): List<String> {
-        val prefixes = mutableListOf<String>()
-        try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val linkProps = cm?.getLinkProperties(cm.activeNetwork)
-            linkProps?.linkAddresses?.forEach { linkAddr ->
-                val host = linkAddr.address?.hostAddress
-                if (host != null && host.contains(".") && !host.startsWith("127.")) {
-                    val prefix = host.substringBeforeLast(".") + "."
-                    if (!prefixes.contains(prefix)) prefixes.add(prefix)
-                }
-            }
-        } catch (_: Exception) {}
-
-        try {
-            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return prefixes
-            for (iface in interfaces) {
-                if (iface.isLoopback || !iface.isUp) continue
-                for (addr in iface.inetAddresses) {
-                    val host = addr.hostAddress ?: continue
-                    if (host.contains(".") && !host.startsWith("127.")) {
-                        val prefix = host.substringBeforeLast(".") + "."
-                        if (!prefixes.contains(prefix)) {
-                            prefixes.add(prefix)
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return prefixes
-    }
+    // `getAllLocalSubnetPrefixes` stood here. Its only caller was the Tier 4
+    // parallel subnet sweep, removed because 254 simultaneous connects exhausted
+    // the IO dispatcher; it also assumed a /24 by truncating at the last dot,
+    // which the prefix-length arithmetic in `getGatewayIps` now does properly.
 
     private fun isPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
         return try {

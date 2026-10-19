@@ -24,12 +24,29 @@ assert(mainRsContent.includes("cross-origin-embedder-policy"), "Rust server must
 assert(mainRsContent.includes("0xb8"), "Rust server must configure DSCP Expedited Forwarding (0xB8)");
 console.log('✔ [1/4] COOP/COEP Cross-Origin isolation & DSCP 0xB8 Voice QoS verified.');
 
-// 2. Verify Lock-Free SharedArrayBuffer Atomics IPC in pcm-extractor.js and pcm-player.js
-const extractorJs = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
+// 2. Verify the zero-copy IPC actually used by the shipped worklets.
+//
+// The capture-side assertion used to read src/audio-worklets/pcm-extractor.ts and
+// check for an INIT_SHARED_BUFFER + Atomics ring. That file is not the worklet the
+// broadcaster loads (src/main-broadcaster.ts imports src/audio/PCMExtractorWorklet.ts),
+// so the assertion described code that never ran. The shipped capture path transfers
+// each packet's ArrayBuffer out of the audio thread instead — which is zero copy
+// across the boundary, and is what the main thread now reads unconditionally.
+const extractorJs = fs.readFileSync(path.join(__dirname, '../src/audio/PCMExtractorWorklet.ts'), 'utf8');
 const playerJs = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
 
-// Capture side (extractor): lock-free SharedArrayBuffer + Atomics zero-copy ring.
-assert(extractorJs.includes("INIT_SHARED_BUFFER") && extractorJs.includes("Atomics.store"), "pcm-extractor.js must support INIT_SHARED_BUFFER & Atomics operations");
+assert(/postMessage\(packet\.buffer,\s*\[packet\.buffer\]\)/.test(extractorJs),
+    "PCMExtractorWorklet.ts must transfer the packet buffer (zero copy), not clone it");
+assert(/new Uint8Array\(wasmMemory\.buffer,\s*outPtr,\s*byteLen\)/.test(extractorJs),
+    "PCMExtractorWorklet.ts must read the packet straight out of Wasm linear memory");
+const broadcasterJs = fs.readFileSync(path.join(__dirname, '../src/main-broadcaster.ts'), 'utf8');
+// Comments are stripped first: the source deliberately *names* the removed ring in
+// a comment explaining why it is gone, and that explanation must not trip the guard.
+const broadcasterCode = broadcasterJs
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+assert(!/\_broadcasterRingBuffer/.test(broadcasterCode),
+    "the broadcaster must not gate packet delivery on a SharedArrayBuffer ring that has no producer");
 // Playback side (player): the SharedArrayBuffer playback ring was intentionally removed
 // (it had no producer and read out of bounds on the audio thread — see the note in
 // pcm-player.js process()). Real-time audio arrives via zero-copy transferable postMessage

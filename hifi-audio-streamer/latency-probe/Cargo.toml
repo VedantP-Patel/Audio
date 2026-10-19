@@ -1,0 +1,18 @@
+[package]
+name = "latency-probe"
+version = "9.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Offline latency measurement CLI: chirp generation, cross-correlation, and trace reporting"
+
+# Deliberately not in `default-members`: this is measurement tooling, and a
+# `cargo build` of the product should not pay for it. It is in `members`, so
+# `--workspace` still builds and tests it and it cannot rot.
+
+[dependencies]
+hifi-core = { path = "../hifi-core" }
+hound = "3.5.1"
+
+[lints]
+workspace = true

@@ -1,8 +1,8 @@
 use wasm_bindgen::prelude::*;
 
 mod engine;
-mod webrtc;
 mod signaling;
+mod webrtc;
 
 #[wasm_bindgen(start)]
 pub fn main() {

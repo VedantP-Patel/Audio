@@ -3,16 +3,25 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- C4/U3: still declared, because live captions use it, but no longer requested at
+         launch — see MainActivity.requestMicLauncher. A playback app that opens with a
+         microphone prompt is denied by a meaningful fraction of users and is a
+         store-review liability, for one optional feature most listeners never enable.
+         `FOREGROUND_SERVICE_MICROPHONE` is gone with the service type below. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- android:extractNativeLibs="false" used to be set on <application> below,
+         and AGP warned about it on every release build: the manifest attribute is
+         legacy, and the value that actually ships comes from
+         `packaging { jniLibs.useLegacyPackaging = false }` in app/build.gradle.kts.
+         Two sources of truth for one packaging flag, so the dead one is gone. -->
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -23,12 +32,19 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.HiFiReceive"
         android:hardwareAccelerated="true"
-        android:extractNativeLibs="true"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config">
         
-        <service 
-            android:name=".AudioService" 
-            android:foregroundServiceType="mediaPlayback|microphone" 
+        <!-- C4/U3: `mediaPlayback` only. This used to be `mediaPlayback|microphone`, which
+             was both unnecessary and an outright crash: nothing in this service touches the
+             microphone (live captions run `SpeechRecognizer` from the activity), and from
+             Android 14 a service declaring the `microphone` type must hold a granted
+             `RECORD_AUDIO` at `startForeground` time or the call throws
+             `SecurityException`. Since the mic is no longer requested at launch, the
+             common case became "permission not granted", so the playback service would
+             have died on start for the majority of users. -->
+        <service
+            android:name=".AudioService"
+            android:foregroundServiceType="mediaPlayback"
             android:exported="false">
         </service>
         <activity

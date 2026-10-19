@@ -2,7 +2,7 @@
   "build": {
     "beforeDevCommand": "",
     "beforeBuildCommand": "",
-    "frontendDist": "../public",
+    "frontendDist": "../dist",
     "devUrl": "http://localhost:3002"
   },
   "bundle": {
@@ -66,6 +66,7 @@
     },
     "security": {
       "csp": null
-    }
+    },
+    "withGlobalTauri": true
   }
 }

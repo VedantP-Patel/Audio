@@ -5,15 +5,47 @@ edition.workspace = true
 
 [dependencies]
 crossbeam-queue = "0.3.11"
+# For `CachePadded` only. Already in the tree as crossbeam-queue's own dependency.
+crossbeam-utils = { version = "0.8.22", default-features = false }
 chacha20poly1305 = "0.11.0"
+# CRYPTO-02: per-session key derivation in `packet::session_cipher`. Both are
+# `no_std` and pure Rust, so they build for wasm32 like the rest of this crate,
+# and both are already in the lock file via `hifi-streamer-desktop`'s ECDH path.
+hkdf = "0.13.0"
+sha2 = { version = "0.11.0", default-features = false }
 log = "0.4"
+rustfft = "6.2"
+rubato.workspace = true
+thiserror = "1.0"
+bytemuck = "1.19"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 opus = "0.3"
 symphonia = { version = "0.5.3", default-features = false, features = ["flac"] }
 libflac-rs = "0.143.1"
 flacenc = "0.5.1"
-rustfft = "6.2"
-rubato.workspace = true
+
+# `rt_priority` only. Both were previously duplicated into every consumer, and
+# `hifi-server` used `libc::` from a `#[cfg(target_os = "linux")]` block without
+# depending on it at all — so that crate had never once compiled for Linux.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 hound = "3.5.1"
 proptest = "1.11.0"
+# `tests/golden_vectors.rs` only: the shared wire fixture is JSON with hex packet
+# bodies, because it is also loaded by the node suites and by the WebAssembly
+# tests. Both crates are already in the lock file (via `tauri`/`socket2`'s trees),
+# so this adds nothing to the download.
+serde_json = "1.0"
+hex = "0.4"
 
+[lints]
+workspace = true

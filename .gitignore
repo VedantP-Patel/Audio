@@ -20,7 +20,13 @@ dist/
 # Environment / secrets
 .env
 .env.*
+provider_keys.json
+
+# Logs & Metrics
+*.log
+proxy_metrics.json
 
 # OS / editor
 .DS_Store
 Thumbs.db
+.cursor/

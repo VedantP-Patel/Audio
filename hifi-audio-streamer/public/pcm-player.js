@@ -89,15 +89,15 @@ var AsrcPllEngine = class {
 	* @returns {number}
 	*/
 	process_block(in_l, in_r, out_l, out_r) {
-		const ptr0 = passArrayF32ToWasm0(in_l, wasm.__wbindgen_export2);
+		const ptr0 = passArrayF32ToWasm0(in_l, wasm.__wbindgen_malloc);
 		const len0 = WASM_VECTOR_LEN;
-		const ptr1 = passArrayF32ToWasm0(in_r, wasm.__wbindgen_export2);
+		const ptr1 = passArrayF32ToWasm0(in_r, wasm.__wbindgen_malloc);
 		const len1 = WASM_VECTOR_LEN;
-		var ptr2 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var ptr2 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
 		var len2 = WASM_VECTOR_LEN;
-		var ptr3 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var ptr3 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
 		var len3 = WASM_VECTOR_LEN;
-		return wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, addHeapObject(out_l), ptr3, len3, addHeapObject(out_r)) >>> 0;
+		return wasm.asrcpllengine_process_block(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, out_l, ptr3, len3, out_r) >>> 0;
 	}
 	/**
 	* Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
@@ -128,87 +128,6 @@ var AsrcPllEngine = class {
 	}
 };
 if (Symbol.dispose) AsrcPllEngine.prototype[Symbol.dispose] = AsrcPllEngine.prototype.free;
-var AudioCrypto = class AudioCrypto {
-	static __wrap(ptr) {
-		const obj = Object.create(AudioCrypto.prototype);
-		obj.__wbg_ptr = ptr;
-		AudioCryptoFinalization.register(obj, obj.__wbg_ptr, obj);
-		return obj;
-	}
-	__destroy_into_raw() {
-		const ptr = this.__wbg_ptr;
-		this.__wbg_ptr = 0;
-		AudioCryptoFinalization.unregister(this);
-		return ptr;
-	}
-	free() {
-		const ptr = this.__destroy_into_raw();
-		wasm.__wbg_audiocrypto_free(ptr, 0);
-	}
-	/**
-	* Decrypt one frame produced by `encrypt_frame`. Returns None if the packet is too short,
-	* fails authentication (tampered/wrong key), or is a replay/out-of-order counter.
-	* @param {Uint8Array} packet
-	* @returns {Uint8Array | undefined}
-	*/
-	decrypt_frame(packet) {
-		try {
-			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-			const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_export2);
-			const len0 = WASM_VECTOR_LEN;
-			wasm.audiocrypto_decrypt_frame(retptr, this.__wbg_ptr, ptr0, len0);
-			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
-			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
-			let v2;
-			if (r0 !== 0) {
-				v2 = getArrayU8FromWasm0(r0, r1).slice();
-				wasm.__wbindgen_export3(r0, r1 * 1, 1);
-			}
-			return v2;
-		} finally {
-			wasm.__wbindgen_add_to_stack_pointer(16);
-		}
-	}
-	/**
-	* Encrypt one frame. Output layout: `counter_le64 (8 bytes) || ciphertext+tag`.
-	* The 8-byte counter prefix is authenticated as associated data so it cannot be
-	* tampered with in transit. Returns None only on the (practically impossible) AEAD error.
-	* @param {Uint8Array} plaintext
-	* @returns {Uint8Array | undefined}
-	*/
-	encrypt_frame(plaintext) {
-		try {
-			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-			const ptr0 = passArray8ToWasm0(plaintext, wasm.__wbindgen_export2);
-			const len0 = WASM_VECTOR_LEN;
-			wasm.audiocrypto_encrypt_frame(retptr, this.__wbg_ptr, ptr0, len0);
-			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
-			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
-			let v2;
-			if (r0 !== 0) {
-				v2 = getArrayU8FromWasm0(r0, r1).slice();
-				wasm.__wbindgen_export3(r0, r1 * 1, 1);
-			}
-			return v2;
-		} finally {
-			wasm.__wbindgen_add_to_stack_pointer(16);
-		}
-	}
-	/**
-	* Construct from a 32-byte (256-bit) room key. Returns None if the key is the wrong length.
-	* (A static builder rather than a `constructor`, because wasm-bindgen constructors cannot
-	* return `Option`.)
-	* @param {Uint8Array} key_bytes
-	* @returns {AudioCrypto | undefined}
-	*/
-	static from_key(key_bytes) {
-		const ptr0 = passArray8ToWasm0(key_bytes, wasm.__wbindgen_export2);
-		const len0 = WASM_VECTOR_LEN;
-		const ret = wasm.audiocrypto_from_key(ptr0, len0);
-		return ret === 0 ? void 0 : AudioCrypto.__wrap(ret);
-	}
-};
-if (Symbol.dispose) AudioCrypto.prototype[Symbol.dispose] = AudioCrypto.prototype.free;
 /**
 * Core DSP Kernel structure managing linear memory ring buffers and multi-mode interpolation engine.
 */
@@ -258,8 +177,34 @@ var DspKernel = class {
 	/**
 	* @returns {number}
 	*/
+	get_target_buffer_ms() {
+		return wasm.dspkernel_get_target_buffer_ms(this.__wbg_ptr);
+	}
+	/**
+	* The louder of the two channels, in dBTP.
+	*
+	* Kept as the max for callers that want one number for a headroom warning. It is
+	* **not** a per-channel reading, which is what [`Self::get_true_peak_l_db`] and
+	* [`Self::get_true_peak_r_db`] are for — the worklet used to report this same
+	* value as both `tpL` and `tpR`, so the right-channel meter was fiction on any
+	* asymmetric material. Both channels were already tracked separately; only the
+	* accessor was missing.
+	* @returns {number}
+	*/
 	get_true_peak_db() {
 		return wasm.dspkernel_get_true_peak_db(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_true_peak_l_db() {
+		return wasm.dspkernel_get_true_peak_l_db(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_true_peak_r_db() {
+		return wasm.dspkernel_get_true_peak_r_db(this.__wbg_ptr);
 	}
 	/**
 	* @returns {number}
@@ -281,10 +226,11 @@ var DspKernel = class {
 	* Applies true-peak limiter and advances write_idx in zero-GC Wasm linear memory.
 	* @param {number} frames
 	* @param {boolean} apply_limiter
+	* @param {boolean} apply_denoise
 	* @returns {number}
 	*/
-	process_batch_capture(frames, apply_limiter) {
-		return wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter);
+	process_batch_capture(frames, apply_limiter, apply_denoise) {
+		return wasm.dspkernel_process_batch_capture(this.__wbg_ptr, frames, apply_limiter, apply_denoise);
 	}
 	/**
 	* Batch process playback samples into out_l/out_r using Lagrange or polyphase sinc interpolation.
@@ -296,11 +242,11 @@ var DspKernel = class {
 	* @returns {number}
 	*/
 	process_batch_playback(out_l, out_r, frames, rate_ratio, use_sinc) {
-		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
 		var len0 = WASM_VECTOR_LEN;
-		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
 		var len1 = WASM_VECTOR_LEN;
-		return wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, addHeapObject(out_l), ptr1, len1, addHeapObject(out_r), frames, rate_ratio, use_sinc);
+		return wasm.dspkernel_process_batch_playback(this.__wbg_ptr, ptr0, len0, out_l, ptr1, len1, out_r, frames, rate_ratio, use_sinc);
 	}
 	/**
 	* Proportional-Integral (PI) Clock Drift Recovery Loop
@@ -314,22 +260,28 @@ var DspKernel = class {
 	* @returns {number}
 	*/
 	process_batch_playback_pll(out_l, out_r, frames, buffered_frames, target_headroom, base_rate_ratio, use_sinc) {
-		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_export2);
+		var ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
 		var len0 = WASM_VECTOR_LEN;
-		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_export2);
+		var ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
 		var len1 = WASM_VECTOR_LEN;
-		return wasm.dspkernel_process_batch_playback_pll(this.__wbg_ptr, ptr0, len0, addHeapObject(out_l), ptr1, len1, addHeapObject(out_r), frames, buffered_frames, target_headroom, base_rate_ratio, use_sinc);
+		return wasm.dspkernel_process_batch_playback_pll(this.__wbg_ptr, ptr0, len0, out_l, ptr1, len1, out_r, frames, buffered_frames, target_headroom, base_rate_ratio, use_sinc);
 	}
 	/**
-	* Pre-computes the 4x true-peak oversampler: a Hann-windowed sinc low-pass prototype
-	* (cutoff at the base-rate Nyquist) decomposed into `TP_PHASES` polyphase branches of
-	* `TP_TAPS` coefficients. Phase 0 reproduces the input sample; phases 1..3 reconstruct the
-	* three inter-sample points, so the true peak (ITU-R BS.1770-4) is max(|y|) over all phases.
 	* @param {number} l
 	* @param {number} r
 	*/
 	push_stereo(l, r) {
 		wasm.dspkernel_push_stereo(this.__wbg_ptr, l, r);
+	}
+	/**
+	* Pushes a batch of interleaved [L0, R0, L1, R1, ...] float samples into the ring buffer
+	* with a single pointer modulo update at the end.
+	* @param {Float32Array} interleaved
+	*/
+	push_stereo_interleaved_slice(interleaved) {
+		const ptr0 = passArrayF32ToWasm0(interleaved, wasm.__wbindgen_malloc);
+		const len0 = WASM_VECTOR_LEN;
+		wasm.dspkernel_push_stereo_interleaved_slice(this.__wbg_ptr, ptr0, len0);
 	}
 	/**
 	* Enable or disable the 4096-tap FIR room correction.
@@ -344,9 +296,9 @@ var DspKernel = class {
 	* @param {Float32Array} taps_r
 	*/
 	set_fir_taps(taps_l, taps_r) {
-		const ptr0 = passArrayF32ToWasm0(taps_l, wasm.__wbindgen_export2);
+		const ptr0 = passArrayF32ToWasm0(taps_l, wasm.__wbindgen_malloc);
 		const len0 = WASM_VECTOR_LEN;
-		const ptr1 = passArrayF32ToWasm0(taps_r, wasm.__wbindgen_export2);
+		const ptr1 = passArrayF32ToWasm0(taps_r, wasm.__wbindgen_malloc);
 		const len1 = WASM_VECTOR_LEN;
 		wasm.dspkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
 	}
@@ -357,100 +309,31 @@ var DspKernel = class {
 		wasm.dspkernel_set_read_idx(this.__wbg_ptr, idx);
 	}
 	/**
+	* @param {number} ms
+	*/
+	set_target_buffer_ms(ms) {
+		wasm.dspkernel_set_target_buffer_ms(this.__wbg_ptr, ms);
+	}
+	/**
 	* @param {number} idx
 	*/
 	set_write_idx(idx) {
 		wasm.dspkernel_set_write_idx(this.__wbg_ptr, idx);
 	}
 	/**
-	* @param {Uint8Array} primary
-	* @param {Uint8Array} parity
-	* @param {Uint8Array} out
 	* @returns {number}
 	*/
-	xor_recover_batch(primary, parity, out) {
-		const ptr0 = passArray8ToWasm0(primary, wasm.__wbindgen_export2);
-		const len0 = WASM_VECTOR_LEN;
-		const ptr1 = passArray8ToWasm0(parity, wasm.__wbindgen_export2);
-		const len1 = WASM_VECTOR_LEN;
-		var ptr2 = passArray8ToWasm0(out, wasm.__wbindgen_export2);
-		var len2 = WASM_VECTOR_LEN;
-		return wasm.dspkernel_xor_recover_batch(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, addHeapObject(out)) >>> 0;
+	get target_buffer_ms() {
+		return wasm.__wbg_get_dspkernel_target_buffer_ms(this.__wbg_ptr);
+	}
+	/**
+	* @param {number} arg0
+	*/
+	set target_buffer_ms(arg0) {
+		wasm.__wbg_set_dspkernel_target_buffer_ms(this.__wbg_ptr, arg0);
 	}
 };
 if (Symbol.dispose) DspKernel.prototype[Symbol.dispose] = DspKernel.prototype.free;
-/**
-* Background Worker Orchestrator structure managing offscreen worker state and ring pointers.
-*/
-var DspWorkerOrchestrator = class {
-	__destroy_into_raw() {
-		const ptr = this.__wbg_ptr;
-		this.__wbg_ptr = 0;
-		DspWorkerOrchestratorFinalization.unregister(this);
-		return ptr;
-	}
-	free() {
-		const ptr = this.__destroy_into_raw();
-		wasm.__wbg_dspworkerorchestrator_free(ptr, 0);
-	}
-	/**
-	* Get count of packets recovered via SIMD XOR parity inside the offscreen worker.
-	* @returns {bigint}
-	*/
-	get_fec_recovered_count() {
-		const ret = wasm.dspworkerorchestrator_get_fec_recovered_count(this.__wbg_ptr);
-		return BigInt.asUintN(64, ret);
-	}
-	/**
-	* Get total count of packets processed by the offscreen worker.
-	* @returns {bigint}
-	*/
-	get_processed_count() {
-		const ret = wasm.dspworkerorchestrator_get_processed_count(this.__wbg_ptr);
-		return BigInt.asUintN(64, ret);
-	}
-	/**
-	* @param {number} audio_ring_cap
-	*/
-	constructor(audio_ring_cap) {
-		const ret = wasm.dspworkerorchestrator_new(audio_ring_cap);
-		this.__wbg_ptr = ret;
-		DspWorkerOrchestratorFinalization.register(this, this.__wbg_ptr, this);
-		return this;
-	}
-	/**
-	* Set 6-band room acoustic calibration biquad coefficients for background processing.
-	* @param {boolean} enabled
-	* @param {Float32Array} coeffs
-	*/
-	set_room_correction(enabled, coeffs) {
-		const ptr0 = passArrayF32ToWasm0(coeffs, wasm.__wbindgen_export2);
-		const len0 = WASM_VECTOR_LEN;
-		wasm.dspworkerorchestrator_set_room_correction(this.__wbg_ptr, enabled, ptr0, len0);
-	}
-	/**
-	* Decode raw datagram packet, apply background biquad room correction if active,
-	* and push decoded float stereo samples into the target `alignas(64)` SPSC SharedArrayBuffer.
-	* Returns number of stereo samples pushed.
-	*
-	* `ring_header_ptr` points to the 64-byte aligned header of the SharedArrayBuffer:
-	*   offset 0: write_head (u32)
-	*   offset 16: read_tail (u32)
-	*   offset 32: capacity (u32)
-	*   offset 64: payload start (Float32Array interleaving L/R or byte payload)
-	* @param {Uint8Array} packet_data
-	* @param {number} ring_header_ptr
-	* @param {number} ring_payload_ptr
-	* @param {number} ring_payload_cap_samples
-	* @returns {number}
-	*/
-	worker_decode_and_push(packet_data, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) {
-		const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_export2);
-		const len0 = WASM_VECTOR_LEN;
-		return wasm.dspworkerorchestrator_worker_decode_and_push(this.__wbg_ptr, ptr0, len0, ring_header_ptr, ring_payload_ptr, ring_payload_cap_samples) >>> 0;
-	}
-};
-if (Symbol.dispose) DspWorkerOrchestrator.prototype[Symbol.dispose] = DspWorkerOrchestrator.prototype.free;
 /**
 * ITU-R BS.1770-4 / EBU R128 Loudness & Phase Correlation Metering Kernel.
 */
@@ -515,38 +398,23 @@ var EcdhKeypair = class {
 	* @returns {Uint8Array}
 	*/
 	derive_shared_secret(peer_pub_bytes) {
-		try {
-			const ptr = this.__destroy_into_raw();
-			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-			const ptr0 = passArray8ToWasm0(peer_pub_bytes, wasm.__wbindgen_export2);
-			const len0 = WASM_VECTOR_LEN;
-			wasm.ecdhkeypair_derive_shared_secret(retptr, ptr, ptr0, len0);
-			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
-			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
-			var r2 = getDataViewMemory0().getInt32(retptr + 8, true);
-			if (getDataViewMemory0().getInt32(retptr + 12, true)) throw takeObject(r2);
-			var v2 = getArrayU8FromWasm0(r0, r1).slice();
-			wasm.__wbindgen_export3(r0, r1 * 1, 1);
-			return v2;
-		} finally {
-			wasm.__wbindgen_add_to_stack_pointer(16);
-		}
+		const ptr = this.__destroy_into_raw();
+		const ptr0 = passArray8ToWasm0(peer_pub_bytes, wasm.__wbindgen_malloc);
+		const len0 = WASM_VECTOR_LEN;
+		const ret = wasm.ecdhkeypair_derive_shared_secret(ptr, ptr0, len0);
+		if (ret[3]) throw takeFromExternrefTable0(ret[2]);
+		var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+		wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+		return v2;
 	}
 	/**
 	* @returns {Uint8Array}
 	*/
 	get_public_key() {
-		try {
-			const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-			wasm.ecdhkeypair_get_public_key(retptr, this.__wbg_ptr);
-			var r0 = getDataViewMemory0().getInt32(retptr + 0, true);
-			var r1 = getDataViewMemory0().getInt32(retptr + 4, true);
-			var v1 = getArrayU8FromWasm0(r0, r1).slice();
-			wasm.__wbindgen_export3(r0, r1 * 1, 1);
-			return v1;
-		} finally {
-			wasm.__wbindgen_add_to_stack_pointer(16);
-		}
+		const ret = wasm.ecdhkeypair_get_public_key(this.__wbg_ptr);
+		var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+		wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+		return v1;
 	}
 	constructor() {
 		const ret = wasm.ecdhkeypair_new();
@@ -571,12 +439,40 @@ var FatKernel = class {
 		wasm.__wbg_fatkernel_free(ptr, 0);
 	}
 	/**
+	* Forget the installed key; subsequent packets are parsed as cleartext.
+	*/
+	clear_crypto_key() {
+		wasm.fatkernel_clear_crypto_key(this.__wbg_ptr);
+	}
+	/**
 	* Returns the number of samples currently available in the ring buffer for playback.
 	* This is the primary metric used by the AudioWorklet PLL to measure buffer health.
 	* @returns {number}
 	*/
 	get_buffered_samples() {
 		return wasm.fatkernel_get_buffered_samples(this.__wbg_ptr);
+	}
+	/**
+	* Frames of concealed audio produced since construction. Distinct from
+	* [`Self::get_underruns`], which counts outages rather than their length — a
+	* receiver with one long stall and one with a hundred short ones look identical
+	* in the underrun count and nothing alike here.
+	* @returns {number}
+	*/
+	get_concealed_frames() {
+		return wasm.fatkernel_get_concealed_frames(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_dropped_packets() {
+		return wasm.fatkernel_get_dropped_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_out_of_order_packets() {
+		return wasm.fatkernel_get_out_of_order_packets(this.__wbg_ptr) >>> 0;
 	}
 	/**
 	* @returns {number}
@@ -597,13 +493,38 @@ var FatKernel = class {
 		return wasm.fatkernel_get_read_idx(this.__wbg_ptr);
 	}
 	/**
+	* Packets that authenticated but had a sequence number already seen — a
+	* duplicate from FEC or multipath, or a deliberate replay.
+	* @returns {number}
+	*/
+	get_replayed_packets() {
+		return wasm.fatkernel_get_replayed_packets(this.__wbg_ptr) >>> 0;
+	}
+	/**
+	* @returns {number}
+	*/
+	get_target_buffer_ms() {
+		return wasm.fatkernel_get_target_buffer_ms(this.__wbg_ptr);
+	}
+	/**
 	* @returns {number}
 	*/
 	get_true_peak_db() {
 		return wasm.fatkernel_get_true_peak_db(this.__wbg_ptr);
 	}
 	/**
-	* Returns the total number of audio underruns (buffer starvation events).
+	* @returns {number}
+	*/
+	get_true_peak_l_db() {
+		return wasm.fatkernel_get_true_peak_l_db(this.__wbg_ptr);
+	}
+	/**
+	* @returns {number}
+	*/
+	get_true_peak_r_db() {
+		return wasm.fatkernel_get_true_peak_r_db(this.__wbg_ptr);
+	}
+	/**
 	* @returns {number}
 	*/
 	get_underruns() {
@@ -623,7 +544,7 @@ var FatKernel = class {
 	* @param {Uint8Array} packet_data
 	*/
 	push_packet(packet_data) {
-		const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_export2);
+		const ptr0 = passArray8ToWasm0(packet_data, wasm.__wbindgen_malloc);
 		const len0 = WASM_VECTOR_LEN;
 		wasm.fatkernel_push_packet(this.__wbg_ptr, ptr0, len0);
 	}
@@ -640,11 +561,20 @@ var FatKernel = class {
 		return wasm.fatkernel_read_audio_block(this.__wbg_ptr, frames, smoothed_count, target_count, ratio, is_studio);
 	}
 	/**
+	* Install the 32-byte room key, hex-encoded. Returns `false` if the string
+	* is not exactly 64 hex characters — the previous version walked the input
+	* in pairs and *skipped* anything that failed to parse, so a typo'd or
+	* truncated key produced a short key and a silent authentication failure on
+	* every packet instead of an error the caller could see.
+	*
+	* CRYPTO-02: what is stored is the room key, not an AEAD key. The key that
+	* actually opens a packet is derived from it and the sender's SSRC when the
+	* packet arrives — see `hifi_core::packet::session_cipher`.
 	* @param {string} hex_key
 	* @returns {boolean}
 	*/
 	set_crypto_key(hex_key) {
-		const ptr0 = passStringToWasm0(hex_key, wasm.__wbindgen_export2, wasm.__wbindgen_export4);
+		const ptr0 = passStringToWasm0(hex_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
 		const len0 = WASM_VECTOR_LEN;
 		return wasm.fatkernel_set_crypto_key(this.__wbg_ptr, ptr0, len0) !== 0;
 	}
@@ -659,9 +589,9 @@ var FatKernel = class {
 	* @param {Float32Array} r
 	*/
 	set_fir_taps(l, r) {
-		const ptr0 = passArrayF32ToWasm0(l, wasm.__wbindgen_export2);
+		const ptr0 = passArrayF32ToWasm0(l, wasm.__wbindgen_malloc);
 		const len0 = WASM_VECTOR_LEN;
-		const ptr1 = passArrayF32ToWasm0(r, wasm.__wbindgen_export2);
+		const ptr1 = passArrayF32ToWasm0(r, wasm.__wbindgen_malloc);
 		const len1 = WASM_VECTOR_LEN;
 		wasm.fatkernel_set_fir_taps(this.__wbg_ptr, ptr0, len0, ptr1, len1);
 	}
@@ -670,6 +600,20 @@ var FatKernel = class {
 	*/
 	set_read_idx(idx) {
 		wasm.fatkernel_set_read_idx(this.__wbg_ptr, idx);
+	}
+	/**
+	* Tell the kernel the rate its output is being consumed at. Used for the
+	* concealment hold/fade schedule only; it does **not** resample.
+	* @param {number} rate
+	*/
+	set_sample_rate(rate) {
+		wasm.fatkernel_set_sample_rate(this.__wbg_ptr, rate);
+	}
+	/**
+	* @param {number} ms
+	*/
+	set_target_buffer_ms(ms) {
+		wasm.fatkernel_set_target_buffer_ms(this.__wbg_ptr, ms);
 	}
 	/**
 	* @returns {number}
@@ -692,8 +636,8 @@ var FatKernel = class {
 	/**
 	* @returns {number}
 	*/
-	get recovered_packets() {
-		return wasm.__wbg_get_fatkernel_recovered_packets(this.__wbg_ptr) >>> 0;
+	get replayed_packets() {
+		return wasm.__wbg_get_fatkernel_replayed_packets(this.__wbg_ptr) >>> 0;
 	}
 	/**
 	* @returns {number}
@@ -722,8 +666,8 @@ var FatKernel = class {
 	/**
 	* @param {number} arg0
 	*/
-	set recovered_packets(arg0) {
-		wasm.__wbg_set_fatkernel_recovered_packets(this.__wbg_ptr, arg0);
+	set replayed_packets(arg0) {
+		wasm.__wbg_set_fatkernel_replayed_packets(this.__wbg_ptr, arg0);
 	}
 	/**
 	* @param {number} arg0
@@ -991,110 +935,107 @@ function __wbg_get_imports() {
 		__proto__: null,
 		"./dsp-kernel_bg.js": {
 			__proto__: null,
-			__wbg___wbindgen_copy_to_typed_array_4db0cbe2cc60dbee: function(arg0, arg1, arg2) {
-				new Uint8Array(getObject(arg2).buffer, getObject(arg2).byteOffset, getObject(arg2).byteLength).set(getArrayU8FromWasm0(arg0, arg1));
+			__wbg___wbindgen_copy_to_typed_array_c7f28e53671b41e8: function(arg0, arg1, arg2) {
+				new Uint8Array(arg2.buffer, arg2.byteOffset, arg2.byteLength).set(getArrayU8FromWasm0(arg0, arg1));
 			},
-			__wbg___wbindgen_is_function_1ff95bcc5517c252: function(arg0) {
-				return typeof getObject(arg0) === "function";
+			__wbg___wbindgen_is_function_5e4570eb24ffa122: function(arg0) {
+				return typeof arg0 === "function";
 			},
-			__wbg___wbindgen_is_object_a27215656b807791: function(arg0) {
-				const val = getObject(arg0);
+			__wbg___wbindgen_is_object_a2790eb24c211ea0: function(arg0) {
+				const val = arg0;
 				return typeof val === "object" && val !== null;
 			},
-			__wbg___wbindgen_is_string_ea5e6cc2e4141dfe: function(arg0) {
-				return typeof getObject(arg0) === "string";
+			__wbg___wbindgen_is_string_e6f02f0ea5f20a32: function(arg0) {
+				return typeof arg0 === "string";
 			},
-			__wbg___wbindgen_is_undefined_c05833b95a3cf397: function(arg0) {
-				return getObject(arg0) === void 0;
+			__wbg___wbindgen_is_undefined_6cff064c44e0d823: function(arg0) {
+				return arg0 === void 0;
 			},
-			__wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
+			__wbg___wbindgen_throw_bb96b2010945f0bc: function(arg0, arg1) {
 				throw new Error(getStringFromWasm0(arg0, arg1));
 			},
-			__wbg_call_a6e5c5dce5018821: function() {
+			__wbg_call_35dba3c747ad7521: function() {
 				return handleError(function(arg0, arg1, arg2) {
-					return addHeapObject(getObject(arg0).call(getObject(arg1), getObject(arg2)));
+					return arg0.call(arg1, arg2);
 				}, arguments);
 			},
 			__wbg_crypto_38df2bab126b63dc: function(arg0) {
-				const ret = getObject(arg0).crypto;
-				return addHeapObject(ret);
+				return arg0.crypto;
 			},
-			__wbg_getRandomValues_c44a50d8cfdaebeb: function() {
-				return handleError(function(arg0, arg1) {
-					getObject(arg0).getRandomValues(getObject(arg1));
-				}, arguments);
-			},
-			__wbg_getRandomValues_cc7f052a444bb2ce: function() {
+			__wbg_getRandomValues_436a51d0629d84e1: function() {
 				return handleError(function(arg0, arg1) {
 					globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
 				}, arguments);
 			},
-			__wbg_length_1f0964f4a5e2c6d8: function(arg0) {
-				return getObject(arg0).length;
+			__wbg_getRandomValues_c44a50d8cfdaebeb: function() {
+				return handleError(function(arg0, arg1) {
+					arg0.getRandomValues(arg1);
+				}, arguments);
+			},
+			__wbg_length_36bd29c6848c2144: function(arg0) {
+				return arg0.length;
 			},
 			__wbg_msCrypto_bd5a034af96bcba6: function(arg0) {
-				const ret = getObject(arg0).msCrypto;
-				return addHeapObject(ret);
+				return arg0.msCrypto;
 			},
-			__wbg_new_with_length_e6785c33c8e4cce8: function(arg0) {
-				return addHeapObject(new Uint8Array(arg0 >>> 0));
+			__wbg_new_with_length_3ffc1c56427c525c: function(arg0) {
+				return new Uint8Array(arg0 >>> 0);
 			},
 			__wbg_node_84ea875411254db1: function(arg0) {
-				const ret = getObject(arg0).node;
-				return addHeapObject(ret);
+				return arg0.node;
 			},
 			__wbg_process_44c7a14e11e9f69e: function(arg0) {
-				const ret = getObject(arg0).process;
-				return addHeapObject(ret);
+				return arg0.process;
 			},
-			__wbg_prototypesetcall_4770620bbe4688a0: function(arg0, arg1, arg2) {
-				Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), getObject(arg2));
+			__wbg_prototypesetcall_de8e0d9553586985: function(arg0, arg1, arg2) {
+				Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
 			},
 			__wbg_randomFillSync_6c25eac9869eb53c: function() {
 				return handleError(function(arg0, arg1) {
-					getObject(arg0).randomFillSync(takeObject(arg1));
+					arg0.randomFillSync(arg1);
 				}, arguments);
 			},
 			__wbg_require_b4edbdcf3e2a1ef0: function() {
 				return handleError(function() {
-					const ret = module.require;
-					return addHeapObject(ret);
+					return module.require;
 				}, arguments);
 			},
-			__wbg_static_accessor_GLOBAL_4ef717fb391d88b7: function() {
-				const ret = typeof global === "undefined" ? null : global;
-				return isLikeNone(ret) ? 0 : addHeapObject(ret);
-			},
-			__wbg_static_accessor_GLOBAL_THIS_8d1badc68b5a74f4: function() {
+			__wbg_static_accessor_GLOBAL_THIS_466428f93b4eaa76: function() {
 				const ret = typeof globalThis === "undefined" ? null : globalThis;
-				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+				return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 			},
-			__wbg_static_accessor_SELF_146583524fe1469b: function() {
+			__wbg_static_accessor_GLOBAL_c7aea38d4de089bc: function() {
+				const ret = typeof global === "undefined" ? null : global;
+				return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
+			},
+			__wbg_static_accessor_SELF_42d4fae05e59267a: function() {
 				const ret = typeof self === "undefined" ? null : self;
-				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+				return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 			},
-			__wbg_static_accessor_WINDOW_f2829a2234d7819e: function() {
+			__wbg_static_accessor_WINDOW_e0db14a0eba6a812: function() {
 				const ret = typeof window === "undefined" ? null : window;
-				return isLikeNone(ret) ? 0 : addHeapObject(ret);
+				return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 			},
-			__wbg_subarray_3ed232c8a6baee09: function(arg0, arg1, arg2) {
-				return addHeapObject(getObject(arg0).subarray(arg1 >>> 0, arg2 >>> 0));
+			__wbg_subarray_a4cc58201c7359fd: function(arg0, arg1, arg2) {
+				return arg0.subarray(arg1 >>> 0, arg2 >>> 0);
 			},
 			__wbg_versions_276b2795b1c6a219: function(arg0) {
-				const ret = getObject(arg0).versions;
-				return addHeapObject(ret);
+				return arg0.versions;
 			},
 			__wbindgen_cast_0000000000000001: function(arg0, arg1) {
-				return addHeapObject(getArrayU8FromWasm0(arg0, arg1));
+				return getArrayU8FromWasm0(arg0, arg1);
 			},
 			__wbindgen_cast_0000000000000002: function(arg0, arg1) {
-				return addHeapObject(getStringFromWasm0(arg0, arg1));
+				return getStringFromWasm0(arg0, arg1);
 			},
-			__wbindgen_object_clone_ref: function(arg0) {
-				return addHeapObject(getObject(arg0));
-			},
-			__wbindgen_object_drop_ref: function(arg0) {
-				takeObject(arg0);
+			__wbindgen_init_externref_table: function() {
+				const table = wasm.__wbindgen_externrefs;
+				const offset = table.grow(4);
+				table.set(0, void 0);
+				table.set(offset + 0, void 0);
+				table.set(offset + 1, null);
+				table.set(offset + 2, true);
+				table.set(offset + 3, false);
 			}
 		}
 	};
@@ -1103,18 +1044,10 @@ var AsrcPllEngineFinalization = typeof FinalizationRegistry === "undefined" ? {
 	register: () => {},
 	unregister: () => {}
 } : new FinalizationRegistry((ptr) => wasm.__wbg_asrcpllengine_free(ptr, 1));
-var AudioCryptoFinalization = typeof FinalizationRegistry === "undefined" ? {
-	register: () => {},
-	unregister: () => {}
-} : new FinalizationRegistry((ptr) => wasm.__wbg_audiocrypto_free(ptr, 1));
 var DspKernelFinalization = typeof FinalizationRegistry === "undefined" ? {
 	register: () => {},
 	unregister: () => {}
 } : new FinalizationRegistry((ptr) => wasm.__wbg_dspkernel_free(ptr, 1));
-var DspWorkerOrchestratorFinalization = typeof FinalizationRegistry === "undefined" ? {
-	register: () => {},
-	unregister: () => {}
-} : new FinalizationRegistry((ptr) => wasm.__wbg_dspworkerorchestrator_free(ptr, 1));
 var EbuR128LoudnessMeterFinalization = typeof FinalizationRegistry === "undefined" ? {
 	register: () => {},
 	unregister: () => {}
@@ -1147,26 +1080,14 @@ var WasmPacketPoolFinalization = typeof FinalizationRegistry === "undefined" ? {
 	register: () => {},
 	unregister: () => {}
 } : new FinalizationRegistry((ptr) => wasm.__wbg_wasmpacketpool_free(ptr, 1));
-function addHeapObject(obj) {
-	if (heap_next === heap.length) heap.push(heap.length + 1);
-	const idx = heap_next;
-	heap_next = heap[idx];
-	heap[idx] = obj;
+function addToExternrefTable0(obj) {
+	const idx = wasm.__externref_table_alloc();
+	wasm.__wbindgen_externrefs.set(idx, obj);
 	return idx;
-}
-function dropObject(idx) {
-	if (idx < 1028) return;
-	heap[idx] = heap_next;
-	heap_next = idx;
 }
 function getArrayU8FromWasm0(ptr, len) {
 	ptr = ptr >>> 0;
 	return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
-}
-var cachedDataViewMemory0 = null;
-function getDataViewMemory0() {
-	if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || cachedDataViewMemory0.buffer.detached === void 0 && cachedDataViewMemory0.buffer !== wasm.memory.buffer) cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
-	return cachedDataViewMemory0;
 }
 var cachedFloat32ArrayMemory0 = null;
 function getFloat32ArrayMemory0() {
@@ -1181,19 +1102,14 @@ function getUint8ArrayMemory0() {
 	if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
 	return cachedUint8ArrayMemory0;
 }
-function getObject(idx) {
-	return heap[idx];
-}
 function handleError(f, args) {
 	try {
 		return f.apply(this, args);
 	} catch (e) {
-		wasm.__wbindgen_export(addHeapObject(e));
+		const idx = addToExternrefTable0(e);
+		wasm.__wbindgen_exn_store(idx);
 	}
 }
-var heap = new Array(1024).fill(void 0);
-heap.push(void 0, null, true, false);
-var heap_next = heap.length;
 function isLikeNone(x) {
 	return x === void 0 || x === null;
 }
@@ -1237,10 +1153,10 @@ function passStringToWasm0(arg, malloc, realloc) {
 	WASM_VECTOR_LEN = offset;
 	return ptr;
 }
-function takeObject(idx) {
-	const ret = getObject(idx);
-	dropObject(idx);
-	return ret;
+function takeFromExternrefTable0(idx) {
+	const value = wasm.__wbindgen_externrefs.get(idx);
+	wasm.__externref_table_dealloc(idx);
+	return value;
 }
 var cachedTextDecoder = new TextDecoder("utf-8", {
 	ignoreBOM: true,
@@ -1274,9 +1190,9 @@ var WASM_VECTOR_LEN = 0;
 var wasm;
 function __wbg_finalize_init(instance, module) {
 	wasm = instance.exports;
-	cachedDataViewMemory0 = null;
 	cachedFloat32ArrayMemory0 = null;
 	cachedUint8ArrayMemory0 = null;
+	wasm.__wbindgen_start();
 	return wasm;
 }
 function initSync(module) {
@@ -1289,157 +1205,200 @@ function initSync(module) {
 }
 //#endregion
 //#region src/workers/path_coordinator.ts
-/**
-* path_coordinator.js — Network QoS Coordinator & Dynamic Bitrate/Codec Shaping Engine
-*
-* Monitors real-time transport telemetry (packet loss rate, inter-arrival jitter, RTT,
-* and multi-path deduplication rates) across WebTransport QUIC, WebRTC DataChannels, and TCP pipes.
-* Dynamically signals `qos-adaptation` events to adjust FEC density (0%, 1:2, 1:1),
-* codec selection (32-bit Float -> 24-bit PCM -> Hybrid Opus/PCM), and Kalman DLL target buffer
-* depth automatically without dropping audio frames or tearing down connections.
-*/
 var PathCoordinator = class {
+	sampleRate;
+	lastLossRate;
+	lastJitterMs;
+	lastRttMs;
+	pqs;
+	hasReading;
 	constructor(options = {}) {
-		this.onQosAdaptation = options.onQosAdaptation || (() => {});
 		this.sampleRate = options.sampleRate || 48e3;
-		this.currentTier = 1;
-		this.fecDensity = "0%";
 		this.lastLossRate = 0;
 		this.lastJitterMs = 0;
 		this.lastRttMs = 0;
-		this.lastSeqSeen = 0;
-		this.packetsReceived = 0;
-		this.packetsDropped = 0;
-		this.evaluationIntervalMs = options.intervalMs || 1e3;
 		this.pqs = 1;
-		this._intervalId = null;
+		this.hasReading = false;
 	}
-	start() {
-		if (this._intervalId) return;
-		this._intervalId = setInterval(() => this.evaluateMetrics(), this.evaluationIntervalMs);
-	}
-	stop() {
-		if (this._intervalId) {
-			clearInterval(this._intervalId);
-			this._intervalId = null;
-		}
+	resetSequence() {
+		this.lastJitterMs = 0;
+		this.lastLossRate = 0;
 	}
 	/**
-	* Feed per-packet sequence telemetry from transport listener (`receiver.html`).
-	* @param {number} seq - Sequence number of arriving datagram packet.
-	* @param {number} arrivalDeltaMs - Inter-arrival delta in milliseconds.
-	*/
-	recordPacketArrival(seq, arrivalDeltaMs = 2.67) {
-		this.packetsReceived++;
-		if (this.lastSeqSeen !== 0 && seq > this.lastSeqSeen + 1) {
-			const gap = seq - this.lastSeqSeen - 1 >>> 0;
-			if (gap < 100) this.packetsDropped += gap;
-		}
-		this.lastSeqSeen = seq;
-		const expectedDelta = 128 / this.sampleRate * 1e3;
-		const instantaneousJitter = Math.abs(arrivalDeltaMs - expectedDelta);
-		this.lastJitterMs = .9 * this.lastJitterMs + .1 * instantaneousJitter;
-	}
-	/**
-	* Feed RTT telemetry from STUN/ICE heartbeat or WebTransport QUIC statistics.
-	* @param {number} rttMs - Round-trip time in milliseconds.
+	* Feed RTT telemetry from the page's clock-offset message.
+	* @param rttMs - Round-trip time in milliseconds.
 	*/
 	recordRtt(rttMs) {
 		this.lastRttMs = .8 * this.lastRttMs + .2 * rttMs;
 	}
 	/**
-	* Periodic evaluation loop deciding whether to upgrade or downgrade QoS tier.
+	* Feed the buffer-depth spread the worklet already computes, as a jitter proxy.
+	* @param spreadMs - Peak-to-peak buffer occupancy over the observation window.
 	*/
-	evaluateMetrics() {
-		const total = this.packetsReceived + this.packetsDropped;
-		if (total === 0) return;
-		if (this.packetsReceived === 0) {
-			this.packetsReceived = 0;
-			this.packetsDropped = 0;
-			return;
-		}
-		const lossRatePercent = this.packetsDropped / total * 100;
+	recordJitter(spreadMs) {
+		if (!Number.isFinite(spreadMs) || spreadMs < 0) return;
+		this.lastJitterMs = .9 * this.lastJitterMs + .1 * spreadMs;
+	}
+	/**
+	* Evaluate one epoch from the decoder's own counters.
+	*
+	* @param received - packets decoded since the previous call.
+	* @param lost - packets missing since the previous call.
+	* @returns the updated summary, or `null` if the epoch was empty — an epoch
+	*   with no packets at all is a stream that has not started or has stopped,
+	*   and scoring it would report 100% loss for a link that is merely idle.
+	*/
+	recordEpoch(received, lost) {
+		const total = received + lost;
+		if (total === 0 || received === 0) return null;
+		const lossRatePercent = lost / total * 100;
 		this.lastLossRate = lossRatePercent;
-		this.packetsReceived = 0;
-		this.packetsDropped = 0;
 		if (lossRatePercent === 0 && this.lastJitterMs <= 2 && this.lastRttMs <= 50) this.pqs = Math.min(1, this.pqs + .02);
 		else {
 			const penalty = lossRatePercent * .2 + this.lastJitterMs * .01 + (this.lastRttMs > 100 ? .05 : 0);
 			this.pqs = Math.max(0, this.pqs - penalty);
 		}
 		if (lossRatePercent > 5 || this.lastJitterMs > 20) this.pqs = Math.min(this.pqs, .2);
-		let newTier = this.currentTier;
-		let reason = "";
-		if (this.currentTier === 1) {
-			if (this.pqs < .4) {
-				newTier = 3;
-				reason = "PQS collapsed (<0.4)";
-			} else if (this.pqs < .7) {
-				newTier = 2;
-				reason = "PQS degraded (<0.7)";
-			}
-		} else if (this.currentTier === 2) {
-			if (this.pqs < .4) {
-				newTier = 3;
-				reason = "PQS degraded (<0.4)";
-			} else if (this.pqs > .95) {
-				newTier = 1;
-				reason = "PQS stabilized (>0.95)";
-			}
-		} else if (this.currentTier === 3) {
-			if (this.pqs > .95) {
-				newTier = 1;
-				reason = "PQS fully recovered (>0.95)";
-			} else if (this.pqs > .7) {
-				newTier = 2;
-				reason = "PQS improved (>0.7)";
-			}
-		}
-		let newFec = this.fecDensity;
-		let newFormatTag = 1;
-		if (newTier === 1) {
-			newFec = "0%";
-			newFormatTag = 1;
-		} else if (newTier === 2) {
-			newFec = "1:2";
-			newFormatTag = 4;
-		} else if (newTier === 3) {
-			newFec = "1:1";
-			newFormatTag = 5;
-		}
-		if (newTier !== this.currentTier || newFec !== this.fecDensity) {
-			const oldTier = this.currentTier;
-			this.currentTier = newTier;
-			this.fecDensity = newFec;
-			const adaptationPayload = {
-				type: "qos-adaptation",
-				oldTier,
-				newTier,
-				formatTag: newFormatTag,
-				fecDensity: newFec,
-				lossRatePercent: Number(lossRatePercent.toFixed(2)),
-				jitterMs: Number(this.lastJitterMs.toFixed(2)),
-				rttMs: Number(this.lastRttMs.toFixed(2)),
-				reason
-			};
-			this.onQosAdaptation(adaptationPayload);
-			if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("qos-adaptation", { detail: adaptationPayload }));
-		}
+		this.hasReading = true;
+		return this.getSummary();
 	}
 	getSummary() {
 		return {
-			tier: this.currentTier,
-			fecDensity: this.fecDensity,
+			pqs: Number(this.pqs.toFixed(2)),
 			lossRatePercent: Number(this.lastLossRate.toFixed(2)),
 			jitterMs: Number(this.lastJitterMs.toFixed(2)),
-			rttMs: Number(this.lastRttMs.toFixed(2)),
-			pqs: Number(this.pqs.toFixed(2))
+			rttMs: Number(this.lastRttMs.toFixed(2))
 		};
+	}
+};
+//#endregion
+//#region src/audio-worklets/drain-budget.ts
+/**
+* RT-08: the per-quantum decode allowance for the playback worklet's packet ring.
+*
+* `pcm-player`'s `drainIPC()` runs inside `process()`, which has 2.67 ms of wall
+* clock for 128 frames at 48 kHz. Every packet it takes off the ring costs an
+* AEAD open, a header parse, an anti-replay check, a jitter-buffer insert and a
+* PCM or Opus decode. The loop used to run until the ring was empty, so the work
+* one render quantum had to do was whatever the producer happened to have queued.
+*
+* The producer is the *main thread* (`_playerRingBuffer.push()` in
+* `main-receiver.ts`), which makes that quantity a function of main-thread
+* scheduling rather than of the network: one long task elsewhere on the page — a
+* layout, a GC, a framework render — and every packet that arrived behind it is
+* pushed in a single macrotask. The next quantum inherits all of them, overruns
+* its deadline, and the output underruns. The arrival of *more* audio is what
+* produces the click.
+*
+* This bounds that. Leftovers wait for the next quantum, 2.67 ms later, which is
+* well inside the jitter buffer's target headroom (30 ms by default, 1 ms in the
+* `audiophile` profile — see `TARGET_HEADROOM`).
+*
+* It cannot throttle the stream. Credit accrues by at least `floor` every quantum
+* — 8 packets per 2.67 ms, about 3,000 a second, against the ~840 a second the
+* sender emits at its highest packet rate (UDP PCM at 48 kHz) and ~200 for Opus.
+* Sustained arrival above the floor is a stream this machine cannot decode at all.
+*
+* The decode still belongs off the render thread. Moving it is a larger change,
+* because the jitter buffer, PLC, DSP and ASRC live in the same Wasm kernel as
+* the decoder and splitting them needs a second, decoded-PCM ring. This bounds
+* the damage until then, and reports it: see `rateEwma`, `backlogBytes` and
+* `flushes` in the worklet's telemetry message.
+*/
+var DrainBudget = class {
+	/** Packets always permitted, however little credit has accrued. */
+	floor;
+	/** Accrued allowance, in packets. */
+	credit = 0;
+	/** Arrivals per quantum, smoothed. The ceiling is derived from this. */
+	rateEwma = 0;
+	/** Times a backlog past half the ring forced an unbounded pass. */
+	flushes = 0;
+	/** Bytes left on the ring after the last pass. Zero in a healthy stream. */
+	backlogBytes = 0;
+	flushing = false;
+	constructor(floor = 8) {
+		this.floor = floor;
+	}
+	/**
+	* The number of packets this quantum may decode.
+	*
+	* Returns `Infinity` once the backlog passes half the ring: at that point the
+	* producer is about to overwrite packets this side has not decoded yet, and a
+	* lost packet costs more than a late quantum. Reaching it means the stream was
+	* already interrupted, and the work is bounded by the ring's capacity anyway.
+	*/
+	begin(backlogBytes, ringCapacity) {
+		this.backlogBytes = backlogBytes;
+		if (backlogBytes * 2 >= ringCapacity) {
+			this.flushing = true;
+			this.flushes++;
+			return Infinity;
+		}
+		this.flushing = false;
+		const ceiling = Math.max(this.floor * 2, this.rateEwma * 8);
+		this.credit = Math.min(this.credit + this.floor + this.rateEwma, ceiling);
+		return Math.max(this.floor, this.credit);
+	}
+	/**
+	* Record what the quantum actually did. `backlogBytes` is what remains on the
+	* ring afterwards.
+	*
+	* A flush is a recovery pass, not a measurement, so it neither earns credit
+	* nor keeps it — and it does not feed `rateEwma` either. Draining a thousand
+	* packets in one pass is not evidence that a thousand a quantum are arriving,
+	* and letting it count as such would raise `ceiling` by an order of magnitude
+	* for the next ~100 quanta: the bound would come off exactly when the render
+	* thread has just demonstrated it cannot keep up.
+	*/
+	end(drained, backlogBytes) {
+		if (this.flushing) this.credit = 0;
+		else {
+			this.credit = Math.max(0, this.credit - drained);
+			this.rateEwma = this.rateEwma * .99 + drained * .01;
+		}
+		this.backlogBytes = backlogBytes;
 	}
 };
 //#endregion
 //#region src/audio-worklets/pcm-player.ts
 var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
+	sampleRateVal;
+	scale;
+	BUFFER_SIZE;
+	useWasm;
+	fatKernel;
+	dspMemory;
+	outViewL;
+	outViewR;
+	sharedBuffer;
+	sharedPointers;
+	sharedPayload;
+	idxWriteHead;
+	idxReadTail;
+	pathCoordinator;
+	profile;
+	TARGET_HEADROOM;
+	smoothedCount;
+	framesSinceReport;
+	framesSinceJitterUpdate;
+	lastDroppedPackets;
+	lastOutOfOrder;
+	baseHeadroom;
+	profileHeadroom;
+	jitterStats;
+	outputGain;
+	clockOffsetMs;
+	roomSyncOffsetMs;
+	hasPerfClock;
+	execMsEwma;
+	appliedPpm;
+	lastReportReceived;
+	lastReportDropped;
+	_prefixScratch;
+	_prefixView;
+	_destScratch;
+	_drain;
 	constructor() {
 		super();
 		this.sampleRateVal = typeof sampleRate !== "undefined" ? sampleRate : 48e3;
@@ -1460,9 +1419,24 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 		this.TARGET_HEADROOM = 1440 * this.scale;
 		this.smoothedCount = this.TARGET_HEADROOM;
 		this.framesSinceReport = 0;
+		this.framesSinceJitterUpdate = 0;
+		this.lastDroppedPackets = 0;
+		this.lastOutOfOrder = 0;
+		this.baseHeadroom = this.TARGET_HEADROOM;
+		this.profileHeadroom = this.TARGET_HEADROOM;
+		this.jitterStats = null;
+		this.outputGain = 1;
+		this.clockOffsetMs = 0;
+		this.roomSyncOffsetMs = 0;
+		this.hasPerfClock = typeof performance !== "undefined" && typeof performance.now === "function";
+		this.execMsEwma = 0;
+		this.appliedPpm = 0;
+		this.lastReportReceived = 0;
+		this.lastReportDropped = 0;
 		this._prefixScratch = /* @__PURE__ */ new Uint8Array(4);
 		this._prefixView = new DataView(this._prefixScratch.buffer);
 		this._destScratch = /* @__PURE__ */ new Uint8Array(4096);
+		this._drain = new DrainBudget(8);
 		this.port.onmessage = this.handleMessage.bind(this);
 	}
 	refreshViews(force = false) {
@@ -1479,26 +1453,30 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 	handleMessage(e) {
 		const data = e.data;
 		if (!data) return;
-		if (data.type === "init-dsp-kernel") {
-			if (data.wasmBytes) try {
+		if (data.type === "init-dsp-kernel" || data.command === "init-dsp-kernel") {
+			if (data.wasmBytes || data.command === "init-dsp-kernel") try {
 				const wasmModule = initSync(data.wasmBytes);
 				this.dspMemory = wasmModule.memory;
 				this.fatKernel = new FatKernel(this.BUFFER_SIZE);
 				this.useWasm = true;
 				this.refreshViews(true);
+				this.fatKernel.set_sample_rate(this.sampleRateVal);
 				if (data.cryptoKey) this.fatKernel.set_crypto_key(data.cryptoKey);
 				if (data.firEnabled !== void 0) this.fatKernel.set_fir_enabled(data.firEnabled);
 			} catch (e) {
 				console.error("WASM FatKernel init failed:", e);
 				this.useWasm = false;
 			}
-		} else if (data.type === "sab-handoff") {
+		} else if (data.type === "set-e2ee-key" || data.command === "set-e2ee-key") {
+			if (data.key) this.fatKernel?.set_crypto_key(data.key);
+		} else if (data.type === "sab-handoff" || data.type === "INIT_SHARED_BUFFER") {
 			this.sharedBuffer = data.sharedBuffer;
 			this.sharedPointers = new Uint32Array(this.sharedBuffer, 0, 64);
 			this.sharedPayload = new Uint8Array(this.sharedBuffer, 256);
-		} else if (data.type === "set-profile") {
+		} else if (data.type === "set-profile" || data.command === "set-profile") {
 			this.profile = data.profile;
 			const rates = {
+				"audiophile": 128,
 				"studio": 240,
 				"low_latency": 960,
 				"standard": 2400,
@@ -1506,17 +1484,40 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 				"auto": 1440
 			};
 			this.TARGET_HEADROOM = (rates[this.profile] || 2400) * this.scale;
+			const askedMs = Number(data.targetMs);
+			if (Number.isFinite(askedMs) && askedMs > 0) {
+				const RENDER_QUANTUM = 128;
+				const asked = Math.round(askedMs / 1e3 * sampleRate);
+				this.TARGET_HEADROOM = Math.max(RENDER_QUANTUM, asked);
+			}
+			this.baseHeadroom = this.TARGET_HEADROOM;
+			this.profileHeadroom = this.TARGET_HEADROOM;
 			if (this.useWasm && this.fatKernel && data.key) this.fatKernel.set_crypto_key(data.key);
-		} else if (data.type === "room-correction" || data.type === "fir-correction") {
+		} else if (data.type === "reset" || data.command === "reset") {
+			this.smoothedCount = this.TARGET_HEADROOM;
+			this.jitterStats = null;
+			this.framesSinceJitterUpdate = 0;
+			this.pathCoordinator.resetSequence();
+		} else if (data.type === "reset-sequence" || data.command === "reset-sequence") this.pathCoordinator.resetSequence();
+		else if (data.type === "room-correction" || data.type === "fir-correction") {
 			if (this.useWasm && this.fatKernel) {
 				this.fatKernel.set_fir_enabled(data.enabled || data.firEnabled);
 				if (data.tapsL && data.tapsR) this.fatKernel.set_fir_taps(data.tapsL, data.tapsR);
 			}
-		} else if (data.type === "ab") {
-			if (this.useWasm && this.fatKernel && data.ab) {
-				const u8 = new Uint8Array(data.ab);
+		} else if (data.type === "ab" || data.command === "ab" || data.buffer) {
+			const packet = data.ab || data.buffer;
+			if (this.useWasm && this.fatKernel && packet) {
+				const u8 = new Uint8Array(packet);
 				this.fatKernel.push_packet(u8);
 			}
+		} else if (data.type === "set-room-sync-offset" || data.command === "set-room-sync-offset") this.roomSyncOffsetMs = Number(data.offsetMs) || 0;
+		else if (data.type === "set-clock-offset" || data.command === "set-clock-offset") {
+			this.clockOffsetMs = Number(data.offsetMs) || 0;
+			const rtt = Number(data.rttMs);
+			if (Number.isFinite(rtt) && rtt > 0) this.pathCoordinator.recordRtt(rtt);
+		} else if (data.type === "set-gain" || data.command === "set-gain") {
+			const g = Number(data.gain);
+			this.outputGain = Number.isFinite(g) ? Math.max(0, Math.min(4, g)) : 1;
 		}
 	}
 	drainIPC() {
@@ -1526,7 +1527,10 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 		const ringCapacity = this.sharedPayload.length;
 		const prefix = this._prefixScratch;
 		const prefixView = this._prefixView;
+		const allowance = this._drain.begin(writeHead - readTail >>> 0, ringCapacity);
+		let drained = 0;
 		while (writeHead - readTail >>> 0 >= 4) {
+			if (drained >= allowance) break;
 			const prefixOffset = readTail % ringCapacity;
 			if (prefixOffset + 4 <= ringCapacity) prefix.set(this.sharedPayload.subarray(prefixOffset, prefixOffset + 4));
 			else {
@@ -1554,9 +1558,11 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 			readTail += len + 4;
 			Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
 			this.fatKernel.push_packet(dest);
+			drained++;
 		}
+		this._drain.end(drained, writeHead - readTail >>> 0);
 	}
-	process(inputs, outputs, parameters) {
+	process(_inputs, outputs, _parameters) {
 		const output = outputs[0];
 		if (!output || !output[0]) return true;
 		this.drainIPC();
@@ -1567,29 +1573,106 @@ var HighFidelityPCMPlayer = class extends AudioWorkletProcessor {
 		const outR = hasStereoOutput ? output[1] : output[0];
 		if (this.useWasm && this.fatKernel && this.outViewL && this.outViewR) {
 			const buffered = this.fatKernel.get_buffered_samples();
-			this.smoothedCount = .988 * this.smoothedCount + .012 * buffered;
+			if (!this.jitterStats) this.jitterStats = {
+				history: /* @__PURE__ */ new Float32Array(300),
+				idx: 0,
+				count: 0
+			};
+			this.jitterStats.history[this.jitterStats.idx] = buffered;
+			this.jitterStats.idx = (this.jitterStats.idx + 1) % 300;
+			if (this.jitterStats.count < 300) this.jitterStats.count++;
+			const dropped = this.fatKernel.get_dropped_packets();
+			const outOfOrder = this.fatKernel.get_out_of_order_packets();
+			const lossEvents = dropped - this.lastDroppedPackets + (outOfOrder - this.lastOutOfOrder);
+			this.lastDroppedPackets = dropped;
+			this.lastOutOfOrder = outOfOrder;
+			const defaultHeadroom = this.profileHeadroom || 1440 * this.scale;
+			if (lossEvents > 0) this.baseHeadroom = Math.min(this.baseHeadroom + 480 * this.scale * lossEvents, 7200 * this.scale);
+			else {
+				const excess = this.baseHeadroom - defaultHeadroom;
+				if (excess > 0) {
+					const relative = excess * (128 / this.sampleRateVal / 2);
+					this.baseHeadroom = Math.max(defaultHeadroom, this.baseHeadroom - Math.max(relative, 1 * this.scale));
+				}
+			}
+			this.framesSinceJitterUpdate++;
+			if (this.framesSinceJitterUpdate >= 60 && this.jitterStats.count > 50) {
+				this.framesSinceJitterUpdate = 0;
+				let jMin = this.jitterStats.history[0];
+				let jMax = this.jitterStats.history[0];
+				for (let i = 1; i < this.jitterStats.count; i++) {
+					const val = this.jitterStats.history[i];
+					if (val < jMin) jMin = val;
+					if (val > jMax) jMax = val;
+				}
+				const jitterVariance = jMax - jMin;
+				this.pathCoordinator.recordJitter(jitterVariance * 1e3 / this.sampleRateVal);
+				const maxTarget = Math.min(this.baseHeadroom * 2, 7200 * this.scale);
+				let dynamicTarget = this.baseHeadroom + jitterVariance * 1.25;
+				dynamicTarget = Math.max(this.baseHeadroom, Math.min(dynamicTarget, maxTarget));
+				this.TARGET_HEADROOM = this.TARGET_HEADROOM * .95 + dynamicTarget * .05;
+			}
+			let alpha = this.profile === "audiophile" || this.profile === "studio" || this.profile === "low_latency" ? .05 : .012;
+			this.smoothedCount = (1 - alpha) * this.smoothedCount + alpha * buffered;
 			let ratio = 1;
-			const isStudio = this.profile === "studio";
-			this.fatKernel.read_audio_block(frameCount, this.smoothedCount, this.TARGET_HEADROOM, ratio, isStudio);
-			outL.set(this.outViewL.subarray(0, frameCount));
-			if (hasStereoOutput) outR.set(this.outViewR.subarray(0, frameCount));
+			const isStudio = this.profile === "studio" || this.profile === "audiophile";
+			const t0 = this.hasPerfClock ? performance.now() : 0;
+			const appliedRatio = this.fatKernel.read_audio_block(frameCount, this.smoothedCount, this.TARGET_HEADROOM, ratio, isStudio);
+			if (this.hasPerfClock) this.execMsEwma = this.execMsEwma * .95 + (performance.now() - t0) * .05;
+			if (Number.isFinite(appliedRatio) && appliedRatio > 0) this.appliedPpm = (appliedRatio - 1) * 1e6;
+			const gain = this.outputGain;
+			if (gain === 1) if (hasStereoOutput) for (let i = 0; i < frameCount; i++) {
+				outL[i] = this.outViewL[i];
+				outR[i] = this.outViewR[i];
+			}
+			else for (let i = 0; i < frameCount; i++) outL[i] = this.outViewL[i];
+			else if (hasStereoOutput) for (let i = 0; i < frameCount; i++) {
+				outL[i] = this.outViewL[i] * gain;
+				outR[i] = this.outViewR[i] * gain;
+			}
+			else for (let i = 0; i < frameCount; i++) outL[i] = this.outViewL[i] * gain;
 			this.framesSinceReport += frameCount;
 			if (this.framesSinceReport >= this.sampleRateVal * .5) {
 				this.framesSinceReport = 0;
+				const frameMs = 1e3 / this.sampleRateVal;
+				const rxTotal = this.fatKernel.received_packets;
+				const dropTotal = this.fatKernel.dropped_packets;
+				const qos = this.pathCoordinator.recordEpoch(Math.max(0, rxTotal - this.lastReportReceived), Math.max(0, dropTotal - this.lastReportDropped));
+				this.lastReportReceived = rxTotal;
+				this.lastReportDropped = dropTotal;
 				this.port.postMessage({
 					type: "telemetry",
-					bufferCount: buffered,
-					readIdxFloat: this.fatKernel.get_read_idx(),
-					readStep: 1,
-					smoothedCount: this.smoothedCount,
-					underrunCount: this.fatKernel.get_underruns(),
-					realignCount: 0,
-					tpL: this.fatKernel.get_true_peak_db(),
-					tpR: this.fatKernel.get_true_peak_db(),
-					dropped: this.fatKernel.dropped_packets,
-					recovered: this.fatKernel.recovered_packets,
-					ooo: this.fatKernel.out_of_order_packets,
-					received: this.fatKernel.received_packets
+					bufferMs: +(buffered * frameMs).toFixed(1),
+					targetMs: +(this.TARGET_HEADROOM * frameMs).toFixed(1),
+					smoothedMs: +(this.smoothedCount * frameMs).toFixed(1),
+					driftPpm: Math.round(this.appliedPpm),
+					profile: this.profile,
+					sampleRate: this.sampleRateVal,
+					underruns: this.fatKernel.get_underruns(),
+					droppedPackets: this.fatKernel.dropped_packets,
+					concealedFrames: this.fatKernel.get_concealed_frames(),
+					replayedPackets: this.fatKernel.replayed_packets,
+					outOfOrderPackets: this.fatKernel.out_of_order_packets,
+					receivedPackets: this.fatKernel.received_packets,
+					truePeakDb: +this.fatKernel.get_true_peak_db().toFixed(1),
+					tpL: +this.fatKernel.get_true_peak_l_db().toFixed(1),
+					tpR: +this.fatKernel.get_true_peak_r_db().toFixed(1),
+					drainRate: +this._drain.rateEwma.toFixed(2),
+					drainBacklogBytes: this._drain.backlogBytes,
+					drainFlushes: this._drain.flushes,
+					outputGain: this.outputGain,
+					clockOffsetMs: this.clockOffsetMs,
+					roomSyncOffsetMs: this.roomSyncOffsetMs,
+					...this.hasPerfClock ? {
+						executionMs: +this.execMsEwma.toFixed(2),
+						loadPercentage: Math.round(this.execMsEwma / (frameCount * frameMs) * 100)
+					} : {},
+					...qos ? {
+						pqs: qos.pqs,
+						linkLossPercent: qos.lossRatePercent,
+						linkJitterMs: qos.jitterMs,
+						linkRttMs: qos.rttMs
+					} : {}
 				});
 			}
 		} else {

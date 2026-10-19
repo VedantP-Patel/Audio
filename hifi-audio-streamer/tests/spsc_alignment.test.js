@@ -19,16 +19,25 @@ console.log('── Running v5.0.0 Cache-Aligned Lock-Free SPSC Ring Protocol Ve
 
 // Test 1: Verify 64-byte L1 cache-line pointer separation in worklet source files
 console.log('Test 1: Check worklet processor files for 256-byte cache-aligned header computation');
-const extractorContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
 const playerContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
 
+// This used to assert the same layout in src/audio-worklets/pcm-extractor.ts. That
+// file is not the worklet the broadcaster loads (see the import in
+// src/main-broadcaster.ts), so the assertion passed while describing code that
+// never ran. The shipped capture path posts transferred ArrayBuffers and has no
+// SharedArrayBuffer producer at all; only the playback side keeps a consumer.
 assert.ok(
-    extractorContent.includes('headerInt32Count === 64 ? 16 : 1') &&
-    extractorContent.includes('headerInt32Count === 64 ? 32 : 2'),
-    'pcm-extractor.js must compute cache-aligned L1 pointer indices (16 = 64 bytes away)'
+    /this\.idxWriteHead\s*=\s*0/.test(playerContent) &&
+    /this\.idxReadTail\s*=\s*16/.test(playerContent),
+    'pcm-player.ts must keep writeHead and readTail 16 Int32 slots (64 bytes) apart'
+);
+assert.ok(
+    /new Uint32Array\(this\.sharedBuffer,\s*0,\s*64\)/.test(playerContent) &&
+    /new Uint8Array\(this\.sharedBuffer,\s*256\)/.test(playerContent),
+    'pcm-player.ts must map a 256-byte cache-aligned header before the payload ring'
 );
 
-console.log('✔ Worklet processors correctly implement cache-aligned pointer indices (indices 0, 16, 32, 48).\n');
+console.log('✔ Playback-side ring keeps producer/consumer pointers on separate cache lines (0, 16).\n');
 
 // Test 2: Verify byte separation in SharedArrayBuffer Atomics layout
 console.log('Test 2: Verify exact 64-byte L1 cache-line separation in SharedArrayBuffer layout');

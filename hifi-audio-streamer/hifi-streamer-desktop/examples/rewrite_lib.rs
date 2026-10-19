@@ -73,7 +73,7 @@ fn toggle_hud_mode"#;
                     device.name().unwrap_or_default(),
                     default_config.sample_rate().0,
                     default_config.channels());"#;
-                    
+
     let flexaudio_init = r#"                let source_kind = if source_type == "process" && source_pid.is_some() {
                     flexaudio::SourceKind::ProcessLoopback
                 } else if source_type == "mic" {
@@ -100,14 +100,16 @@ fn toggle_hud_mode"#;
                 let sample_rate = 48000;
                 let channels = 2;
                 log::info!("OPT-4: flexaudio opened - {:?} @ {} Hz, {} ch", source_type, sample_rate, channels);"#;
-    
+
     let content = content.replace(cpal_init, flexaudio_init);
     let content = content.replace("let sample_rate = default_config.sample_rate().0;\n                let channels    = default_config.channels() as usize;", "let sample_rate = 48000;\n                let channels    = 2;");
 
     // 4. Replace Stream Build Loop
-    let build_start = content.find("let stream = device.build_input_stream(").unwrap();
+    let build_start = content
+        .find("let stream = device.build_input_stream(")
+        .unwrap();
     let play_end = content.find("stream.play().unwrap();").unwrap() + 23;
-    
+
     let flexaudio_loop = r#"                audio_stream.start().expect("Failed to start flexaudio stream");
 
                 std::thread::spawn(move || {

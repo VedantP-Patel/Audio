@@ -2,10 +2,26 @@
 CMAKE_POLICY_VERSION_MINIMUM="3.5"
 
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128", "-C", "opt-level=3"]
+# No `target-feature=+simd128` here on purpose. `scripts/build-wasm.js` produces a
+# scalar baseline bundle plus +simd128 and +simd128,+relaxed-simd variants, and a
+# blanket +simd128 in this file silently made the "baseline" bundle a SIMD module
+# too — so a browser without SIMD support failed to validate the very module it
+# was meant to fall back to. Feature selection now lives entirely in the build
+# script (and note that setting RUSTFLAGS *replaces* these flags rather than
+# appending to them, so the script passes the link arg itself).
+rustflags = ["-C", "opt-level=3", "-C", "link-arg=--initial-memory=33554432"]
 
+# Only CPU/feature selection belongs here. `opt-level` used to be set alongside
+# it, which applied full optimisation to *every* profile — including `dev` and
+# `test`, on top of `[profile.dev] debug = 2`. The result was that
+# `cargo test -p hifi-streamer-desktop` died with `rustc-LLVM ERROR: out of
+# memory` on a 16 GB machine: opt-level=3 + target-cpu=native + full debuginfo
+# over a ~2000-line lib with the Tauri/`windows` dependency tree is more than
+# LLVM can hold. Release builds are unaffected — `[profile.release]` in the
+# workspace manifest already implies opt-level=3, and that is where a level
+# belongs so `--profile` can override it.
 [target.'cfg(all(target_arch = "x86_64", not(target_os = "android")))']
-rustflags = ["-C", "target-cpu=native", "-C", "opt-level=3"]
+rustflags = ["-C", "target-cpu=native"]
 
 [target.'cfg(target_arch = "aarch64")']
-rustflags = ["-C", "target-feature=+neon", "-C", "opt-level=3"]
+rustflags = ["-C", "target-feature=+neon"]

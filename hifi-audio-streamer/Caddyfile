@@ -1,3 +1,12 @@
+# Development-only reverse proxy.
+#
+# `scripts/launch.js` and `start-hifi-v2.ps1` start Caddy in front of the Vite
+# dev server (:5173) and the Rust server (:3001) so the browser gets HTTPS —
+# which SharedArrayBuffer, WebTransport, and getDisplayMedia all require.
+#
+# The production container does NOT use this file: `hifi-server` serves the
+# built `dist` tree itself (STATIC_DIR), so the :5173 upstream below has nothing
+# behind it outside a dev checkout.
 {
 	auto_https off
 	admin off

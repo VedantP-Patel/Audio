@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use web_sys::{RtcPeerConnection, RtcDataChannel};
+use web_sys::{RtcDataChannel, RtcPeerConnection};
 
 pub struct PeerManager {
     peers: HashMap<String, RtcPeerConnection>,
@@ -24,7 +24,7 @@ impl PeerManager {
     }
 
     pub fn broadcast(&self, packet: &[u8]) {
-        for (_, channel) in &self.channels {
+        for channel in self.channels.values() {
             if channel.ready_state() == web_sys::RtcDataChannelState::Open {
                 // Ignore errors (e.g. buffer full) to prevent crashing on slow clients
                 let _ = channel.send_with_u8_array(packet);

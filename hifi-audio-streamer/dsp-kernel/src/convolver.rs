@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use alloc::vec;
-use realfft::{RealFftPlanner, RealToComplex, ComplexToReal};
+use alloc::vec::Vec;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 
 pub struct FftConvolver {
@@ -20,14 +20,14 @@ impl FftConvolver {
     pub fn new(taps: &[f32], block_size: usize) -> Self {
         let taps_len = taps.len().max(1);
         let fft_size = (taps_len + block_size - 1).next_power_of_two();
-        
+
         let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
         let ifft = planner.plan_fft_inverse(fft_size);
 
         let mut ir_padded = vec![0.0; fft_size];
         ir_padded[..taps.len()].copy_from_slice(taps);
-        
+
         let mut ir_freq = fft.make_output_vec();
         fft.process(&mut ir_padded, &mut ir_freq).unwrap();
 
@@ -56,37 +56,40 @@ impl FftConvolver {
     #[inline(always)]
     pub fn process_sample(&mut self, input: f32) -> f32 {
         let shift = self.fft_size - self.block_size;
-        
+
         // Accumulate into the end of the input buffer
         self.input_buffer[shift + self.pos] = input;
-        
+
         // Read out the output from the previous block
         // The valid output in overlap-save is the LAST `block_size` samples
         // which correspond to indices [shift .. fft_size]
         let out = self.output_buffer[shift + self.pos];
-        
+
         self.pos += 1;
-        
+
         if self.pos == self.block_size {
             // We have a full block, process!
             let mut x_freq = self.fft.make_output_vec();
             // fft.process mutates input, so clone it
             let mut input_copy = self.input_buffer.clone();
             self.fft.process(&mut input_copy, &mut x_freq).unwrap();
-            
+
             // Complex multiply X * H
             for i in 0..x_freq.len() {
                 // scale by 1/fft_size for the inverse FFT
                 x_freq[i] = (x_freq[i] * self.ir_freq[i]) * (1.0 / self.fft_size as f32);
             }
-            
-            self.ifft.process(&mut x_freq, &mut self.output_buffer).unwrap();
-            
+
+            self.ifft
+                .process(&mut x_freq, &mut self.output_buffer)
+                .unwrap();
+
             // Shift input buffer for the next overlap
-            self.input_buffer.copy_within(self.block_size..self.fft_size, 0);
+            self.input_buffer
+                .copy_within(self.block_size..self.fft_size, 0);
             self.pos = 0;
         }
-        
+
         out
     }
 }

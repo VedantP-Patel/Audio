@@ -19,6 +19,8 @@ import androidx.compose.ui.unit.dp
 import com.example.hifireceive.AudioEngine
 import com.example.hifireceive.AudioMode
 import com.example.hifireceive.ui.components.AnimatedBottomNav
+import com.example.hifireceive.ui.components.ConnectErrorBanner
+import com.example.hifireceive.ui.components.StreamHealthStrip
 import com.example.hifireceive.ui.screens.IdleScreen
 import com.example.hifireceive.ui.screens.ListeningScreen
 import com.example.hifireceive.ui.screens.PlayerScreen
@@ -34,9 +36,25 @@ fun AudifyApp(
     audioEngine: AudioEngine,
     engineHandle: Long,
     connState: Int,
+    /**
+     * C3/U2: the measured state of the receive path, or null before the first
+     * snapshot. Nullable on purpose — "not measured yet" is a state the strip has to
+     * be able to show, and a default-constructed zero-filled value would render as a
+     * perfectly healthy silent stream.
+     */
+    streamHealth: com.example.hifireceive.StreamHealth? = null,
     fftSpectrum: FloatArray,
     visualizerData: Float,
     liveLyrics: String,
+    /**
+     * C4/U3: the last connection failure, typed, or null. Rendered on its own banner
+     * because the string this replaces was written into [liveLyrics] — which the idle
+     * screen only shows while transcribing, so the app's one error message was invisible
+     * in the state it was produced in.
+     */
+    connectFailure: com.example.hifireceive.ConnectFailure? = null,
+    onDismissError: () -> Unit = {},
+    onRetryConnect: (() -> Unit)? = null,
     isTranscribing: Boolean = false,
     onToggleTranscription: (Boolean) -> Unit = {},
     onClearTranscription: () -> Unit = {},
@@ -139,5 +157,29 @@ fun AudifyApp(
                 onSelect = { selectedTab = it },
             )
         }
+
+        // Above the nav rather than at the top: the top of every screen is artwork or a
+        // visualiser, and the strip has to be legible against a flat surface. Hidden
+        // entirely when there is no engine — an empty strip claiming "idle —/—ms" is
+        // one more unmeasured figure on screen, which is the defect C3 removes.
+        StreamHealthStrip(
+            health = streamHealth,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = 88.dp, start = 16.dp, end = 16.dp),
+        )
+
+        // Top of the screen and above everything, in every state: a failure the user
+        // has to act on should not be reachable only from the tab that produced it.
+        ConnectErrorBanner(
+            failure = connectFailure,
+            onDismiss = onDismissError,
+            onRetry = onRetryConnect,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        )
     }
 }

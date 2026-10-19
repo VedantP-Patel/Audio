@@ -10,5 +10,9 @@ crate-type = ["cdylib"]
 [dependencies]
 wasm-bindgen = "0.2"
 dsp-kernel = { path = "../dsp-kernel" }
+hifi-core = { path = "../hifi-core" }
 
 
+
+[lints]
+workspace = true

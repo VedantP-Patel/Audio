@@ -2,10 +2,17 @@ import { readFileSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import assert from 'assert';
+// `path_coordinator.ts` no longer carries `// @ts-nocheck`, so its `interface`
+// declarations and parameter annotations have to be stripped before the text can
+// be evaluated. Node's own stripper, not the TypeScript compiler API: the
+// installed `typescript` is 7.x, which exports only `version`.
+import { stripTypeScriptTypes } from 'node:module';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const coordinatorCode = readFileSync(resolve(__dirname, '../src/workers/path_coordinator.ts'), 'utf8');
+const coordinatorCode = stripTypeScriptTypes(
+    readFileSync(resolve(__dirname, '../src/workers/path_coordinator.ts'), 'utf8'),
+);
 
 // Evaluate the file directly to get the PathCoordinator class
 let PathCoordinator;
@@ -19,58 +26,66 @@ let PathCoordinator;
     PathCoordinator = moduleScope.PathCoordinator;
 }
 
+// C3/U2. This suite used to assert hysteresis of the *tier* — "Should degrade to
+// Tier 3 after sustained massive drops", "Hysteresis prevents rapid flip" — over a
+// tier that selected an FEC density and a `formatTag` this project has no consumer
+// for, driven through a `recordPacketArrival` sequence-gap estimator that the
+// worklet never called and an `evaluateMetrics` that `setInterval` could never have
+// scheduled inside an AudioWorkletGlobalScope.
+//
+// The property worth keeping is the one hysteresis was there to provide, and it now
+// lives in the score itself: adaptation is asymmetric. Impairment must register
+// immediately, because a link failing now is failing now; recovery must be earned
+// over several clean epochs, because one good epoch on a bad link is noise. That
+// asymmetry is what stops a score from flapping, and it is what M9 requires of the
+// browser's headroom controller too.
 function runTest() {
-    console.log('--- PathCoordinator PQS Hysteresis Test ---');
+    console.log('--- PathCoordinator score inertia ---');
+
+    // 1: a clean link reaches and holds the top of the range.
     const pc = new PathCoordinator();
-    
-    // Test 1: Clean network should push PQS to 1.0 and stay Tier 1
-    let seq = 1;
-    for (let e = 0; e < 5; e++) {
-        for (let i = 0; i < 375; i++) pc.recordPacketArrival(seq++, 2.67);
-        pc.evaluateMetrics();
-    }
-    let summary = pc.getSummary();
-    assert.strictEqual(summary.tier, 1, 'Should start at Tier 1');
-    assert.strictEqual(summary.pqs, 1.0, 'PQS should reach 1.0 on clean network');
-    
-    // Test 2: Single packet drop burst should NOT flip the tier (Hysteresis)
-    seq += 1; // Drop 1 packet (0.26% loss)
-    for (let i = 0; i < 374; i++) pc.recordPacketArrival(seq++, 2.67); // rest of epoch
-    pc.evaluateMetrics();
-    summary = pc.getSummary();
-    assert.strictEqual(summary.tier, 1, 'Should remain Tier 1 on minor drop burst due to hysteresis');
-    assert(summary.pqs < 1.0 && summary.pqs > 0.7, 'PQS should degrade but stay above degrade threshold');
-    
-    // Test 3: Sustained drops should degrade to Tier 2 or 3
-    for (let e = 0; e < 5; e++) {
-        for (let i = 0; i < 200; i++) {
-            seq += 2; // massive drop
-            pc.recordPacketArrival(seq++, 2.67);
-        }
-        pc.evaluateMetrics();
-    }
-    summary = pc.getSummary();
-    assert.strictEqual(summary.tier, 3, 'Should degrade to Tier 3 after sustained massive drops');
-    assert(summary.pqs < 0.4, 'PQS should be degraded');
-    
-    // Test 4: Single clean epoch should NOT immediately recover to Tier 1
-    for (let i = 0; i < 375; i++) pc.recordPacketArrival(seq++, 2.67);
-    pc.evaluateMetrics();
-    summary = pc.getSummary();
-    assert.strictEqual(summary.tier, 3, 'Should stay in Tier 3 (Hysteresis prevents rapid flip)');
-    
-    // Test 5: Sustained clean network should recover to Tier 1
-    for (let e = 0; e < 60; e++) {
-        for (let i = 0; i < 375; i++) pc.recordPacketArrival(seq++, 2.67);
-        pc.evaluateMetrics();
-    }
-    summary = pc.getSummary();
-    assert.strictEqual(summary.tier, 1, 'Should recover to Tier 1 after sustained stability');
-    assert(summary.pqs > 0.95, 'PQS should be fully recovered');
-    
-    console.log('✅ PQS Hysteresis verified successfully.');
+    for (let e = 0; e < 5; e++) pc.recordEpoch(375, 0);
+    assert.strictEqual(pc.getSummary().pqs, 1.0, 'a clean link scores 1.0');
+    assert.ok(pc.hasReading, 'and it is a reading, not an initial value');
+
+    // 2: a single minor drop burst dips the score without collapsing it. 1 lost in
+    //    375 is 0.27% — visible, but not a broken link, and it must not read as one.
+    pc.recordEpoch(374, 1);
+    const minor = pc.getSummary();
+    assert.ok(minor.pqs < 1.0, 'a real drop must move the score');
+    assert.ok(minor.pqs > 0.7, `0.27% loss must not read as a failing link, got ${minor.pqs}`);
+
+    // 3: recovery from that dip is gradual, not a snap back to perfect.
+    pc.recordEpoch(375, 0);
+    assert.ok(pc.getSummary().pqs < 1.0, 'one clean epoch does not erase a measured impairment');
+    for (let e = 0; e < 10; e++) pc.recordEpoch(375, 0);
+    assert.strictEqual(pc.getSummary().pqs, 1.0, 'sustained clean audio does fully restore it');
+
+    // 4: severe sustained loss registers at once and stays down.
+    for (let e = 0; e < 5; e++) pc.recordEpoch(125, 250); // 66% loss
+    const severe = pc.getSummary();
+    assert.ok(severe.pqs <= 0.2, `sustained heavy loss must pin the score low, got ${severe.pqs}`);
+    assert.ok(severe.lossRatePercent > 60, `and report the loss, got ${severe.lossRatePercent}%`);
+
+    // 5: a single clean epoch after that does not declare the link healthy again —
+    //    the asymmetry that the old tier hysteresis existed to provide.
+    pc.recordEpoch(375, 0);
+    assert.ok(pc.getSummary().pqs < 0.4,
+        `one clean epoch must not recover a link that was just losing 66%, got ${pc.getSummary().pqs}`);
+
+    // 6: sustained stability does recover, on the order of tens of epochs.
+    for (let e = 0; e < 60; e++) pc.recordEpoch(375, 0);
+    assert.ok(pc.getSummary().pqs > 0.95, 'sustained stability recovers the score');
+
+    // 7: jitter alone, with no loss at all, is enough to pin the score — the link
+    //    that arrives complete but unusably late is not a good link.
+    const jittery = new PathCoordinator();
+    for (let e = 0; e < 40; e++) jittery.recordJitter(60);
+    jittery.recordEpoch(375, 0);
+    assert.ok(jittery.getSummary().pqs <= 0.2,
+        `heavy jitter with zero loss must degrade the score, got ${jittery.getSummary().pqs}`);
+
+    console.log('OK score inertia verified: impairment is immediate, recovery is earned.');
 }
 
 runTest();
-
-

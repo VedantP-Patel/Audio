@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
+use chacha20poly1305::{
+    ChaCha20Poly1305, Key, Nonce,
+    aead::{Aead, KeyInit},
+};
 use wasm_bindgen::prelude::*;
 use x25519_dalek::{EphemeralSecret, PublicKey};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Key, Nonce,
-};
 
 #[wasm_bindgen]
 pub struct EcdhKeypair {
@@ -47,13 +47,15 @@ pub fn encrypt_master_key(shared_secret: &[u8], master_key: &[u8]) -> Result<Vec
     }
     let key = Key::from_slice(shared_secret);
     let cipher = ChaCha20Poly1305::new(key);
-    
+
     let mut nonce_bytes = [0u8; 12];
     getrandom::getrandom(&mut nonce_bytes).map_err(|_| JsValue::from_str("RNG failed"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    
-    let ciphertext = cipher.encrypt(nonce, master_key).map_err(|_| JsValue::from_str("Encryption failed"))?;
-    
+
+    let ciphertext = cipher
+        .encrypt(nonce, master_key)
+        .map_err(|_| JsValue::from_str("Encryption failed"))?;
+
     let mut result = Vec::with_capacity(12 + ciphertext.len());
     result.extend_from_slice(&nonce_bytes);
     result.extend_from_slice(&ciphertext);
@@ -69,13 +71,15 @@ pub fn decrypt_master_key(shared_secret: &[u8], ciphertext: &[u8]) -> Result<Vec
     if ciphertext.len() < 12 {
         return Err(JsValue::from_str("Ciphertext too short"));
     }
-    
+
     let key = Key::from_slice(shared_secret);
     let cipher = ChaCha20Poly1305::new(key);
-    
+
     let nonce = Nonce::from_slice(&ciphertext[0..12]);
     let actual_ciphertext = &ciphertext[12..];
-    
-    let plaintext = cipher.decrypt(nonce, actual_ciphertext).map_err(|_| JsValue::from_str("Decryption failed"))?;
+
+    let plaintext = cipher
+        .decrypt(nonce, actual_ciphertext)
+        .map_err(|_| JsValue::from_str("Decryption failed"))?;
     Ok(plaintext)
 }

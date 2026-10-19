@@ -1,9 +1,17 @@
 // @ts-nocheck
 import extractorUrl from './audio/PCMExtractorWorklet.ts?worker&url';
-import { RingBuffer } from './audio/RingBuffer.js';
 import VisualizerWorker from './workers/visualizer.worker?worker';
 import { io } from 'socket.io-client';
 import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
+import { invoke } from '@tauri-apps/api/core';
+// C1/U1: the per-viewer buffering override was a sixth hardcoded preset→ms mapping
+// ("Force Esports (3.5ms)" and four siblings), disagreeing with all five on the receiver
+// side. The options are generated from the one table now, and carry no ms figure — the
+// receiver resolves the id it is sent through the same table.
+import { PRESETS } from './presets.js';
+// C5/U4: `confirm()` for the two kick paths and `alert()` for the two capture failures are
+// replaced by DOM equivalents that do not stop the event loop the capture graph runs on.
+import { notify, notifyError, confirmDialog } from './ui/notify.js';
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
          * Both bundles share the same JS glue — only the internal DSP hot loops differ
@@ -64,8 +72,11 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         let activeRoomPin = null;
         let broadcasterToken = null;
 
+        const isTauriEnv = window.location.origin.includes('tauri.localhost') || window.location.protocol === 'tauri:' || !!(window as any).__TAURI_INTERNALS__;
+        const serverBaseUrl = isTauriEnv ? 'http://127.0.0.1:3000' : '';
+
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
-        const socket = io({ transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
+        const socket = io(serverBaseUrl || undefined, { transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
         
         import('./wasm-broadcaster/wasm-broadcaster.js').then(mod => {
             mod.default().then(() => {
@@ -204,13 +215,43 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             setTimeout(loadBroadcasterPrefs, 250);
             const pinEl = document.getElementById('customPinInput');
             if (pinEl) pinEl.addEventListener('input', saveBroadcasterPrefs);
+            installKeyboardActivation();
         });
+
+        /**
+         * C5/U4: Enter/Space activation for the `div`-based controls on this page.
+         *
+         * The three format preset cards carry an `onclick` and were otherwise inert markup —
+         * not focusable, not announced, and impossible to select without a pointer. The
+         * markup now carries `role="radio"`/`tabindex`; this supplies the activation half.
+         * Delegated on `document` so dynamically rendered controls (the listener map's
+         * per-device rows) get it for free.
+         */
+        function installKeyboardActivation() {
+            document.addEventListener('keydown', (ev) => {
+                if (ev.key !== 'Enter' && ev.key !== ' ' && ev.key !== 'Spacebar') return;
+                const el = ev.target;
+                if (!el || !el.getAttribute) return;
+                const role = el.getAttribute('role');
+                if (role !== 'button' && role !== 'radio' && role !== 'tab') return;
+                const tag = el.tagName;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+                if (el.getAttribute('aria-disabled') === 'true') return;
+                ev.preventDefault();
+                el.click();
+            });
+        }
 
         function applyPreset(format, rateMode, cardEl) {
             document.getElementById('audioFormat').value = format;
             document.getElementById('sampleRateMode').value = rateMode;
             document.querySelectorAll('.sb-preset-card').forEach(c => c.classList.remove('active'));
             cardEl.classList.add('active');
+            // C5/U4: the cards are a radio group; mirror the selection for assistive tech,
+            // which previously had only the `active` class to go on and could not read it.
+            document.querySelectorAll('.sb-preset-card').forEach(c => {
+                c.setAttribute('aria-checked', c.classList.contains('active') ? 'true' : 'false');
+            });
             if (extractorNode && audioCtx) {
                 extractorNode.port.postMessage({ mode: format, sampleRate: audioCtx.sampleRate, profile: rateMode });
             }
@@ -267,7 +308,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }],
             bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require'
         };
-        fetch('/api/ice-servers').then(r => r.json()).then(data => {
+        fetch(`${serverBaseUrl}/api/ice-servers`).then(r => r.json()).then(data => {
             if (data && data.iceServers) rtcConfig.iceServers = data.iceServers;
         }).catch(e => console.warn('[WebRTC] Could not fetch dynamic ICE servers:', e));
         const listenerRegistry = new Map();
@@ -307,11 +348,31 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 const secs = elapsed % 60;
                 const dur = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
                 const ct = info.connType || { icon: ' ', type: 'Network', label: 'NET', color: '#64748b' };
-                let qosTier = info.netStats?.tier || 1;
-                let qosPqs = info.netStats?.pqs !== undefined ? info.netStats.pqs : 1.0;
-                let badgeText = qosTier === 1 ? '  Locked (T1)' : (qosTier === 2 ? '  Degraded (T2)' : '  Poor (T3)');
-                let badgeColor = qosTier === 1 ? '#10b981' : (qosTier === 2 ? '#f59e0b' : '#ef4444');
-                let badgeBg = qosTier === 1 ? 'rgba(16,185,129,0.15)' : (qosTier === 2 ? 'rgba(245,158,11,0.15)' : 'rgba(239,68,68,0.15)');
+                // C3/U2: this badge read "Locked (T1) (100% PQS)" for every listener,
+                // always. `tier` came from the receiver's QoS tier machinery, which
+                // adapted an FEC density this project no longer has and never ran in the
+                // first place, and `pqs` was defaulted to 1.0 when absent — which it
+                // always was. It is now graded from the receiver's measured score, and
+                // says so when there is no score yet rather than claiming a locked link.
+                const qosPqs: number | undefined = info.netStats?.pqs;
+                let badgeText: string, badgeColor: string, badgeBg: string;
+                if (typeof qosPqs !== 'number') {
+                    badgeText = 'Measuring';
+                    badgeColor = '#64748b';
+                    badgeBg = 'rgba(100,116,139,0.15)';
+                } else if (qosPqs > 0.9) {
+                    badgeText = `Locked (${Math.round(qosPqs * 100)}%)`;
+                    badgeColor = '#10b981';
+                    badgeBg = 'rgba(16,185,129,0.15)';
+                } else if (qosPqs > 0.6) {
+                    badgeText = `Degraded (${Math.round(qosPqs * 100)}%)`;
+                    badgeColor = '#f59e0b';
+                    badgeBg = 'rgba(245,158,11,0.15)';
+                } else {
+                    badgeText = `Poor (${Math.round(qosPqs * 100)}%)`;
+                    badgeColor = '#ef4444';
+                    badgeBg = 'rgba(239,68,68,0.15)';
+                }
 
                 let card = document.getElementById('listener-' + id);
                 if (!card) {
@@ -336,7 +397,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                                   <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">${info.sessionId === 'native-android' ? 'Native WebSocket Bypass' : 'Negotiating...'}</span>
                               </div>
                               <div style="display:flex;align-items:center;gap:0.4rem;">
-                                  <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)</span>
+                                  <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText}</span>
                                   <button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>
                               </div>
                           </div>
@@ -351,11 +412,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                             </div>
                             <select id="prof-override-${escapeHtml(id)}" style="background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:0.68rem;padding:0.25rem 0.4rem;border-radius:5px;width:100%;" onchange="sendDspOverride('${escapeHtml(id)}', parseFloat(this.previousElementSibling.querySelector('input').value), this.value)">
                                 <option value="">Auto Profile</option>
-                                <option value="audiophile">Force Mastering (1ms)</option>
-                                <option value="instant">Force Instant (1.5ms)</option>
-                                <option value="esports">Force Esports (3.5ms)</option>
-                                <option value="studio">Force Studio (5ms)</option>
-                                <option value="bluetooth">Force Bluetooth (200ms)</option>
+                                ${PRESETS.map(p => `<option value="${p.id}" title="${escapeHtml(p.trade)}">Force ${escapeHtml(p.label)}</option>`).join('')}
                             </select>
                         </div>`;
                     map.appendChild(card);
@@ -364,7 +421,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     if (durEl) durEl.textContent = dur;
                     const badgeEl = card.querySelector('.sync-badge');
                     if (badgeEl) {
-                        badgeEl.textContent = `${badgeText} (${(qosPqs*100).toFixed(0)}% PQS)`;
+                        badgeEl.textContent = badgeText;
                         badgeEl.style.color = badgeColor;
                         badgeEl.style.background = badgeBg;
                         badgeEl.style.borderColor = `${badgeColor}40`;
@@ -373,14 +430,20 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             }
         }
 
-        function kickListener(viewerId) {
+        async function kickListener(viewerId) {
             const info = listenerRegistry.get(viewerId);
-            if (confirm(`Disconnect device (${info?.ip || viewerId})?`)) {
-                socket.emit('kick-viewer', { viewerId, token: broadcasterToken });
-                cleanupPeerRTC(viewerId);
-                listenerRegistry.delete(viewerId);
-                renderListenerMap();
-            }
+            const ok = await confirmDialog({
+                title: 'Disconnect this device?',
+                message: `${info?.ip || viewerId} will stop receiving audio immediately and has ` +
+                    'to reconnect with the session PIN.',
+                confirmLabel: 'Disconnect',
+                destructive: true,
+            });
+            if (!ok) return;
+            socket.emit('kick-viewer', { viewerId, token: broadcasterToken });
+            cleanupPeerRTC(viewerId);
+            listenerRegistry.delete(viewerId);
+            renderListenerMap();
         }
 
         function sendDspOverride(viewerId, gainDb, profile) {
@@ -388,13 +451,20 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             socket.emit('dsp-override', { receiverId: viewerId, gain: linearGain, profile: profile || 'auto', token: broadcasterToken });
         }
 
-        function disconnectAllListeners() {
+        async function disconnectAllListeners() {
             if (listenerRegistry.size === 0) return;
-            if (confirm(`Disconnect all ${listenerRegistry.size} devices?`)) {
-                for (const [id] of listenerRegistry) { socket.emit('kick-viewer', { viewerId: id, token: broadcasterToken }); cleanupPeerRTC(id); }
-                listenerRegistry.clear();
-                renderListenerMap();
-            }
+            const count = listenerRegistry.size;
+            const ok = await confirmDialog({
+                title: `Disconnect all ${count} devices?`,
+                message: 'Every listener stops receiving audio immediately. The broadcast keeps ' +
+                    'running, so they can reconnect with the same PIN.',
+                confirmLabel: `Disconnect all ${count}`,
+                destructive: true,
+            });
+            if (!ok) return;
+            for (const [id] of listenerRegistry) { socket.emit('kick-viewer', { viewerId: id, token: broadcasterToken }); cleanupPeerRTC(id); }
+            listenerRegistry.clear();
+            renderListenerMap();
         }
 
         socket.on('viewer-joined', async ({ viewerId, sessionId, viewerIp, connType, clientPubKey }) => {
@@ -604,8 +674,13 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 info.netStats = data;
                 const statsEl = document.getElementById(`netstats-${data.viewerId}`);
                 if (statsEl) {
-                    const hitlessTxt = typeof data.hitlessDedup !== 'undefined' ? ` |  Dedup: ${escapeHtml(String(data.hitlessDedup))}` : '';
-                    statsEl.innerHTML = `RTT: ${escapeHtml(String(data.rtt || 0))}ms | Jitter: ${escapeHtml(String(data.jitter || 0))}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${hitlessTxt}`;
+                    // C3/U2: the "Dedup" figure came from a `hitlessDedup` field the
+                    // receiver defaulted to 0 and nothing ever produced. The receiver's
+                    // buffer depth is real and is what a broadcaster actually needs to
+                    // see, so it takes that slot.
+                    const bufTxt = typeof data.bufferMs !== 'undefined' ? ` | Buffer: ${escapeHtml(String(data.bufferMs))}ms` : '';
+                    const pqsTxt = typeof data.pqs !== 'undefined' ? ` | QoS: ${escapeHtml(String(data.pqs))}` : '';
+                    statsEl.innerHTML = `RTT: ${escapeHtml(String(data.rtt || 0))}ms | Jitter: ${escapeHtml(String(data.jitter || 0))}ms | Loss: ${Math.round((data.burstLossRate || 0) * 100)}%${bufTxt}${pqsTxt}`;
                 }
             }
             if (extractorNode && extractorNode.port) {
@@ -674,7 +749,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
         async function updateListenersMetric() {
             let count = listenerRegistry.size;
             try {
-                const res = await fetch('/api/listeners');
+                const res = await fetch(`${serverBaseUrl}/api/listeners`);
                 if (res.ok) {
                     const data = await res.json();
                     if (data.listeners && Array.isArray(data.listeners)) {
@@ -698,32 +773,23 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             if (lb) lb.textContent = String(count);
         }
 
-        // Non-blocking toast shown when the browser/OS could not honor the requested sample
-        // rate and delivered a lower one instead. Self-contained (no external toast lib): builds
-        // a fixed-position banner that fades out after a few seconds.
+        // Non-blocking notice shown when the browser/OS could not honor the requested sample
+        // rate and delivered a lower one instead.
+        //
+        // C5/U4: this used to be a second, hand-rolled toast implementation — its own fixed
+        // banner, its own fade timer, `role="status"` but no `aria-live`, and `innerHTML`.
+        // It is now one call into the shared surface, keyed so a rate renegotiation replaces
+        // the previous notice rather than stacking a second one under it.
         function showSampleRateNotice(requestedHz, achievedHz) {
             const fmt = hz => hz >= 1000 ? `${(hz / 1000).toLocaleString()} kHz` : `${hz} Hz`;
-            let el = document.getElementById('sampleRateNotice');
-            if (!el) {
-                el = document.createElement('div');
-                el.id = 'sampleRateNotice';
-                el.setAttribute('role', 'status');
-                el.style.cssText = 'position:fixed;bottom:1.25rem;left:50%;transform:translateX(-50%);' +
-                    'max-width:min(90vw,520px);z-index:9999;background:#1f2937;color:#f9fafb;' +
-                    'border:1px solid #f59e0b;border-left:4px solid #f59e0b;border-radius:8px;' +
-                    'padding:0.75rem 1rem;font-size:0.85rem;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,0.4);' +
-                    'transition:opacity 0.4s ease;opacity:0;';
-                document.body.appendChild(el);
-            }
-            el.innerHTML = `  <strong>Sample rate adjusted:</strong> your browser/OS did not support ` +
-                `${fmt(requestedHz)}, so capture is running at <strong>${fmt(achievedHz)}</strong>. ` +
-                `This is a hardware/browser limit, not a bug  audio is still bit-perfect at the delivered rate.`;
-            clearTimeout(el._hideTimer);
-            requestAnimationFrame(() => { el.style.opacity = '1'; });
-            el._hideTimer = setTimeout(() => {
-                el.style.opacity = '0';
-                setTimeout(() => { if (el && el.parentNode) el.parentNode.removeChild(el); }, 500);
-            }, 8000);
+            notify({
+                title: 'Sample rate adjusted:',
+                message: `your browser or OS did not support ${fmt(requestedHz)}, so capture is ` +
+                    `running at ${fmt(achievedHz)}. This is a hardware limit, not a bug — audio ` +
+                    'is still bit-perfect at the delivered rate.',
+                level: 'warn',
+                dedupeKey: 'sampleRateNotice',
+            });
         }
         
         // Attach click handler!
@@ -747,22 +813,18 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             sessionMasterKeyHex = Array.from(sessionMasterKey).map(b => b.toString(16).padStart(2, '0')).join('');
 
             const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
-            if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
+            if (nativeToggle && nativeToggle.checked) {
                 const b = document.getElementById('startBtn') as HTMLButtonElement;
                 if (b) { b.disabled = true; b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> STARTING NATIVE...'; }
                 try {
-                    const pin = (document.getElementById('roomPin') as HTMLInputElement).value;
+                    const pin = (document.getElementById('customPinInput') as HTMLInputElement)?.value || '00000000';
                     const format = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'opus';
-                    const transport = (document.getElementById('transportType') as HTMLSelectElement)?.value || 'udp';
-                    const sourceType = (document.getElementById('sourceType') as HTMLSelectElement)?.value || 'display';
+                    const transport = (document.getElementById('transportProtocol') as HTMLSelectElement)?.value || 'udp';
+                    const sourceType = (document.getElementById('sourceType') as HTMLSelectElement)?.value || 'system';
                     let sourcePid: number | null = null;
-                    if (sourceType === 'process') {
-                        const pidStr = (document.getElementById('processPidSelect') as HTMLSelectElement)?.value;
-                        if (pidStr) sourcePid = parseInt(pidStr, 10);
-                    }
                     // For Native Direct LAN / UDP bypass, keep unencrypted so native Android receivers decode instantly without WebRTC handshake
                     const activeKey = null;
-                    const result = await (window as any).__TAURI__.invoke('start_native_audio', { 
+                    const result = await invoke('start_native_audio', { 
                         pin: pin, 
                         format: format, 
                         transport: transport, 
@@ -772,11 +834,15 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     });
                     console.log("[Native] Started:", result);
                     isStreaming = true;
+                    if (socket && socket.connected) {
+                        socket.emit('join-broadcaster', { pin: pin });
+                    }
                     if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
                     const st = document.getElementById('statusText');
                     if (st) st.textContent = 'Native Desktop Bypass Active';
                 } catch (e) {
                     console.error("[Native] Failed to start native audio:", e);
+                    notifyError(e.message || JSON.stringify(e) || String(e), 'Native audio failed to start');
                     if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast'; b.disabled = false; }
                 }
                 return;
@@ -890,25 +956,41 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 splitterNode.connect(analyserRight, 1);
 
                 await audioCtx.audioWorklet.addModule(extractorUrl, { type: 'module' });
+                // CRYPTO-02: the SSRC salts this session's HKDF key derivation as
+                // well as sitting in every AEAD nonce, so two senders drawing the
+                // same one share a keystream. It is drawn here rather than inside
+                // the worklet because `crypto` is not exposed in
+                // AudioWorkletGlobalScope — the worklet's own fallback is
+                // `Math.random()`, which is uniform enough for collisions but is not
+                // a CSPRNG. Zero is skipped: it is the value the constructor used to
+                // omit, so it reads as "unset" in packet captures.
+                const ssrcBytes = new Uint32Array(1);
+                crypto.getRandomValues(ssrcBytes);
+                const ssrc = (ssrcBytes[0] || 1) >>> 0;
                 extractorNode = new AudioWorkletNode(audioCtx, 'pcm-extractor', {
                     numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
                     channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete',
-                    processorOptions: { mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode, batchSize: (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 24 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 48 : 60 }
+                    processorOptions: { mode: audioFormat, sampleRate: audioCtx.sampleRate, ssrc, batchSize: (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 24 : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 48 : 60 }
                 });
-                extractorNode.port.postMessage({ mode: audioFormat, sampleRate: audioCtx.sampleRate, profile: sampleRateMode });
-                
-                try {
-                    const sharedBuffer = new SharedArrayBuffer(256 + 512 * 1024);
-                    extractorNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer });
-                    (window as any)._broadcasterRingBuffer = new RingBuffer(sharedBuffer, true);
-                    
-                    if (!(window as any)._ringBufferPollInterval) {
-                        (window as any)._ringBufferPollInterval = true;
-                    }
-                } catch (e) {
-                    console.warn('[Broadcaster] SharedArrayBuffer not available. Falling back to postMessage.', e);
-                    (window as any)._broadcasterRingBuffer = null;
-                }
+                // CF-5: `profile: sampleRateMode` used to ride both this message and the
+                // constructor's processorOptions above. The extractor worklet has no
+                // reader for it — the string `profile` does not occur in
+                // PCMExtractorWorklet.ts at all — so the sender's whole sampleRateMode
+                // vocabulary reached the audio path only through `batchSize`, which is
+                // computed here and passed explicitly. Nothing is lost by dropping the
+                // name; what is gained is that the setter surface stops advertising a
+                // control the consumer cannot bind.
+                extractorNode.port.postMessage({ mode: audioFormat, sampleRate: audioCtx.sampleRate });
+
+                // There is deliberately no SharedArrayBuffer ring here any more.
+                // The shipped extractor worklet (src/audio/PCMExtractorWorklet.ts)
+                // has no SAB producer — the one that did lived in a worklet that is
+                // no longer loaded — so allocating one and then gating packet
+                // delivery on its existence meant that on any cross-origin-isolated
+                // page (i.e. wherever SharedArrayBuffer works) `_broadcasterRingBuffer`
+                // was truthy, the fallback branch below was skipped, and the browser
+                // broadcast sent no audio at all. Packets arrive as transferable
+                // ArrayBuffers instead.
                 
                 fetch('/wasm-pcm-extractor/wasm-pcm-extractor_bg.wasm?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (extractorNode && extractorNode.port) {
@@ -1005,18 +1087,17 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 };
                 
                 extractorNode.port.onmessage = (event) => {
-                    // Instantly drain ring buffer when WAKE event is received (bypasses background tab 1s throttle)
-                    if (event.data && event.data.type === 'WAKE') {
-                        if ((window as any)._broadcasterRingBuffer) {
-                            let pkt;
-                            while ((pkt = (window as any)._broadcasterRingBuffer.pop()) !== null) {
-                                sendAudioPacketToListeners(pkt.buffer);
-                            }
-                        }
-                    }
-                    // Fallback path if RingBuffer is not supported
-                    else if (!(window as any)._broadcasterRingBuffer && event.data && event.data.byteLength) {
+                    // Audio packets arrive as transferred ArrayBuffers; everything
+                    // else the worklet sends is a small status object.
+                    if (event.data && event.data.byteLength) {
                         sendAudioPacketToListeners(event.data);
+                        return;
+                    }
+                    if (event.data && event.data.type === 'CRYPTO_STATE') {
+                        if (event.data.error) {
+                            console.error('[Broadcaster] Room key rejected by extractor:', event.data.error);
+                        }
+                        if (socket) socket.emit('client-debug', { msg: `extractor encrypted=${event.data.encrypted}` });
                     }
                 };
 
@@ -1040,7 +1121,10 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                 ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id); if (el) el.disabled = true; });
 
                 document.getElementById('statusRing').classList.add('live');
-                document.getElementById('statusText').textContent = 'BROADCASTING LIVE';
+                // C2/M6: capture running is not the same as anything receiving. The
+                // `stream-link-state` handler below replaces this the moment the sender
+                // knows which it is; until then the honest word is "connecting".
+                document.getElementById('statusText').textContent = 'Connecting to receiver…';
                 const fmtLabels = { float64: `64-Bit Float / ${audioCtx.sampleRate}Hz`, float32: `32-Bit Float Native / ${audioCtx.sampleRate}Hz`, int24: `24-Bit PCM / ${audioCtx.sampleRate}Hz`, int16: `16-Bit PCM / ${audioCtx.sampleRate}Hz` };
                 document.getElementById('metricFormat').textContent = fmtLabels[audioFormat] || `${audioFormat} / ${audioCtx.sampleRate}Hz`;
 
@@ -1065,18 +1149,19 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             } catch (err) {
                 console.error('Failed to start audio capture:', err);
                 stopBroadcast();
-                alert('Audio Capture Notice:\n\n' + err.message);
+                notifyError(err.message || String(err), 'Audio capture could not start');
             }
         };
 
         document.getElementById('stopBtn').onclick = () => stopBroadcast();
 
-        function stopBroadcast() {
+        async function stopBroadcast() {
             // Unconditionally run cleanup to ensure UI is never stuck in "STARTING..." state
-
             const nativeToggle = document.getElementById('nativeDesktopBypass') as HTMLInputElement;
-            if (nativeToggle && nativeToggle.checked && (window as any).__TAURI__) {
-                try { (window as any).__TAURI__.invoke('stop_native_audio'); } catch(e) {}
+            if (nativeToggle && nativeToggle.checked) {
+                try {
+                    await invoke('stop_native_audio');
+                } catch(e) {}
                 isStreaming = false;
                 document.getElementById('startBtn')!.style.display = 'flex';
                 document.getElementById('stopBtn')!.style.display = 'none';
@@ -1094,7 +1179,6 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
             if (sharedInterval) { clearInterval(sharedInterval); sharedInterval = null; }
             if (extractorNode) { try { extractorNode.port.postMessage({ command: 'stop' }); extractorNode.disconnect(); } catch (e) { } extractorNode = null; }
             if (audioCtx) { try { audioCtx.close(); } catch (e) { } audioCtx = null; }
-            (window as any)._broadcasterRingBuffer = null;
             if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
             for (const viewerId of peerConnections.keys()) cleanupPeerRTC(viewerId);
             listenerRegistry.clear();
@@ -1459,7 +1543,7 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
 
         async function fetchNetworkInfo() {
             try {
-                const res = await fetch('/api/network-info');
+                const res = await fetch(`${serverBaseUrl}/api/network-info`);
                 const data = await res.json();
                 const hub = document.getElementById('networkHubGrid');
                 if (!hub) return;
@@ -1671,6 +1755,38 @@ import dspInit, { EcdhKeypair, encrypt_master_key } from './dsp/dsp-kernel.js';
                     metricFormat.style.color = '#ef4444';
                     metricFormat.style.fontWeight = 'bold';
                     metricFormat.style.textShadow = '0 0 8px rgba(239, 68, 68, 0.5)';
+                }
+            });
+
+            /**
+             * C2/M6. `statusText` used to read "BROADCASTING LIVE" from the moment the
+             * capture thread started, whether or not anything was receiving — which is
+             * precisely the measured cold-start case, where a 2 s stream produced zero
+             * received packets while the phone's Wi-Fi radio was still in power-save.
+             * The sender now says "Connecting" until a receiver has actually answered a
+             * ping, and says so again if every receiver stops answering.
+             *
+             * This tracks the *direct UDP* fan-out only. Browser viewers arrive through
+             * `hifi-server` and are counted by `metricListeners`; conflating the two is
+             * how U1's fabricated numbers happened, so they stay separate.
+             */
+            (window as any).__TAURI__.event.listen('stream-link-state', (event: any) => {
+                const { state, receivers } = event.payload || {};
+                const st = document.getElementById('statusText');
+                const ring = document.getElementById('statusRing');
+                if (!st) return;
+                if (state === 'streaming') {
+                    st.textContent = receivers === 1
+                        ? 'BROADCASTING LIVE — 1 receiver'
+                        : `BROADCASTING LIVE — ${receivers} receivers`;
+                    if (ring) ring.style.background = 'var(--teal)';
+                } else if (state === 'stalled') {
+                    st.textContent = 'No receiver responding';
+                    if (ring) ring.style.background = '#ef4444';
+                    logEvent('WARN', 'Every receiver stopped answering keepalives; audio is going nowhere.');
+                } else {
+                    st.textContent = 'Connecting to receiver…';
+                    if (ring) ring.style.background = '#f59e0b';
                 }
             });
         }

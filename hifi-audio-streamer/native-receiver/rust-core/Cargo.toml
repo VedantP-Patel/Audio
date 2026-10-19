@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "hifi-receive-core"
 version.workspace = true
 edition.workspace = true
@@ -8,28 +8,27 @@ name = "hifi_receive_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-hkdf = "0.13.0"
 jni = "0.21.1"
-sha2 = "0.11.0"
 # M1 FIX: oboe with shared-stdcxx so c++_shared.so is bundled automatically.
 # All other previously-listed deps (tokio, tokio-tungstenite, futures-util,
 # rubato, rustfft, byteorder, lazy_static) were unused â€” removed.
+#
+# A second round of the same: hkdf, sha2, chacha20poly1305, x25519-dalek,
+# rand_core, getrandom and crossbeam-queue had no reference anywhere in the crate.
+# The AEAD ones were left behind when the JNI key setter moved to
+# `hifi_core::packet::cipher_from_key` — the one constructor that keeps the
+# nonce-prefix convention identical on both ends — and the x25519/HKDF pair was
+# for a key exchange this receiver never implemented. `proptest` went with the
+# dead `tests.rs` that was its only (uncompiled) user.
 [target.'cfg(target_os = "android")'.dependencies]
 oboe = { version = "0.6.1", features = ["shared-stdcxx"] }
 log = "0.4"
 android_logger = "0.13.3"
-crossbeam-queue = "0.3.11"
 hifi-core = { path = "../../hifi-core" }
 # OPT-7: libc for SCHED_FIFO thread priority on the UDP receive thread
 libc = "0.2"
-chacha20poly1305 = "0.11.0"
-x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
-rand_core = { version = "0.6", features = ["std", "getrandom"] }
-opus = "0.3"
+
 mdns-sd = "0.20.3"
-getrandom = "0.4.3"
 
-[dev-dependencies]
-proptest = "1.11.0"
-
-
+[lints]
+workspace = true

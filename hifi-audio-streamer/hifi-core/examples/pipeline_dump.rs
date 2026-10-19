@@ -1,6 +1,6 @@
 use hifi_core::asrc::AsrcPllEngine;
-use hifi_core::codec::{OpusEncoderWrapper, OpusDecoderWrapper};
-use hound::{WavWriter, WavSpec, SampleFormat};
+use hifi_core::codec::{OpusDecoderWrapper, OpusEncoderWrapper};
+use hound::{SampleFormat, WavSpec, WavWriter};
 
 fn main() {
     let sample_rate_in = 44100;
@@ -8,8 +8,10 @@ fn main() {
     let duration_secs = 5.0;
     let num_samples = (sample_rate_in as f32 * duration_secs) as usize;
 
-    println!("Generating original test signal (1kHz + 5kHz + 10kHz + 15kHz sines) at {}Hz...", sample_rate_in);
-    
+    println!(
+        "Generating original test signal (1kHz + 5kHz + 10kHz + 15kHz sines) at {sample_rate_in}Hz..."
+    );
+
     let mut original_pcm = Vec::with_capacity(num_samples);
     for i in 0..num_samples {
         let t = i as f32 / sample_rate_in as f32;
@@ -23,43 +25,45 @@ fn main() {
 
     dump_wav("1_original_source.wav", sample_rate_in, &original_pcm);
 
-    println!("Running ASRC ({}Hz -> {}Hz)...", sample_rate_in, sample_rate_opus);
+    println!("Running ASRC ({sample_rate_in}Hz -> {sample_rate_opus}Hz)...");
     let mut asrc = AsrcPllEngine::new(sample_rate_opus as f32);
     asrc.set_ratio(sample_rate_in as f32, sample_rate_opus as f32);
-    
+
     let mut post_asrc = Vec::new();
     for chunk in original_pcm.chunks(512) {
         post_asrc.extend(asrc.process_chunk(chunk));
     }
     dump_wav("2_post_asrc.wav", sample_rate_opus, &post_asrc);
 
-    println!("Running Opus Encode & Decode at {}Hz...", sample_rate_opus);
-    let encoder = OpusEncoderWrapper::new(sample_rate_opus, 192000).unwrap();
+    println!("Running Opus Encode & Decode at {sample_rate_opus}Hz...");
+    let mut encoder = OpusEncoderWrapper::new(sample_rate_opus, 192000, false).unwrap();
     let mut decoder = OpusDecoderWrapper::new(sample_rate_opus).unwrap();
 
     let mut post_opus = Vec::new();
     let mut flat_pcm = Vec::new();
     for &(l, r) in &post_asrc {
-        flat_pcm.push(l as f32);
-        flat_pcm.push(r as f32);
+        flat_pcm.push(l);
+        flat_pcm.push(r);
     }
 
     // Process in 480 frames (10ms) chunks
     for chunk in flat_pcm.chunks(960) {
-        if chunk.len() < 960 { break; } // Discard partial frame
+        if chunk.len() < 960 {
+            break;
+        } // Discard partial frame
 
         let packet = encoder.encode_vec_float(chunk, 1500).unwrap();
-        
+
         let mut decoded = vec![0.0f32; 960];
         let frames = decoder.decode_float(&packet, &mut decoded, false).unwrap();
-        
+
         for i in 0..frames {
-            post_opus.push((decoded[i*2], decoded[i*2+1]));
+            post_opus.push((decoded[i * 2], decoded[i * 2 + 1]));
         }
     }
-    
+
     dump_wav("3_post_opus_decode.wav", sample_rate_opus, &post_opus);
-    
+
     println!("Dumping complete! Please analyze the WAV files.");
 }
 

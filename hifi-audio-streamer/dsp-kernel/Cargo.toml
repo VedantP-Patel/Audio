@@ -23,5 +23,9 @@ realfft = "3.5.0"
 rustfft = "6.4.1"
 wasm-bindgen = "0.2"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom"] }
+hifi-core = { path = "../hifi-core" }
 
 
+
+[lints]
+workspace = true

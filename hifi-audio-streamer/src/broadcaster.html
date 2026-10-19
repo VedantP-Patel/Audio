@@ -1391,7 +1391,7 @@
         <div class="bg-orb bg-orb-3"></div>
         <div class="bg-orb bg-orb-4"></div>
     </div>
-    <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
+    <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true" onclick="closeSidebar()"></div>
 
     <div class="app-shell">
 
@@ -1412,16 +1412,16 @@
                 <div>
                     <div class="sb-section-label">Configuration Presets</div>
                     <div class="sb-presets">
-                        <div class="sb-preset-card active" onclick="applyPreset('float32','native',this)">
+                        <div class="sb-preset-card active" role="radio" tabindex="0" aria-checked="true" onclick="applyPreset('float32','native',this)">
                             <div class="sb-preset-tier"> Native Bit-Perfect</div>
                             <div class="sb-preset-name">32-Bit Float (Zero Quantization Loss)</div>
                         </div>
 
-                        <div class="sb-preset-card" onclick="applyPreset('int24','192000',this)">
+                        <div class="sb-preset-card" role="radio" tabindex="0" aria-checked="false" onclick="applyPreset('int24','192000',this)">
                             <div class="sb-preset-tier"> Studio Master</div>
                             <div class="sb-preset-name">24-Bit Studio PCM</div>
                         </div>
-                        <div class="sb-preset-card" onclick="applyPreset('int16','48000',this)">
+                        <div class="sb-preset-card" role="radio" tabindex="0" aria-checked="false" onclick="applyPreset('int16','48000',this)">
                             <div class="sb-preset-tier"> Lowest Latency</div>
                             <div class="sb-preset-name">16-Bit Fast Broadcast</div>
                         </div>
@@ -1471,6 +1471,8 @@
 
                                     <option value="int24"> 24-Bit Studio PCM</option>
                                     <option value="int16"> 16-Bit PCM</option>
+                                    <option value="opus"> Opus 256 kbps (Quality)</option>
+                                    <option value="opus_lowlatency"> Opus 96 kbps (Low Delay)</option>
                                 </select>
                             </div>
                             <div class="form-group">

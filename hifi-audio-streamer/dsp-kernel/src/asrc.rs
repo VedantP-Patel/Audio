@@ -67,9 +67,8 @@ impl AsrcPllEngine {
                 };
                 // Blackman-Harris window for maximum stopband attenuation (> 92 dB)
                 let n = (t as f32) / (ASRC_TAPS as f32 - 1.0);
-                let window = 0.35875 
-                    - 0.48829 * (2.0 * PI * n).cos() 
-                    + 0.14128 * (4.0 * PI * n).cos() 
+                let window = 0.35875 - 0.48829 * (2.0 * PI * n).cos()
+                    + 0.14128 * (4.0 * PI * n).cos()
                     - 0.01168 * (6.0 * PI * n).cos();
                 let coeff = sinc * window;
                 self.poly_table[p * ASRC_TAPS + t] = coeff;
@@ -87,15 +86,17 @@ impl AsrcPllEngine {
     /// Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
     pub fn set_ppm_offset(&mut self, ppm: f32) {
         // Clamp PPM to ±500 PPM for safety
-        let clamped = if ppm > 500.0 { 500.0 } else if ppm < -500.0 { -500.0 } else { ppm };
+        let clamped = ppm.clamp(-500.0, 500.0);
         self.ppm_offset = clamped;
-        self.phase_increment = (self.in_rate as f64) / (self.sample_rate as f64) * (1.0 + (clamped as f64) * 1e-6);
+        self.phase_increment =
+            (self.in_rate as f64) / (self.sample_rate as f64) * (1.0 + (clamped as f64) * 1e-6);
     }
 
     /// Set base resampling ratio (e.g., input 48000.0, output 44100.0)
     pub fn set_ratio(&mut self, input_rate: f32, output_rate: f32) {
         self.in_rate = input_rate;
-        self.phase_increment = (input_rate as f64) / (output_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
+        self.phase_increment =
+            (input_rate as f64) / (output_rate as f64) * (1.0 + (self.ppm_offset as f64) * 1e-6);
         self.is_1_to_1 = (input_rate - output_rate).abs() < 1.0;
     }
 
@@ -140,7 +141,8 @@ impl AsrcPllEngine {
             }
 
             // Calculate polyphase branch and fractional phase interpolation
-            let phase_index = ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
+            let phase_index =
+                ((self.current_phase * ASRC_PHASES as f64) as usize).min(ASRC_PHASES - 1);
             let table_offset = phase_index * ASRC_TAPS;
 
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

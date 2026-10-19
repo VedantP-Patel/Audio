@@ -3,8 +3,10 @@ import { RingBuffer } from '../audio/RingBuffer.js';
 export function runBroadcasterStressTest() {
     console.log('[BroadcasterStress] Initializing Encoder Stress Test...');
     
-    // Simulate 2MB Ring Buffer (Shared Memory)
-    const sab = new SharedArrayBuffer(2 * 1024 * 1024);
+    // Simulate 2MB Ring Buffer (Shared Memory). The header is *outside* the
+    // payload, so the allocation is header + 2^k: `RingBuffer` requires a
+    // power-of-two payload capacity, and `2 * 1024 * 1024` alone leaves 2 MiB - 256.
+    const sab = new SharedArrayBuffer(256 + 2 * 1024 * 1024);
     const ring = new RingBuffer(sab, true);
     
     let generated = 0;

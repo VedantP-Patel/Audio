@@ -1,0 +1,32 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!--
+    FIX(D1): Previously android:usesCleartextTraffic="true" in the manifest allowed
+    cleartext HTTP to any host, including the internet. This file scopes cleartext
+    traffic only to RFC-1918 private IP ranges used for LAN/USB/Hotspot connections.
+    All other traffic (internet relay server) requires TLS.
+-->
+<network-security-config>
+    <!-- Allow cleartext only to local network ranges where the HiFi broadcaster lives -->
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- USB Tethering (RNDIS) - Android assigns 192.168.42.x / 192.168.44.x -->
+        <domain includeSubdomains="true">192.168.42.0</domain>
+        <domain includeSubdomains="true">192.168.44.0</domain>
+        <!-- Windows Hotspot - always 192.168.137.x -->
+        <domain includeSubdomains="true">192.168.137.0</domain>
+        <!-- LAN Wi-Fi: 192.168.x.x -->
+        <domain includeSubdomains="true">192.168.0.0</domain>
+        <!-- LAN Wi-Fi: 10.x.x.x -->
+        <domain includeSubdomains="true">10.0.0.0</domain>
+        <!-- RFC-1918 172.16.0.0/12 -->
+        <domain includeSubdomains="true">172.16.0.0</domain>
+        <!-- Localhost (ADB USB tunnel) -->
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">127.0.0.1</domain>
+    </domain-config>
+    <!-- All other traffic (internet relay, signaling server) must use TLS -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system"/>
+        </trust-anchors>
+    </base-config>
+</network-security-config>

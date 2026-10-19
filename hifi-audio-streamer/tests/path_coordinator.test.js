@@ -7,78 +7,83 @@ import { PathCoordinator } from '../src/workers/path_coordinator.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-console.log('\n── Running v6.0.0 Network QoS Coordinator & Dynamic Shaping Verification Suite ──\n');
+// C3/U2. This suite used to assert the tier machine: "must enable 1:2 XOR Parity
+// FEC", "must select 24-bit Studio PCM format", "must dispatch DOM custom event for
+// UI/worklet sync". Every one of those assertions passed, and every one described a
+// mechanism with no consumer — FEC is deleted from this project, nothing acts on a
+// receiver-chosen `formatTag`, the only instance of this class lives in an
+// AudioWorkletGlobalScope where `window` does not exist, and `start()` used
+// `setInterval`, which does not exist there either, so `evaluateMetrics` never ran
+// outside these tests. A green suite over dead code is worse than no suite: it is
+// what let a frozen `pqs` of 1.0 be reported to the server and drawn in the
+// broadcaster UI as a link-quality score for every listener.
+//
+// What is left is measurement, so that is what is tested: the score responds to
+// impairment, recovers, refuses to score an idle link, and is marked unread until an
+// epoch has actually been evaluated.
+console.log('\n-- PathCoordinator link-quality measurement --\n');
 
-// Test 1: Verify module existence and initial state
+// 1: initial state is explicitly *not* a reading.
 {
-    const coordinator = new PathCoordinator({ sampleRate: 48000, intervalMs: 500 });
-    assert.strictEqual(coordinator.currentTier, 1, 'Initial tier must be Tier 1 (Audiophile Ultra-Lossless)');
-    assert.strictEqual(coordinator.fecDensity, '0%', 'Initial FEC density must be 0%');
-    console.log('✔ [1/3] PathCoordinator initialization and default Tier 1 ultra-lossless profile verified.');
+    const pc = new PathCoordinator({ sampleRate: 48000 });
+    assert.strictEqual(pc.hasReading, false, 'a fresh coordinator has measured nothing');
+    assert.strictEqual(pc.getSummary().pqs, 1.0, 'the initial score exists but must not be published');
+    console.log('OK [1/5] initial state is unread, not "perfect".');
 }
 
-// Test 2: Verify exact multi-tier QoS transitions based on loss rate and jitter telemetry
+// 2: an idle link is not a failing link.
 {
-    let lastAdaptationEvent = null;
-    const coordinator = new PathCoordinator({
-        sampleRate: 48000,
-        onQosAdaptation: (payload) => {
-            lastAdaptationEvent = payload;
-        }
-    });
+    const pc = new PathCoordinator();
+    assert.strictEqual(pc.recordEpoch(0, 0), null, 'an empty epoch is not scored');
+    assert.strictEqual(pc.recordEpoch(0, 12), null, 'loss with no arrivals is a stopped stream, not 100% loss');
+    assert.strictEqual(pc.hasReading, false, 'neither call counts as a reading');
+    console.log('OK [2/5] an epoch with no arrivals is refused rather than scored as total loss.');
+}
 
-    // Simulate moderate packet loss (1.5% loss, 4.0ms jitter) -> Should trigger Tier 2 Studio Protected
-    for (let i = 1; i <= 200; i++) {
-        coordinator.recordPacketArrival(i, 4.0);
+// 3: sustained loss drives the score down; recovery brings it back.
+{
+    const pc = new PathCoordinator();
+    pc.recordRtt(15);
+    pc.recordJitter(1.0);
+    for (let i = 0; i < 10; i++) pc.recordEpoch(197, 3); // ~1.5% loss
+    const degraded = pc.getSummary();
+    assert.ok(pc.hasReading, 'epochs were scored');
+    assert.ok(degraded.pqs < 0.9, `1.5% sustained loss must degrade the score, got ${degraded.pqs}`);
+    assert.ok(degraded.lossRatePercent > 1.0 && degraded.lossRatePercent < 2.0,
+        `loss rate must reflect the epoch, got ${degraded.lossRatePercent}`);
+
+    for (let i = 0; i < 200; i++) pc.recordEpoch(500, 0);
+    assert.strictEqual(pc.getSummary().pqs, 1.0, 'a clean link must recover fully');
+    assert.strictEqual(pc.getSummary().lossRatePercent, 0, 'and report no loss');
+    console.log('OK [3/5] score degrades on loss and recovers on a clean link.');
+}
+
+// 4: severe impairment is pinned low immediately, not averaged away.
+{
+    const pc = new PathCoordinator();
+    for (let i = 0; i < 100; i++) pc.recordEpoch(500, 0); // a long clean history
+    assert.strictEqual(pc.getSummary().pqs, 1.0);
+    pc.recordEpoch(90, 10); // 10% loss, one epoch
+    assert.ok(pc.getSummary().pqs <= 0.2,
+        `a link losing 10% right now must not read as good because it was good, got ${pc.getSummary().pqs}`);
+    console.log('OK [4/5] severe impairment bypasses the average.');
+}
+
+// 5: the adaptation fiction is gone and stays gone.
+{
+    const raw = fs.readFileSync(path.join(__dirname, '../src/workers/path_coordinator.ts'), 'utf8');
+    assert.ok(raw.includes('export class PathCoordinator'), 'must export PathCoordinator');
+    // Comments are stripped first: the file's own docblock names every one of these
+    // in the course of explaining why it no longer has them, and a check that a
+    // header cannot mention what it deleted is a check on prose, not on code.
+    const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    for (const dead of ['fecDensity', 'formatTag', 'currentTier', 'qos-adaptation', 'setInterval']) {
+        assert.ok(!src.includes(dead),
+            `${dead} belongs to the deleted adaptation path; nothing consumes it and it must not come back`);
     }
-    coordinator.packetsDropped = 3; // 3 / 203 ~= 1.48% loss
-    coordinator.lastJitterMs = 4.5;
-    coordinator.evaluateMetrics();
-
-    assert.ok(lastAdaptationEvent, 'must emit qos-adaptation event');
-    assert.strictEqual(coordinator.currentTier, 2, 'must transition to Tier 2 (Studio Protected Lossless)');
-    assert.strictEqual(coordinator.fecDensity, '1:2', 'must enable 1:2 XOR Parity FEC');
-    assert.strictEqual(lastAdaptationEvent.newTier, 2);
-    assert.strictEqual(lastAdaptationEvent.formatTag, 4, 'must select 24-bit Studio PCM format');
-
-    // Simulate severe network degradation (4.0% loss, 12ms jitter) -> Should trigger Tier 3 Hybrid Safe Mode
-    coordinator.packetsDropped = 10;
-    coordinator.packetsReceived = 240; // 10 / 250 = 4.0% loss
-    coordinator.lastJitterMs = 12.5;
-    coordinator.evaluateMetrics();
-
-    assert.strictEqual(coordinator.currentTier, 3, 'must transition to Tier 3 (Hybrid Safe Mode)');
-    assert.strictEqual(coordinator.fecDensity, '1:1', 'must enable 1:1 High FEC density');
-    assert.strictEqual(lastAdaptationEvent.newTier, 3);
-    assert.strictEqual(lastAdaptationEvent.formatTag, 5, 'must select Hybrid Opus/PCM format');
-
-    // Simulate recovery to pristine clean channel (< 0.1% loss, 1.2ms jitter) -> Should recover to Tier 1
-    for (let i = 0; i < 60; i++) {
-        coordinator.packetsDropped = 0;
-        coordinator.packetsReceived = 500;
-        coordinator.lastJitterMs = 1.2;
-        coordinator.lastRttMs = 15.0;
-        coordinator.evaluateMetrics();
-    }
-
-    assert.strictEqual(coordinator.currentTier, 1, 'must recover to Tier 1');
-    assert.strictEqual(coordinator.fecDensity, '0%', 'must turn off FEC on clean channel');
-    assert.strictEqual(lastAdaptationEvent.newTier, 1);
-    assert.strictEqual(lastAdaptationEvent.formatTag, 1, 'must restore 32-bit Float Native format');
-
-    console.log('✔ [2/3] Multi-tier transitions (Tier 1 <-> Tier 2 <-> Tier 3) and FEC density shaping verified.');
+    const pc = new PathCoordinator();
+    assert.strictEqual(typeof pc.start, 'undefined', 'there is no timer to start inside a worklet');
+    console.log('OK [5/5] no FEC density, no format tag, no tier, no worklet-illegal timer.');
 }
 
-// Test 3: Verify codebase wiring and DOM custom event dispatch
-{
-    const fileContent = fs.readFileSync(path.join(__dirname, '../src/workers/path_coordinator.ts'), 'utf8');
-    assert.ok(fileContent.includes('export class PathCoordinator'), 'must export PathCoordinator class');
-    assert.ok(fileContent.includes("CustomEvent('qos-adaptation'"), 'must dispatch DOM custom event for UI/worklet sync');
-    console.log('✔ [3/3] Codebase architecture and event dispatch verified.');
-}
-
-console.log('\n=============================================================');
-console.log('🚀 ALL NETWORK QOS COORDINATOR CHECKS PASSED (3/3)');
-console.log('=============================================================\n');
-
-
+console.log('\nALL PATH COORDINATOR CHECKS PASSED (5/5)\n');

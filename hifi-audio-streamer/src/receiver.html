@@ -1962,7 +1962,7 @@
     <audio id="audioOutputEl" playsinline style="display:none;"></audio>
     <audio id="bgKeepAliveAudio" playsinline loop style="display:none;" src="/silence.wav"></audio>
 
-    <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
+    <div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true" onclick="closeSidebar()"></div>
 
     <div class="app-shell">
         <!--  Left Sidebar Navigation  -->
@@ -1977,7 +1977,7 @@
 
             <div class="sidebar-nav">
                 <div class="nav-group-title">Main Navigation</div>
-                <a class="nav-item active" onclick="switchNavTab('dashboard', this)">
+                <a class="nav-item active" role="tab" tabindex="0" aria-selected="true" onclick="switchNavTab('dashboard', this)">
                     <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2">
                             <rect x="3" y="3" width="7" height="7" />
@@ -1987,14 +1987,14 @@
                         </svg></span>
                     Dashboard
                 </a>
-                <a class="nav-item" onclick="switchNavTab('telemetry', this)">
+                <a class="nav-item" role="tab" tabindex="0" aria-selected="false" onclick="switchNavTab('telemetry', this)">
                     <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2">
                             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
                         </svg></span>
                     Telemetry
                 </a>
-                <a class="nav-item" onclick="switchNavTab('hardware', this)">
+                <a class="nav-item" role="tab" tabindex="0" aria-selected="false" onclick="switchNavTab('hardware', this)">
                     <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2">
                             <rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
@@ -2004,14 +2004,14 @@
                         </svg></span>
                     Hardware
                 </a>
-                <a class="nav-item" onclick="switchNavTab('security', this)">
+                <a class="nav-item" role="tab" tabindex="0" aria-selected="false" onclick="switchNavTab('security', this)">
                     <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2">
                             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                         </svg></span>
                     Security
                 </a>
-                <a class="nav-item" onclick="switchNavTab('settings', this)">
+                <a class="nav-item" role="tab" tabindex="0" aria-selected="false" onclick="switchNavTab('settings', this)">
                     <span class="nav-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2">
                             <circle cx="12" cy="12" r="3" />
@@ -2021,32 +2021,37 @@
                     Settings
                 </a>
 
-                <div class="nav-group-title" style="margin-top:1.5rem;">Quick Presets</div>
+                <!-- C1/U1: labels and descriptions are rendered from src/presets.ts by
+                     renderPresetControls(). Nothing here states a millisecond figure,
+                     because until C3/U2 shows the measured depth there is no honest one
+                     to state — the five that used to be hardcoded here and in
+                     main-receiver.ts disagreed with each other and with the ~140 ms the
+                     chain actually measured. -->
+                <div class="nav-group-title" style="margin-top:1.5rem;">Buffering</div>
                 <div class="sb-presets" style="display:flex;flex-direction:column;gap:0.45rem;">
-                    <div class="sb-preset-card active" onclick="applySyncPreset('native', 'float32', 'auto-max', this)"
+                    <div class="sb-preset-card" data-preset="responsive" role="button" tabindex="0"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:var(--cyan);text-transform:uppercase;">
-                            Bit-Perfect Studio</div>
-                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">40ms Locked Quartz Sync</div>
+                        <div class="preset-label"
+                            style="font-size:0.72rem;font-weight:800;color:var(--cyan);text-transform:uppercase;"></div>
+                        <div class="preset-trade"
+                            style="font-size:0.68rem;font-weight:500;color:var(--text3);margin-top:0.15rem;line-height:1.35;">
+                        </div>
                     </div>
-                    <div class="sb-preset-card" onclick="applySyncPreset('esports', 'float32', 'auto-max', this)"
+                    <div class="sb-preset-card" data-preset="balanced" role="button" tabindex="0"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:#f43f5e;text-transform:uppercase;"> Esports
-                            Ultra-Fast</div>
-                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">15ms Direct Low Latency</div>
+                        <div class="preset-label"
+                            style="font-size:0.72rem;font-weight:800;color:var(--cyan);text-transform:uppercase;"></div>
+                        <div class="preset-trade"
+                            style="font-size:0.68rem;font-weight:500;color:var(--text3);margin-top:0.15rem;line-height:1.35;">
+                        </div>
                     </div>
-                    <div class="sb-preset-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
+                    <div class="sb-preset-card" data-preset="stable" role="button" tabindex="0"
                         style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:var(--amber);text-transform:uppercase;">
-                            Stability Mode</div>
-                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">150ms Jitter Buffer</div>
-                    </div>
-                    <div class="sb-preset-card" onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', this)"
-                        style="padding:0.6rem 0.8rem;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.2s;">
-                        <div style="font-size:0.6rem;font-weight:800;color:#a855f7;text-transform:uppercase;">
-                            Bluetooth Wireless</div>
-                        <div style="font-size:0.78rem;font-weight:700;color:var(--text);">200ms Jitter Shield + Wide
-                            Deadband</div>
+                        <div class="preset-label"
+                            style="font-size:0.72rem;font-weight:800;color:var(--cyan);text-transform:uppercase;"></div>
+                        <div class="preset-trade"
+                            style="font-size:0.68rem;font-weight:500;color:var(--text3);margin-top:0.15rem;line-height:1.35;">
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2071,28 +2076,14 @@
                 <span id="breadcrumbText">Dashboard</span>
             </div>
             <div class="header-controls">
-                <div class="quick-profile-bar" style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
-                    <button class="quick-pill-btn"
-                        onclick="applySyncPreset('instant', 'float32', 'instant', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="1.5ms Ultra-Fast"> Instant</button>
-                    <button class="quick-pill-btn"
-                        onclick="applySyncPreset('esports', 'float32', 'auto-max', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="3.5ms Low Latency"> Esports</button>
-                    <button class="quick-pill-btn active"
-                        onclick="applySyncPreset('native', 'float32', 'auto-max', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--cyan); background:rgba(34,211,238,0.15); color:var(--cyan); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="5ms Studio Bit-Perfect (Note: OS-mixer mediated, ensure OS sample rate matches for literal 1:1 exclusive pass-through)">
-                        Studio</button>
-                    <button class="quick-pill-btn"
-                        onclick="applySyncPreset('double', 'float64', 'auto-max', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="40ms High Stability"> Stability</button>
-                    <button class="quick-pill-btn"
-                        onclick="applySyncPreset('bluetooth', 'float32', 'bluetooth', null); setActiveQuickPill(this)"
-                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"
-                        title="200ms Wireless Shield"> Bluetooth</button>
+                <div class="quick-profile-bar" role="group" aria-label="Buffering preset"
+                    style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                    <button class="quick-pill-btn" data-preset="responsive"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"></button>
+                    <button class="quick-pill-btn" data-preset="balanced"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"></button>
+                    <button class="quick-pill-btn" data-preset="stable"
+                        style="padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-weight:700; font-size:0.72rem; cursor:pointer;"></button>
                 </div>
 
                 <div class="room-sync-box" style="display:flex; align-items:center; gap:0.4rem; padding:0.3rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,0.03); color:var(--text2); font-size:0.72rem; font-weight:600;" title="Multi-Device Room Sync Delay Offset (-50ms to +50ms)">
@@ -2142,10 +2133,11 @@
                                 <div
                                     style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:0.88rem; color:var(--cyan); margin-bottom:0.25rem;">
                                     Wi-Fi Power Saving &amp; Jitter Notice</div>
-                                <div style="font-size:0.76rem; color:var(--text2); line-height:1.45;">For sub-10ms
-                                    esports or instant latency on mobile devices and laptops, disable Wi-Fi Power Saving
-                                    Mode (WMM-PS) or keep your device plugged into power. Power saving introduces
-                                    50 of sleep-wake jitter to incoming UDP delivery.</div>
+                                <div style="font-size:0.76rem; color:var(--text2); line-height:1.45;">For the lowest
+                                    delay this receiver can reach, disable Wi-Fi Power Saving Mode (WMM-PS) or keep the
+                                    device plugged into power. Power saving adds tens of milliseconds of sleep-wake
+                                    jitter to incoming UDP delivery, and a cold radio can drop the first seconds of a
+                                    stream entirely.</div>
                             </div>
                         </div>
                         <button onclick="dismissWifiBanner()"
@@ -2162,43 +2154,34 @@
                     <div class="card-subtitle">Adjust real-time processing and synchronization settings.</div>
 
                     <!-- Tier-1 Preset Cards Grid (Up Front) -->
+                    <!-- C1/U1: the "< 45 ms" / "~55 ms" / "~60 ms" / "~150 ms" figures that
+                         used to sit here were invented; the chain measured ~140 ms with every
+                         one of them selected. Captions come from src/presets.ts now. -->
                     <div class="tier1-presets-grid"
                         style="display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:0.65rem; margin:1rem 0 1.25rem;">
-                        <button class="t1-card" onclick="applySyncPreset('instant', 'float32', 'instant', this)"
+                        <button class="t1-card" data-preset="responsive"
                             style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
-                            <div
-                                style="font-size:0.68rem; font-weight:800; color:#f43f5e; text-transform:uppercase; margin-bottom:0.2rem;">
-                                 Instant</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">&lt; 45 ms</div>
-                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Zero Buffer
-                                Pass-Through</div>
-                        </button>
-                        <button class="t1-card" onclick="applySyncPreset('esports', 'float32', 'auto-max', this)"
-                            style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
-                            <div
-                                style="font-size:0.68rem; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:0.2rem;">
-                                 Esports</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~55 ms</div>
-                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Ultra-Low Gaming Sync
+                            <div class="preset-label"
+                                style="font-size:0.78rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
                             </div>
+                            <div class="preset-trade"
+                                style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem; line-height:1.35;"></div>
                         </button>
-                        <button class="t1-card active" onclick="applySyncPreset('native', 'float32', 'auto-max', this)"
-                            style="padding:0.75rem; border:1px solid var(--cyan); border-radius:10px; background:rgba(34,211,238,0.12); text-align:left; cursor:pointer; transition:all 0.25s;">
-                            <div
-                                style="font-size:0.68rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
-                                 Studio</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~60 ms</div>
-                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Bit-Perfect Wasm DSP
-                            </div>
-                        </button>
-                        <button class="t1-card" onclick="applySyncPreset('double', 'float64', 'auto-max', this)"
+                        <button class="t1-card" data-preset="balanced"
                             style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
-                            <div
-                                style="font-size:0.68rem; font-weight:800; color:#a855f7; text-transform:uppercase; margin-bottom:0.2rem;">
-                                 Stability</div>
-                            <div style="font-size:0.82rem; font-weight:700; color:var(--text);">~150 ms</div>
-                            <div style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem;">Wireless &amp; Flaky
-                                Wi-Fi</div>
+                            <div class="preset-label"
+                                style="font-size:0.78rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
+                            </div>
+                            <div class="preset-trade"
+                                style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem; line-height:1.35;"></div>
+                        </button>
+                        <button class="t1-card" data-preset="stable"
+                            style="padding:0.75rem; border:1px solid var(--border); border-radius:10px; background:var(--surface-inset); text-align:left; cursor:pointer; transition:all 0.25s;">
+                            <div class="preset-label"
+                                style="font-size:0.78rem; font-weight:800; color:var(--cyan); text-transform:uppercase; margin-bottom:0.2rem;">
+                            </div>
+                            <div class="preset-trade"
+                                style="font-size:0.66rem; color:var(--text3); margin-top:0.2rem; line-height:1.35;"></div>
                         </button>
                     </div>
 
@@ -2209,14 +2192,22 @@
                             style="cursor:pointer; font-size:0.82rem; font-weight:700; color:var(--cyan); user-select:none;">
                              Advanced Tuning &amp; Routing Controls (Manual Buffer, DAC Output, Wake Lock)</summary>
                         <div style="margin-top:1rem; padding-top:0.8rem; border-top:1px solid rgba(255,255,255,0.05);">
+                            <!-- C1/U1: this toggle's only ever effect was to overwrite the
+                                 buffer target with 2 ms or 1.5 ms, while its own label promised
+                                 "bit-perfect transmission" and its log line claimed a third and
+                                 fourth number. The receiver cannot choose the wire format — the
+                                 broadcaster does, and the receiver reads it out of the packet
+                                 header — so the control is shown disabled with the reason
+                                 rather than left to imply an effect it never had. -->
                             <div class="param-row">
                                 <div class="param-info">
-                                    <span class="param-label">LOSSLESS SYNC</span>
-                                    <span class="param-desc">Enable bit-perfect transmission</span>
+                                    <span class="param-label">TRANSMISSION FORMAT</span>
+                                    <span class="param-desc" id="losslessDesc">Chosen by the broadcaster; read from
+                                        the stream header.</span>
                                 </div>
                                 <label class="toggle-switch">
-                                    <input type="checkbox" id="losslessToggle" checked
-                                        onchange="handleLosslessToggle(this.checked)">
+                                    <input type="checkbox" id="losslessToggle" checked disabled
+                                        aria-describedby="losslessDesc">
                                     <span class="toggle-slider"></span>
                                 </label>
                             </div>
@@ -2278,15 +2269,19 @@
                                 style="margin-top:0.8rem; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:0.7rem 0.9rem;">
                                 <div class="slider-header">
                                     <span class="param-label" style="font-size:0.85rem;">RAW BUFFER OVERRIDE
-                                        (1</span>
+                                        (REQUESTED)</span>
                                     <span id="audioBufferText"
-                                        style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">5ms</span>
+                                        style="font-family:'JetBrains Mono',monospace;font-size:0.85rem;font-weight:700;color:var(--cyan);">30&nbsp;ms</span>
                                 </div>
-                                <input type="range" id="audioBufferSlider" class="param-slider" min="1" max="256"
-                                    step="1" value="5" oninput="handleBufferSlider(this.value, true)">
+                                <input type="range" id="audioBufferSlider" class="param-slider" min="3" max="256"
+                                    step="1" value="30" aria-label="Requested buffer depth in milliseconds"
+                                    oninput="handleBufferSlider(this.value, true)">
                                 <div class="slider-marks">
-                                    <span>INSTANT (1MS)</span>
-                                    <span>STABILITY (256MS)</span>
+                                    <!-- C1/U1: this is the one place a millisecond figure is honest,
+                                         because it is the value being *requested* and the user typed
+                                         it. It is not the delivered latency; that is C3/U2. -->
+                                    <span>3&nbsp;MS REQUESTED</span>
+                                    <span>256&nbsp;MS REQUESTED</span>
                                 </div>
                             </div>
                         </div>
@@ -2404,8 +2399,8 @@
                     <div class="card-subtitle" style="margin-bottom:0.8rem;">Follow step-by-step handshake protocols to
                         verify hardware.</div>
 
-                    <div class="accordion-item open" onclick="toggleAccordion(this)">
-                        <div class="accordion-hdr">
+                    <div class="accordion-item open">
+                        <div class="accordion-hdr" role="button" tabindex="0" aria-expanded="true" onclick="toggleAccordion(this.parentElement)">
                             <div><span class="step-num">01</span> CONNECT HARDWARE</div>
                             <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2.5">
@@ -2418,8 +2413,8 @@
                         </div>
                     </div>
 
-                    <div class="accordion-item" onclick="toggleAccordion(this)">
-                        <div class="accordion-hdr">
+                    <div class="accordion-item">
+                        <div class="accordion-hdr" role="button" tabindex="0" aria-expanded="false" onclick="toggleAccordion(this.parentElement)">
                             <div><span class="step-num">02</span> INITIATE HANDSHAKE</div>
                             <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2.5">
@@ -2432,8 +2427,8 @@
                         </div>
                     </div>
 
-                    <div class="accordion-item" onclick="toggleAccordion(this)">
-                        <div class="accordion-hdr">
+                    <div class="accordion-item">
+                        <div class="accordion-hdr" role="button" tabindex="0" aria-expanded="false" onclick="toggleAccordion(this.parentElement)">
                             <div><span class="step-num">03</span> VERIFY STREAM</div>
                             <span class="chevron"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2.5">
@@ -2582,9 +2577,12 @@
                         <div>
                             <div class="tel-hdr"><span>WORKLET BUFFER</span> <span style="color:var(--amber)"></span>
                             </div>
-                            <div class="tel-val" id="visilySignalVal">20 ms Locked</div>
+                            <div class="tel-val" id="visilySignalVal">&mdash;</div>
                         </div>
-                        <div class="tel-status" style="color:var(--green)"> LOW LATENCY DIRECT</div>
+                        <!-- C1/U1: this read "LOW LATENCY DIRECT" unconditionally, including
+                             with no stream connected. Nothing updates it, so it is a caption
+                             for the field rather than a verdict on it. -->
+                        <div class="tel-status" style="color:var(--text3)">Requested depth</div>
                     </div>
 
                     <div class="telemetry-card">
@@ -2607,9 +2605,9 @@
                     <div class="telemetry-card">
                         <div>
                             <div class="tel-hdr"><span>FRAME DELAY</span> <span style="color:var(--teal)"></span></div>
-                            <div class="tel-val" id="metricLatency" style="color:var(--teal)">0 ms</div>
+                            <div class="tel-val" id="metricLatency" style="color:var(--teal)">&mdash;</div>
                         </div>
-                        <div class="tel-status" style="color:var(--text3)" id="targetDepthText"> 40 ms Target</div>
+                        <div class="tel-status" style="color:var(--text3)" id="targetDepthText">Target &mdash;</div>
                     </div>
 
                     <div class="telemetry-card">
@@ -2651,7 +2649,7 @@
 
                         <div class="hw-grid">
                             <div class="hw-item">
-                                <div class="hw-label"><span>BUFFER DEPTH</span> <span id="cpuLoadText">20 ms</span>
+                                <div class="hw-label"><span>BUFFER DEPTH</span> <span id="cpuLoadText">&mdash;</span>
                                 </div>
                                 <div class="hw-track">
                                     <div class="hw-fill" id="cpuBar" style="width:50%;background:var(--cyan);"></div>
@@ -2697,7 +2695,7 @@
 
         <!-- Mobile Bottom Navigation Bar (Visible only on <= 768px) -->
         <nav class="mobile-tab-bar">
-            <a class="mobile-tab-item active" data-tab="live" onclick="switchMobileTab('live')">
+            <a class="mobile-tab-item active" data-tab="live" role="tab" tabindex="0" aria-selected="true" onclick="switchMobileTab('live')">
                 <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2.5">
                         <circle cx="12" cy="12" r="10" />
@@ -2705,14 +2703,14 @@
                     </svg></span>
                 <span>Live Sync</span>
             </a>
-            <a class="mobile-tab-item" data-tab="params" onclick="switchMobileTab('params')">
+            <a class="mobile-tab-item" data-tab="params" role="tab" tabindex="0" aria-selected="false" onclick="switchMobileTab('params')">
                 <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2.5">
                         <path d="M12 20v-6M6 20V10M18 20V4" />
                     </svg></span>
                 <span>DSP &amp; EQ</span>
             </a>
-            <a class="mobile-tab-item" data-tab="stats" onclick="switchMobileTab('stats')">
+            <a class="mobile-tab-item" data-tab="stats" role="tab" tabindex="0" aria-selected="false" onclick="switchMobileTab('stats')">
                 <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2.5">
                         <line x1="18" y1="20" x2="18" y2="10" />
@@ -2721,7 +2719,7 @@
                     </svg></span>
                 <span>Telemetry</span>
             </a>
-            <a class="mobile-tab-item" data-tab="guide" onclick="switchMobileTab('guide')">
+            <a class="mobile-tab-item" data-tab="guide" role="tab" tabindex="0" aria-selected="false" onclick="switchMobileTab('guide')">
                 <span class="mobile-tab-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2.5">
                         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
@@ -2754,17 +2752,13 @@
     </div>
 
     <!-- Socket.IO and Audio Engine JavaScript -->
-    <script type="module" src="/main-receiver.ts"></script><div id="profileSuggestionToast"
-        style="display:none; position:fixed; bottom:80px; right:24px; z-index:10000; background:linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,41,59,0.95)); border:1px solid var(--cyan); border-radius:12px; padding:16px 20px; box-shadow:0 10px 30px rgba(0,0,0,0.5); max-width:380px; align-items:center; justify-content:space-between; gap:16px; backdrop-filter:blur(10px);">
-        <span id="profileSuggestionText"
-            style="font-size:0.85rem; color:#fff; line-height:1.4; font-weight:500;"></span>
-        <div style="display:flex; gap:8px; flex-shrink:0;">
-            <button id="profileSuggestionBtn"
-                style="background:var(--cyan); color:#000; font-weight:700; border:none; border-radius:6px; padding:6px 12px; font-size:0.8rem; cursor:pointer; transition:all 0.2s;">Apply</button>
-            <button onclick="document.getElementById('profileSuggestionToast').style.display='none'"
-                style="background:transparent; color:rgba(255,255,255,0.6); border:1px solid rgba(255,255,255,0.2); border-radius:6px; padding:6px 10px; font-size:0.8rem; cursor:pointer;">Dismiss</button>
-        </div>
-    </div>
+    <script type="module" src="/main-receiver.ts"></script>
+    <!-- C1/U1: the unprompted "Switch to Esports (3ms) profile" / "Stability (150ms)" toast
+         lived here. It interrupted the user to recommend a setting whose advertised value was
+         off by ~50x against the measured chain, and its Apply button called a
+         `selectPresetCard` that is not defined anywhere in the bundle — so the one action it
+         offered threw. Removed rather than retuned: a suggestion is only worth making once
+         C3/U2 can show the number that motivates it. -->
 
     <!-- Sonar Room Acoustic Calibration Modal -->
     <div id="sonarModal"

@@ -2,10 +2,25 @@ import { readFileSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import assert from 'assert';
+// RT-08: the player's constructor builds a `DrainBudget`. The eval below strips
+// every `import` line out of the source, so the real class has to be reachable as
+// a global — the real one rather than a stub, since it is plain arithmetic with no
+// worklet dependencies and a stub would only be a second thing to keep in step.
+import { DrainBudget } from '../src/audio-worklets/drain-budget.ts';
+// `pcm-player.ts` used to be TypeScript in name only — it carried `// @ts-nocheck`
+// and contained no type syntax, so handing the raw text to `new Function` worked
+// by accident. Now that the file declares its fields (which is what caught the
+// four worklet messages routed to methods that did not exist), the text has to
+// have its types stripped before it can be evaluated. Node's own stripper is used
+// rather than the TypeScript compiler API: the installed `typescript` is 7.x, whose
+// package exports only `version`, so `ts.transpileModule` no longer exists.
+import { stripTypeScriptTypes } from 'node:module';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const pcmPlayerCode = readFileSync(resolve(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
+const pcmPlayerCode = stripTypeScriptTypes(
+    readFileSync(resolve(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8'),
+);
 
 global.sampleRate = 48000;
 let registeredClass = null;
@@ -15,7 +30,12 @@ class AudioWorkletProcessor {
         this.port = { postMessage: () => {} };
     }
 }
-global.AudioWorkletProcessor = AudioWorkletProcessor; global.PathCoordinator = class { constructor() {} processQoS() {} evaluateMetrics() {} consumeStats() { return {}; } }; global.AudioCrypto = class { constructor() {} static from_key() { return new global.AudioCrypto(); } decrypt_frame() { return false; } };
+global.AudioWorkletProcessor = AudioWorkletProcessor;
+global.PathCoordinator = class { constructor() {} processQoS() {} evaluateMetrics() {} consumeStats() { return {}; } };
+global.DrainBudget = DrainBudget;
+// No `AudioCrypto` stub: that type is gone. The player's decryption is
+// `FatKernel::set_crypto_key` + `push_packet` inside the kernel, exercised for
+// real in tests/e2ee_crypto.test.mjs.
 
 {
     const fn = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', pcmPlayerCode.replace(/import .*/g, ''));

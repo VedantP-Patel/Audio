@@ -6,6 +6,10 @@ import dspInit, { EcdhKeypair, decrypt_master_key } from './dsp/dsp-kernel.js';
 import pcmPlayerWorkletUrl from './audio-worklets/pcm-player.ts?worker&url';
 import VisualizerWorker from './workers/visualizer.worker?worker';
 import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protocol.js';
+import { PRESETS, DEFAULT_PRESET, resolvePreset, presetById, presetNearestMs, workletProfileForMs } from './presets.js';
+// C5/U4: the blocking `alert()` calls this file used to make are gone. They ran a nested
+// event loop in the tab that owns the AudioContext, and every site could fire mid-stream.
+import { notify, notifyError, markUnavailable } from './ui/notify.js';
 
         /**
          * Detect Wasm SIMD support once and pick the matching DSP kernel bundle.
@@ -217,13 +221,17 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         const elLat = document.getElementById('metricLatency'); if (elLat) elLat.textContent = `${approxBufMs} ms${hwStr}`;
                     }
 
+                    // C1/U1: `LookAheadBuffer` is the depth this receiver *asked* for, so it
+                    // is labelled "requested" rather than presented as a delivered or
+                    // "Locked" latency. The delivered figure is the worklet's occupancy plus
+                    // everything upstream of it, and wiring that here is C3/U2.
                     const depthMs = Math.round(LookAheadBuffer * 1000);
                     const container = LookAheadBuffer > 0.018 ? '64-Bit Float PCM' : '32-Bit Float PCM';
-                    const ct = document.getElementById('cpuLoadText'); if (ct) ct.textContent = `${depthMs} ms`;
-                    const cb = document.getElementById('cpuBar'); if (cb) cb.style.width = `${Math.min(100, Math.round((depthMs / 45) * 100))}%`;
+                    const ct = document.getElementById('cpuLoadText'); if (ct) ct.textContent = `${depthMs} ms req.`;
+                    const cb = document.getElementById('cpuBar'); if (cb) cb.style.width = `${Math.min(100, Math.round((depthMs / 120) * 100))}%`;
                     const mt = document.getElementById('memLoadText'); if (mt) mt.textContent = container;
                     const vf = document.getElementById('visilyFreqVal'); if (vf) vf.textContent = activeSampleRate ? `${(activeSampleRate / 1000).toFixed(1)} kHz Quartz` : '48.0 kHz Quartz';
-                    const vs = document.getElementById('visilySignalVal'); if (vs) vs.textContent = `${depthMs} ms Locked`;
+                    const vs = document.getElementById('visilySignalVal'); if (vs) vs.textContent = `${depthMs} ms requested`;
 
                     // Phase 2 ( Multi-Room Perceptual Clock Ping
                     if (_healthCheckCounter === 0 && socket && socket.connected) {
@@ -253,21 +261,21 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                                 socket.emit('network-stats', {
                                     burstLossRate: window._burstLossRate || 0,
                                     bandwidthEstimate: Math.round(((totalBytesReceived - lastBytesReceived) * 8) / tickMs) || 0,
-                                    fecEnabled: window._fecEnabled !== false,
                                     rtt: rtt || 0,
                                     jitter: jitter || 0,
                                     packetsLost: packetsLost || 0,
-                                    hitlessDedup: window._latestHitlessDedup || 0,
-                                    ptpTransitMs: window._latestPtpTransitMs || 0
+                                    bufferMs: window._latestBufferMs || 0,
+                                    // Only when the worklet has actually scored an epoch.
+                                    ...(typeof window._latestPqs !== 'undefined' ? { pqs: window._latestPqs } : {})
                                 });
                             }
-                            if (!window._profileSuggestionShown && rtt > 0 && rtt < 12 && jitter < 2 && depthMs > 12) {
-                                showProfileSuggestion('esports', ` Ultra-low RTT (${rtt}ms) & Jitter (${jitter}ms) detected! Switch to Esports (3ms) profile for instant sync?`);
-                                window._profileSuggestionShown = true;
-                            } else if (!window._profileSuggestionShown && (packetsLost > 5 || jitter > 25) && depthMs < 40) {
-                                showProfileSuggestion('double', ` High Jitter (${jitter}ms / ${packetsLost} lost) detected. Switch to Stability (150ms) profile to eliminate dropouts?`);
-                                window._profileSuggestionShown = true;
-                            }
+                            // C1/U1: two `showProfileSuggestion` calls stood here, offering
+                            // "Switch to Esports (3ms)" and "Stability (150ms)". Both figures
+                            // were fabricated — the measured chain is ~140 ms whichever is
+                            // selected — and a user who took the advice and heard no change
+                            // learned that the controls do nothing. Nothing suggests a preset
+                            // now; the network stats above are reported as-is, and C3/U2 is
+                            // where a measured depth earns the right to prompt.
                         }).catch(() => { });
                     }
                 }
@@ -284,9 +292,65 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         function stopAudioHealthCheck() { }
 
         let reconnectDelay = 10000;
-        function resetAudioTimeout() {
+
+        /**
+         * C2/M6 — the cold-start dead window, made visible.
+         *
+         * Measured: a 2 s stream produced **zero** received packets, while the identical
+         * 15 s stream with a concurrent `ping` keeping the radio warm produced 236
+         * packets in its first second. The Android receiver's 1 Hz keepalive (Phase A)
+         * is the fix for the *cause*; this is the fix for the *symptom on the clients
+         * that cannot keep a foreign radio awake*. Until this, the browser said
+         * "Ready" — which reads as working — for the entire silent window, and only
+         * after **10 s** did `scheduleAudioTimeout` admit anything was wrong.
+         *
+         * So: from the moment the transport is up until the first byte of audio, the
+         * status counts the wait out loud. First packet clears it (`resetAudioTimeout`
+         * is called on every buffer, so it is the natural hook).
+         */
+        let audioWaitTimer = null;
+        let audioWaitStart = 0;
+        function startAudioWaitIndicator() {
+            if (audioWaitTimer) return;
+            audioWaitStart = Date.now();
+            audioWaitTimer = setInterval(() => {
+                if (!isReceiving) { stopAudioWaitIndicator(); return; }
+                const secs = Math.floor((Date.now() - audioWaitStart) / 1000);
+                // Below a second this would just flicker; a stream that starts
+                // normally never shows this at all, which is the intent.
+                if (secs < 1) return;
+                const ts = document.getElementById('topStatusText');
+                if (ts) ts.textContent = `Connecting — waiting for audio (${secs}s)`;
+                const pill = document.getElementById('readyPillText');
+                if (pill) pill.textContent = 'WAITING FOR AUDIO';
+                if (secs === 3) {
+                    logEvent('WARN', 'No audio yet 3s after the transport came up — on Wi-Fi this is usually the sender-side radio leaving power-save.');
+                }
+            }, 500);
+        }
+        function stopAudioWaitIndicator(pipe = '') {
+            if (!audioWaitTimer) return;
+            clearInterval(audioWaitTimer);
+            audioWaitTimer = null;
+            // `_statusUpdatedOnce` fires exactly once per page life, so on a *re*connect
+            // nothing else would overwrite the counter — it would sit frozen at
+            // "waiting for audio (4s)" over a stream that had resumed. Clear our own
+            // text here and leave anyone else's alone.
+            const suffix = pipe ? ` (${pipe})` : '';
+            const ts = document.getElementById('topStatusText');
+            if (ts && ts.textContent.includes('waiting for audio')) {
+                ts.textContent = `LOSSLESS SYNC ACTIVE${suffix}`;
+            }
+            const pill = document.getElementById('readyPillText');
+            if (pill && pill.textContent === 'WAITING FOR AUDIO') {
+                pill.textContent = `SYNC ACTIVE  STREAMING${suffix}`;
+            }
+        }
+
+        function resetAudioTimeout(pipe = '') {
             lastAudioReceivedTime = Date.now();
             reconnectDelay = 10000;
+            stopAudioWaitIndicator(pipe);
             if (audioTimeoutTimer) clearTimeout(audioTimeoutTimer);
             scheduleAudioTimeout();
         }
@@ -297,6 +361,9 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 logEvent('WARN', `No audio stream packets received  auto-healing (rebuilding peer). Next retry in ${Math.round(reconnectDelay/1000)}s.`);
                 const ts = document.getElementById('topStatusText'); if (ts) ts.textContent = ' No audio  reconnecting';
                 const sr = document.getElementById('statusRing'); if (sr) sr.classList.remove('connected');
+                // The wait counter resumes with the rebuilt peer, so the user sees the
+                // retry counting rather than a static "reconnecting" that never moves.
+                startAudioWaitIndicator();
                 // Self-heal instead of just warning: silence means the transport died.
                 // Rebuild the peer and rejoin so the stream comes back without user action.
                 try {
@@ -510,6 +577,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                     if (!socket.connected) socket.connect();
                     isReceiving = true;
                     window.isReceiving = true;
+                    startAudioWaitIndicator();
                     return; // Bypass Web Audio Engine setup
                 }
 
@@ -551,10 +619,11 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                     startTelemetry();
                     startVisualizer();
                     startAudioHealthCheck();
+                    startAudioWaitIndicator();
                 }).catch(err => {
                     console.error('Failed to initialize receiver:', err);
                     logEvent('ERR', `Audio engine start failed: ${err.message}`);
-                    alert('Audio initialization failed: ' + err.message);
+                    notifyError(err.message || String(err), 'Audio initialization failed');
                 });
             } else {
                 disconnectSync();
@@ -1272,9 +1341,19 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 playerNode = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
                 if (window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
                     try {
+                        // 256-byte header + a power-of-two payload, which
+                        // `RingBuffer` requires: both sides derive a byte offset by
+                        // reducing a free-running 32-bit counter modulo the payload
+                        // capacity, and the counter's wrap at 2^32 only lands on
+                        // offset 0 when the capacity divides it.
                         const sharedBuf = new SharedArrayBuffer(256 + 512 * 1024);
+                        // Constructed before the worklet is told about the buffer:
+                        // the constructor validates the geometry, and handing the
+                        // worklet a ring this side has rejected would leave it
+                        // draining a buffer nothing ever writes to.
+                        const ring = new RingBuffer(sharedBuf, true);
                         playerNode.port.postMessage({ type: 'INIT_SHARED_BUFFER', sharedBuffer: sharedBuf });
-                        (window as any)._playerRingBuffer = new RingBuffer(sharedBuf, true);
+                        (window as any)._playerRingBuffer = ring;
                     } catch (eSAB) {
                         console.warn('SharedArrayBuffer init failed on receiver:', eSAB);
                         (window as any)._playerRingBuffer = null;
@@ -1309,19 +1388,32 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         if (isReceiving && isVisualizerActive && !animFrameId && document.visibilityState === 'visible') { startVisualizer(); }
                         const curDropped = data.droppedPackets || 0;
                         const curReceived = data.receivedPackets || 1;
+                        const curUnderruns = data.underruns || 0;
                         const deltaDropped = Math.max(0, curDropped - (window._prevDropped || 0));
                         const deltaReceived = Math.max(1, curReceived - (window._prevReceived || 0));
+                        // C3/U2: underruns need the same delta treatment as drops, so a
+                        // stream that recovered stops being reported as broken.
+                        window._prevUnderrunDelta = Math.max(0, curUnderruns - (window._prevUnderruns || 0));
+                        window._prevUnderruns = curUnderruns;
                         window._prevDropped = curDropped;
                         window._prevReceived = curReceived;
+                        // The report cadence is 2 Hz, so a per-second rate is the delta
+                        // doubled. Kept as a rate rather than a total because a total is
+                        // not something a user can act on mid-stream.
+                        window._lossPerSec = (deltaDropped + window._prevUnderrunDelta) * 2;
                         window._burstLossRate = deltaDropped / Math.max(1, deltaReceived + deltaDropped);
-                        window._fecEnabled = data.fecEnabled !== false;
+                        // C3/U2: `fecEnabled`, `tier`, `hitlessDedup` and `ptpTransitMs`
+                        // were read here and defaulted to `true` / `1` / `0` / `0`. No
+                        // producer for any of them exists — FEC was deleted from this
+                        // project, the QoS tier machinery it belonged to is gone with it,
+                        // and there is no dedup or PTP path — so the defaults were being
+                        // reported to the server as measurements. `pqs` is now a real
+                        // reading or absent; absent stays absent rather than becoming 1.0.
                         window._latestDriftPpm = data.driftPpm || 0;
                         window._latestBufferMs = data.bufferMs || 0;
                         window._latestTargetMs = data.targetMs || data.bufferMs || 0;
-                        window._latestPqs = data.pqs !== undefined ? data.pqs : 1.0;
-                        window._latestTier = data.tier || 1;
-                        window._latestHitlessDedup = data.hitlessDedup || 0;
-                        window._latestPtpTransitMs = data.ptpTransitMs || 0;
+                        if (typeof data.pqs !== 'undefined') window._latestPqs = data.pqs;
+                        if (typeof data.linkJitterMs !== 'undefined') window._latestLinkJitterMs = data.linkJitterMs;
                         const hwLatMs = audioCtx ? ((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000 : 0;
                         const hwStr = hwLatMs > 0 ? ` (+${hwLatMs.toFixed(1)} ms HW)` : '';
                         const cb = document.getElementById('chipBuffer'); if (cb) cb.textContent = `${data.bufferMs} ms${hwStr}`;
@@ -1347,20 +1439,41 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         const totalDrops = (data.underruns || 0) + (data.droppedPackets || 0);
                         const actualTrims = (data.outOfOrderPackets || 0);
                         if (elHealth) {
+                            // C3/U2: this used to read "100% Bit-Perfect (Active Sync)"
+                            // unconditionally, because `underruns`/`droppedPackets`/
+                            // `outOfOrderPackets` were names the worklet never sent, so
+                            // both counters above were always 0. They are real now, and
+                            // the verdict is graded on the *recent* window rather than
+                            // the session total — one dropped packet in the first second
+                            // of a two-hour session is not a permanent failure, and a
+                            // session-cumulative counter can never recover, so it would
+                            // have replaced a permanent lie with a permanent accusation.
                             const isOsResampled = (audioCtx && audioCtx.sampleRate !== activeSampleRate);
-                            if (totalDrops === 0 && actualTrims === 0) {
+                            const lossPct = window._burstLossRate * 100;
+                            const recentlyClean = deltaDropped === 0 && window._prevUnderrunDelta === 0;
+                            if (recentlyClean) {
                                 if (isOsResampled) {
                                     elHealth.textContent = `Near-Bit-Perfect (${audioCtx.sampleRate}Hz OS Mixer)`;
                                     elHealth.style.color = 'var(--amber)';
                                     elHealth.title = `Browser output mediated by OS mixer at ${audioCtx.sampleRate}Hz instead of target ${activeSampleRate}Hz.`;
                                 } else {
-                                    elHealth.textContent = data.driftPpm === 0 ? '100% Bit-Perfect (Quartz Locked)' : '100% Bit-Perfect (Active Sync)';
+                                    // "Bit-perfect" is a claim about the *sample path*,
+                                    // and it stops being true the moment the ASRC is
+                                    // resampling — which, per the drift readout beside
+                                    // it, it usually is. Hence the two wordings.
+                                    const locked = Math.abs(data.driftPpm || 0) < 1;
+                                    elHealth.textContent = locked
+                                        ? 'Bit-perfect  clock locked'
+                                        : `Lossless  resampling ${data.driftPpm >= 0 ? '+' : ''}${data.driftPpm} PPM`;
                                     elHealth.style.color = 'var(--green)';
-                                    elHealth.title = 'Bit-perfect float processing within browser sandbox boundary.';
+                                    elHealth.title = locked
+                                        ? 'No resampling and no loss in the last window: samples reach the output as sent.'
+                                        : 'No loss, but the ASRC is correcting a clock difference, so output samples are interpolated rather than identical to those sent.';
                                 }
                             } else {
-                                elHealth.textContent = `${totalDrops} Drops / ${actualTrims} Out-of-Order`;
-                                elHealth.style.color = totalDrops > 5 ? '#ef4444' : '#f59e0b';
+                                elHealth.textContent = `${lossPct.toFixed(2)}% loss now  ${totalDrops} total / ${actualTrims} reordered`;
+                                elHealth.style.color = lossPct > 0.5 ? '#ef4444' : '#f59e0b';
+                                elHealth.title = `${data.droppedPackets || 0} packets lost and ${data.underruns || 0} buffer underruns since this stream started.`;
                             }
                         }
                         if (elDrift) {
@@ -1375,9 +1488,21 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         }
                         if (elUnder) {
                             const dedupStr = data.hitlessDedup > 0 ? ` (${data.hitlessDedup} Hitless Dedup)` : '';
-                            if (totalDrops === 0 && actualTrims === 0) { elUnder.textContent = ` 0 Realigns${dedupStr}`; elUnder.style.color = 'var(--green)'; }
-                            else if (data.droppedPackets > 0 || data.outOfOrderPackets > 0) { elUnder.textContent = ` ${data.droppedPackets || 0} Lost / ${data.outOfOrderPackets || 0} Reordered${dedupStr}`; elUnder.style.color = '#ef4444'; }
-                            else { elUnder.textContent = ` ${totalDrops} Drops${dedupStr}`; elUnder.style.color = '#ef4444'; }
+                            // Session totals are right here — this is the counter card,
+                            // not the verdict — but the colour follows the recent window
+                            // so it clears when the stream does.
+                            const lost = data.droppedPackets || 0;
+                            const reordered = data.outOfOrderPackets || 0;
+                            const under = data.underruns || 0;
+                            if (lost === 0 && reordered === 0 && under === 0) {
+                                elUnder.textContent = ` 0 lost / 0 underruns${dedupStr}`;
+                                elUnder.style.color = 'var(--green)';
+                            } else {
+                                elUnder.textContent = ` ${lost} lost / ${reordered} reordered / ${under} underruns${dedupStr}`;
+                                const settled = deltaDropped === 0 && window._prevUnderrunDelta === 0;
+                                elUnder.style.color = settled ? '#f59e0b' : '#ef4444';
+                                if (settled) elUnder.title = 'Totals for this stream; nothing lost in the last second.';
+                            }
                         }
                         if (elTarget) elTarget.textContent = ` ${data.targetMs || 15} ms Target`;
                     }
@@ -1391,8 +1516,22 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 setupScriptProcessorFallback(err.message || err || 'module load failed');
             }
             if (playerNode && playerNode.port) {
-                const savedProfile = localStorage.getItem('audio_buffer_mode') || 'auto';
-                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile: savedProfile }));
+                // DEL-9 / CF-5: this read `localStorage.getItem('audio_buffer_mode')`, a key
+                // nothing in the tree ever writes — so the restore was a constant `'auto'`
+                // dressed as a preference, and it sent `profile` with no `targetMs`, leaving
+                // the depth to the worklet's `rates` table instead of to the stored value.
+                // The real key is `hifi_rx_buffer_ms` (saveReceiverPrefs), the depth is
+                // authoritative, and the profile name is derived from it through the one
+                // table in presets.ts rather than guessed alongside it.
+                const restoredMs = Number(localStorage.getItem('hifi_rx_buffer_ms'));
+                const startMs = Number.isFinite(restoredMs) && restoredMs > 0
+                    ? restoredMs
+                    : presetById(DEFAULT_PRESET).targetMs;
+                playerNode.port.postMessage(normalizeWorkletMessage({
+                    command: 'set-profile',
+                    profile: workletProfileForMs(startMs),
+                    targetMs: startMs,
+                }));
                 fetch(dspKernelUrl() + '?v=21').then(res => res.arrayBuffer()).then(wasmBytes => {
                     if (playerNode && playerNode.port) {
                         playerNode.port.postMessage(normalizeWorkletMessage({ command: 'init-dsp-kernel', wasmBytes }));
@@ -1413,6 +1552,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 } catch (e) {}
             }
             isReceiving = false; window.isReceiving = false; remotePeerId = null; pendingIceCandidates.length = 0;
+            stopAudioWaitIndicator();
             _statusUpdatedOnce = false; _cachedTopStatus = null; _cachedPillText = null; _fallbackLoggedOnce = false;
             lastUdpPacketTime = 0; // P9: reset so TCP fallback isn't blocked on rapid reconnect
             stopKeepAlive(); stopSwPing(); stopAudioHealthCheck();
@@ -1547,7 +1687,7 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             }
 
             totalBytesReceived += u8.byteLength;
-            resetAudioTimeout();
+            resetAudioTimeout(pipeType);
             if (handshakeWatchdogTimer) { clearTimeout(handshakeWatchdogTimer); handshakeWatchdogTimer = null; }
 
             if (!_statusUpdatedOnce) {
@@ -1557,7 +1697,12 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 const isNonIdleStatus = topTxt.includes('Establishing') || topTxt.includes('Waiting') ||
                     topTxt.includes('Ready') || topTxt.includes('AudioWorklet Failed') ||
                     topTxt.includes('Negotiating') || topTxt.includes('Connected') ||
-                    topTxt.includes('SYNC ACTIVE');
+                    topTxt.includes('SYNC ACTIVE') ||
+                    // C2/M6's wait counter and the auto-heal notice are both states the
+                    // first packet must be allowed to clear. Omitting them here would
+                    // leave "waiting for audio (4s)" frozen on screen over a stream
+                    // that had started.
+                    topTxt.includes('Connecting') || topTxt.includes('reconnecting');
                 if (_cachedTopStatus && isNonIdleStatus) {
                     _cachedTopStatus.textContent = fallbackScriptNode ? `FALLBACK SYNC ACTIVE (${pipeType})` : `LOSSLESS SYNC ACTIVE (${pipeType})`;
                     const pillTxt = _cachedPillText ? _cachedPillText.textContent : '';
@@ -1573,13 +1718,26 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
 
             const headerOffset = u8.byteOffset;
             const headerView = u8;
-            const hasFec1 = (headerView[0] & 0x80) !== 0;
-            const hasFec2 = (headerView[0] & 0x40) !== 0;
-            const hasPtp = (headerView[0] & 0x20) !== 0;
-            const formatTag = headerView[0] & 0x1F;
-            const headerLen = 16;
-            const sampleRateCode = (headerView[1] | (headerView[2] << 8) | (headerView[3] << 16)) >>> 0;
-            const sequenceNumber = (headerView[4] | (headerView[5] << 8) | (headerView[6] << 16) | (headerView[7] << 24)) >>> 0;
+            // Byte 24 is flags in the high nibble and format in the low one:
+            // 0x80/0x40 mark the appended FEC parity copies, 0x20 a PTP timestamp.
+            // This read the whole byte, and the browser sender sets 0x20 on every
+            // packet — so none of the branches below ever matched a browser stream
+            // and int24/float32 both fell through to the 16-bit decoder, which
+            // reads 6- and 8-byte frames four bytes at a time: full-scale noise at
+            // 1.5x and 2x speed. `AudioFormat::from_tag` in hifi-core masks with
+            // 0x0F, and is the authority on what each value means.
+            const formatByte = headerView[24];
+            const formatTag = formatByte & 0x0F;
+            // Likewise hard-coded `false` before, so the parity copies were decoded
+            // as if they were audio — the tail of every packet was a loud repeat.
+            const hasFec1 = (formatByte & 0x80) !== 0;
+            const hasFec2 = (formatByte & 0x40) !== 0;
+            const headerLen = 32;
+            const sampleRateCode = (headerView[25] | (headerView[26] << 8) | (headerView[27] << 16)) >>> 0;
+            // sequence number is Big Endian u16 at [2] and epoch at [28]
+            const seqLow = (headerView[2] << 8) | headerView[3];
+            const epoch = (headerView[28] << 24) | (headerView[29] << 16) | (headerView[30] << 8) | headerView[31];
+            const sequenceNumber = (epoch * 65536 + seqLow) >>> 0;
 
             // O(1) 512-bit Bitmask Sliding Window Deduplication
             if (!window._receiverDedupState) {
@@ -1663,7 +1821,9 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             if (playerNode && playerNode.port) {
                 if (formatTag === 3) activeFormatText = ` 64-Bit Float Oversampled / ${activeSampleRate}Hz`;
                 else if (formatTag === 4) activeFormatText = ` 24-Bit Studio PCM / ${activeSampleRate}Hz`;
-                else if (formatTag === 5) activeFormatText = ` Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
+                else if (formatTag === 2) activeFormatText = ` 32-Bit Integer PCM / ${activeSampleRate}Hz`;
+                else if (formatTag === 5) activeFormatText = ` Opus / ${activeSampleRate}Hz`;
+                else if (formatTag === 6) activeFormatText = ` FLAC Lossless / ${activeSampleRate}Hz`;
                 else if (formatTag === 1) activeFormatText = ` 32-Bit Float Native / ${activeSampleRate}Hz`;
                 else activeFormatText = ` 16-Bit PCM / ${activeSampleRate}Hz`;
 
@@ -1677,6 +1837,23 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
 
             let frameCount;
             let L, R;
+            // The ScriptProcessor fallback has no decryptor — decryption lives in the
+            // WASM kernel behind `playerNode` above. A sealed packet reaching here is
+            // ciphertext plus a 16-byte Poly1305 tag, and every branch below would
+            // read it as samples: uniformly distributed bytes are full-scale noise in
+            // any PCM layout, at listening volume. `FORMAT_FLAG_ENCRYPTED` (0x10) in
+            // hifi-core is stamped by the sender inside the authenticated header, so
+            // this is the one reliable way to tell — the length cannot say, since a
+            // sealed int16 payload is still a whole number of frames.
+            if ((formatByte & 0x10) !== 0) {
+                const w = window as any;
+                w._receiverSealedDropCount = (w._receiverSealedDropCount || 0) + 1;
+                if (w._receiverSealedDropCount === 1) {
+                    logEvent('ERROR', 'Encrypted stream received, but this browser fell back to ScriptProcessor, which cannot decrypt. Audio is muted rather than played as noise. AudioWorklet + SharedArrayBuffer (a secure context) is required for E2EE playback.');
+                    activeFormatText = ` ENCRYPTED (needs AudioWorklet) / ${activeSampleRate}Hz`;
+                }
+                return;
+            }
             let payloadLen = (ab.byteLength - headerLen);
             if (hasFec1 && hasFec2) payloadLen = Math.floor((ab.byteLength - headerLen) / 3);
             else if (hasFec1) payloadLen = Math.floor((ab.byteLength - headerLen) / 2);
@@ -1698,30 +1875,23 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                     R[i] = (b0R | (b1R << 8) | b2R) * inv8388608;
                 }
                 activeFormatText = ` 24-Bit Studio PCM / ${activeSampleRate}Hz`;
-            } else if (formatTag === 5) {
-                frameCount = Math.floor(payloadLen / 6);
+            } else if (formatTag === 2) {
+                frameCount = (payloadLen >> 2) >> 1;
+                const samples = new Int32Array(ab, headerLen, frameCount * 2);
                 L = new Float32Array(frameCount); R = new Float32Array(frameCount);
-                const bytes = new Uint8Array(ab, headerLen);
-                const dv = new DataView(ab);
-                const hasResidual = (ab.byteLength >= headerLen + frameCount * 6);
-                let bPtr = 0;
-                let resPtr = frameCount * 2;
-                for (let i = 0; i < frameCount; i++) {
-                    const baseL_int = bytes[bPtr++] - 128;
-                    const baseR_int = bytes[bPtr++] - 128;
-                    const baseL_float = baseL_int / 127.0;
-                    const baseR_float = baseR_int / 127.0;
-                    if (hasResidual && (headerLen + resPtr + 4) <= ab.byteLength) {
-                        const diffL = dv.getInt16(headerLen + resPtr, true) / 32767.0; resPtr += 2;
-                        const diffR = dv.getInt16(headerLen + resPtr, true) / 32767.0; resPtr += 2;
-                        L[i] = Math.max(-1.0, Math.min(1.0, baseL_float + diffL));
-                        R[i] = Math.max(-1.0, Math.min(1.0, baseR_float + diffR));
-                    } else {
-                        L[i] = baseL_float;
-                        R[i] = baseR_float;
-                    }
-                }
-                activeFormatText = ` Hybrid Perceptual PCM / ${activeSampleRate}Hz`;
+                const inv2147483648 = 1.0 / 2147483648.0;
+                for (let i = 0; i < frameCount; i++) { L[i] = samples[i * 2] * inv2147483648; R[i] = samples[i * 2 + 1] * inv2147483648; }
+                activeFormatText = ` 32-Bit Integer PCM / ${activeSampleRate}Hz`;
+            } else if (formatTag === 5 || formatTag === 6) {
+                // Opus (5) and FLAC (6), per hifi-core. This branch used to hold a
+                // "Hybrid Perceptual PCM" decoder — an 8-bit base layer plus 16-bit
+                // residuals — that no sender in this repository has ever emitted,
+                // while tag 5 from the desktop sender is Opus. Expanding a
+                // compressed frame through that layout is continuous full-scale
+                // noise. Neither codec has a decoder on this fallback path, so the
+                // packet is dropped and the format named rather than played.
+                activeFormatText = ` ${formatTag === 5 ? 'Opus' : 'FLAC'} (needs AudioWorklet) / ${activeSampleRate}Hz`;
+                return;
             } else if (formatTag === 1) {
                 frameCount = (payloadLen >> 2) >> 1;
                 const samples = new Float32Array(ab, headerLen, frameCount * 2);
@@ -1876,13 +2046,24 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
 
         socket.on('profile-update', ({ profile }) => {
             if (playerNode && playerNode.port) {
-                playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile }));
+                // CF-5: this used to relay the server's raw string into the worklet with
+                // no depth. Any name absent from the worklet's `rates` table then landed
+                // on its `|| 2400` (50 ms) fallback silently — the same mechanism as the
+                // deleted 'multi-room' branch below. Both values now come from the one
+                // preset table, as they already do at every other set-profile site, so an
+                // unknown name resolves to a stop that exists and carries its own target.
+                const stop = resolvePreset(profile);
+                playerNode.port.postMessage(normalizeWorkletMessage({
+                    command: 'set-profile', profile: stop.workletProfile, targetMs: stop.targetMs
+                }));
             }
-            const pill = document.getElementById('readyPillText');
-            if (pill && profile === 'multi-room') {
-                pill.innerHTML = ` MULTI-ROOM SYNC LOCKED`;
-                _cachedPillText = null; // Prevent processAudioPacket from overwriting
-            }
+            // DEL-9 / CF-6: a `profile === 'multi-room'` branch printed "MULTI-ROOM SYNC
+            // LOCKED" here. No code path can emit that value — signaling.rs broadcasts the
+            // constant `"auto"` — and `'multi-room'` is absent from the worklet's `rates`
+            // table, so had it ever arrived it would have silently fallen back to the
+            // default depth while claiming a lock. A real group indicator returns in
+            // Phase 3, driven by the resolved policy's `playout: Absolute{…}` and the
+            // measured group sync error, not by a string comparison.
         });
 
         socket.on('kicked', ({ reason }) => {
@@ -1923,14 +2104,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 }
             }
             if (data.profile && data.profile !== 'auto') {
-                const targetMs = data.profile === 'instant' ? 1.5 : data.profile === 'esports' ? 1.5 : data.profile === 'bluetooth' ? 200 : 2;
-                const slider = document.getElementById('audioBufferSlider');
-                if (slider) {
-                    slider.value = targetMs;
-                    handleBufferSlider(targetMs);
-                } else if (playerNode && playerNode.port) {
-                    playerNode.port.postMessage(normalizeWorkletMessage({ command: 'set-profile', profile: data.profile, targetMs: targetMs }));
-                }
+                // C1/U1: resolved through the one preset table rather than a second
+                // hardcoded ms mapping. An older broadcaster asking for 'esports' or
+                // 'bluetooth' now lands on a stop that exists instead of on a literal.
+                applyPreset(resolvePreset(data.profile).id);
             }
             logEvent('INFO', `Broadcaster override applied: Gain ${data.gain !== undefined ? data.gain.toFixed(2) + 'x' : 'unchanged'}, Profile ${data.profile || 'auto'}`);
         });
@@ -2068,8 +2245,10 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                         lufsIntegrated: window._latestLufs || -24.0,
                         bufferMs: window._latestBufferMs || 0,
                         targetMs: window._latestTargetMs || 0,
-                        pqs: window._latestPqs !== undefined ? window._latestPqs : 1.0,
-                        tier: window._latestTier || 1
+                        // `tier` used to be sent alongside; it was a QoS tier from
+                        // machinery that adapted an FEC density this project no longer
+                        // has (C3/U2). `pqs` is forwarded only once measured.
+                        ...(typeof window._latestPqs !== 'undefined' ? { pqs: window._latestPqs } : {})
                     });
                     animFrameId = setTimeout(draw, frameInterval);
                     return;
@@ -2172,9 +2351,11 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
 
         //  Interactive UI Functions 
         let isHudMode = false;
+        // C5/U4: the toggle is disabled with its reason at load on a non-Tauri host (see
+        // `gateDesktopOnlyControls` below), so this branch is now unreachable through the
+        // UI and exists only to keep the function honest if it is called programmatically.
         async function toggleHudMode() {
             if (!window.__TAURI__) {
-                alert("HUD Mode requires the Tauri Desktop App.");
                 document.getElementById('hudToggle').checked = false;
                 return;
             }
@@ -2238,17 +2419,15 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
             logEvent('INFO', checked ? '4096-Tap FIR Room Correction Engine Engaged.' : 'FIR Convolution Disabled.');
         }
 
-        function handleLosslessToggle(checked) {
-            LookAheadBuffer = checked ? 0.002 : 0.002;
-            if (playerNode && playerNode.port) {
-                playerNode.port.postMessage({ command: 'set-profile', profile: checked ? 'auto' : 'esports', targetMs: checked ? 2 : 1.5 });
-            }
-            logEvent('INFO', checked ? 'Lossless 32-Bit Float native precision engaged (5ms target).' : 'Esports ultra-fast low-overhead mode enabled (3.5ms target).');
-        }
+        // C1/U1: `handleLosslessToggle` stood here. It was the fifth disagreeing ms mapping
+        // (`targetMs: checked ? 2 : 1.5`, logged as "5ms target" / "3.5ms target"), attached
+        // to a control labelled "Enable bit-perfect transmission" that had no path to the
+        // sender at all. The control is disabled with its reason in the markup now, and the
+        // handler is gone rather than kept as a no-op.
 
         function saveReceiverPrefs() {
             try {
-                localStorage.setItem('hifi_rx_buffer_ms', document.getElementById('audioBufferSlider')?.value || '5');
+                localStorage.setItem('hifi_rx_buffer_ms', document.getElementById('audioBufferSlider')?.value || String(presetById(DEFAULT_PRESET).targetMs));
                 localStorage.setItem('hifi_rx_gain', (document.getElementById('gainSliderVisible') || document.getElementById('audioGainSlider'))?.value || '100');
                 localStorage.setItem('hifi_rx_pin', document.getElementById('roomPinInput')?.value || '');
             } catch (e) { }
@@ -2258,10 +2437,17 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                 const pin = localStorage.getItem('hifi_rx_pin');
                 if (pin && document.getElementById('roomPinInput')) document.getElementById('roomPinInput').value = pin;
                 const buf = localStorage.getItem('hifi_rx_buffer_ms');
-                if (buf && document.getElementById('audioBufferSlider')) {
-                    document.getElementById('audioBufferSlider').value = buf;
-                    handleBufferSlider(buf);
-                }
+                // C1/U1: a stored depth restores the depth *and* the highlight, through the
+                // one table. Before, the slider was restored and every preset control stayed
+                // painted on whatever the markup happened to mark `active` — which was the
+                // old `native` card, a preset that no longer exists.
+                const restoredMs = Number(buf);
+                const startMs = Number.isFinite(restoredMs) && restoredMs > 0
+                    ? restoredMs
+                    : presetById(DEFAULT_PRESET).targetMs;
+                const slider = document.getElementById('audioBufferSlider');
+                if (slider) slider.value = startMs;
+                handleBufferSlider(startMs, true);
                 const gain = localStorage.getItem('hifi_rx_gain');
                 const elGain = document.getElementById('gainSliderVisible') || document.getElementById('audioGainSlider');
                 if (gain && elGain) {
@@ -2404,55 +2590,95 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         }
 
         function handleBufferSlider(val, fromManualInput = false) {
-            document.getElementById('audioBufferText').textContent = `${val}ms`;
-            LookAheadBuffer = Math.min(0.045, parseInt(val, 10) / 1000.0);
+            const ms = parseFloat(val);
+            document.getElementById('audioBufferText').textContent = `${Math.round(ms)} ms`;
+            // The cap was 45 ms, which silently ignored the top five-sixths of a slider
+            // whose own maximum is 256. It now honours what the user set, bounded by the
+            // widest preset — the browser ring has no reason to be tighter than the
+            // native ring's 120 ms ceiling (B2).
+            LookAheadBuffer = Math.min(0.256, ms / 1000.0);
             if (fromManualInput) {
-                document.querySelectorAll('.sb-preset-card, .quick-pill-btn, .t1-card').forEach(el => {
-                    el.classList.remove('active');
-                    el.style.borderColor = 'var(--border)';
-                    el.style.background = el.classList.contains('quick-pill-btn') ? 'rgba(255,255,255,0.03)' : 'var(--surface-inset)';
-                    el.style.color = el.classList.contains('quick-pill-btn') ? 'var(--text2)' : 'inherit';
-                });
+                // A manual depth still highlights the stop it sits nearest, so the
+                // controls never contradict each other about which mode is in force.
+                setActivePresetControls(presetNearestMs(ms).id, false);
             }
             if (playerNode && playerNode.port) {
-                const p = val <= 1 ? 'audiophile' : val <= 2 ? 'instant' : val <= 4 ? 'esports' : val >= 180 ? 'bluetooth' : val > 100 ? 'max' : 'studio';
-                playerNode.port.postMessage({ command: 'set-profile', profile: p, targetMs: parseInt(val, 10) });
+                // One table (src/presets.ts) owns the depth→tracking-behaviour mapping, so
+                // the slider and the presets cannot disagree. Only names the worklet's
+                // profile table actually contains: it used to be sent 'instant',
+                // 'esports', 'max' and 'bluetooth', none of which it knows, so all four
+                // fell through to its 50 ms fallback.
+                playerNode.port.postMessage({ command: 'set-profile', profile: workletProfileForMs(ms), targetMs: ms });
             }
             saveReceiverPrefs();
         }
 
-        function applySyncPreset(mode, format, rateMode, card) {
+        /**
+         * Paint the active state onto every preset control in the document.
+         *
+         * C1/U1: three separate blocks of markup render the same three presets (sidebar
+         * cards, header pills, tier-1 cards). They are selected by `data-preset`, so a
+         * fourth surface picks the behaviour up for free and none of them can drift.
+         */
+        function setActivePresetControls(id, exact = true) {
             document.querySelectorAll('.sb-preset-card, .quick-pill-btn, .t1-card').forEach(el => {
-                el.classList.remove('active');
-                el.style.borderColor = 'var(--border)';
-                el.style.background = el.classList.contains('quick-pill-btn') ? 'rgba(255,255,255,0.03)' : 'var(--surface-inset)';
-                el.style.color = el.classList.contains('quick-pill-btn') ? 'var(--text2)' : 'inherit';
+                const isPill = el.classList.contains('quick-pill-btn');
+                const on = exact && el.getAttribute('data-preset') === id;
+                el.classList.toggle('active', on);
+                el.setAttribute('aria-pressed', on ? 'true' : 'false');
+                el.style.borderColor = on ? 'var(--cyan)' : 'var(--border)';
+                el.style.background = on
+                    ? (isPill ? 'rgba(34,211,238,0.15)' : 'rgba(34,211,238,0.12)')
+                    : (isPill ? 'rgba(255,255,255,0.03)' : 'var(--surface-inset)');
+                el.style.color = isPill ? (on ? 'var(--cyan)' : 'var(--text2)') : 'inherit';
             });
-            document.querySelectorAll('.sb-preset-card, .quick-pill-btn, .t1-card').forEach(el => {
-                const attr = el.getAttribute('onclick') || '';
-                if (attr.includes(`'${mode}'`)) {
-                    el.classList.add('active');
-                    el.style.borderColor = 'var(--cyan)';
-                    el.style.background = el.classList.contains('quick-pill-btn') ? 'rgba(34,211,238,0.15)' : 'rgba(34,211,238,0.12)';
-                    if (el.classList.contains('quick-pill-btn')) el.style.color = 'var(--cyan)';
-                }
-            });
-            let targetMs = 2;
-            if (mode === 'audiophile') targetMs = 1;
-            else if (mode === 'native') targetMs = 2;
-            else if (mode === 'esports') targetMs = 1.5;
-            else if (mode === 'double') targetMs = 4;
-            else if (mode === 'bluetooth') targetMs = 200;
+        }
 
-            document.getElementById('audioBufferSlider').value = targetMs;
-            document.getElementById('audioBufferText').textContent = `${targetMs}ms`;
-            handleBufferSlider(targetMs);
-            if (mode === 'double') {
-                const toggle = document.getElementById('losslessToggle');
-                if (toggle && !toggle.checked) { toggle.checked = true; handleLosslessToggle(true); }
-            }
+        /**
+         * Render every preset control's caption from the table, then wire its handler.
+         *
+         * The markup carries no label text and no numbers — this is what makes the five
+         * disagreeing millisecond mappings unable to come back: there is nowhere left to
+         * write one down.
+         */
+        function renderPresetControls() {
+            document.querySelectorAll('.sb-preset-card, .quick-pill-btn, .t1-card').forEach(el => {
+                const preset = PRESETS.find(p => p.id === el.getAttribute('data-preset'));
+                if (!preset) return;
+                const labelEl = el.querySelector('.preset-label');
+                const tradeEl = el.querySelector('.preset-trade');
+                if (labelEl) labelEl.textContent = preset.label;
+                else el.textContent = preset.label;   // header pills carry the label directly
+                if (tradeEl) tradeEl.textContent = preset.trade;
+                el.setAttribute('title', preset.trade);
+                el.setAttribute('aria-label', `${preset.label} buffering. ${preset.trade}`);
+                el.addEventListener('click', () => applyPreset(preset.id));
+                el.addEventListener('keydown', ev => {
+                    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); applyPreset(preset.id); }
+                });
+            });
+        }
+
+        function applyPreset(id) {
+            const preset = presetById(id);
+            setActivePresetControls(preset.id);
+            const slider = document.getElementById('audioBufferSlider');
+            if (slider) slider.value = preset.targetMs;
+            handleBufferSlider(preset.targetMs);
+            // The old `double` preset forced 64-bit float on. Precision is orthogonal to
+            // buffering, so it is no longer a side effect of choosing a buffer depth —
+            // the lossless toggle is the control for it.
             saveReceiverPrefs();
-            logEvent('INFO', `Preset applied: ${card ? (card.innerText.split('\n')[1] || mode) : mode}`);
+            logEvent('INFO', `Buffering preset: ${preset.label} — ${preset.trade}`);
+        }
+
+        /**
+         * Back-compatible entry point. Accepts any historical preset name and resolves it
+         * through the alias table; `format` and `rateMode` are ignored because neither was
+         * ever a property of a buffering preset.
+         */
+        function applySyncPreset(mode) {
+            applyPreset(resolvePreset(mode).id);
         }
 
         // AQ6 / U3: Gain slider handler  sends gain command to pcm-player worklet
@@ -2479,17 +2705,16 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
 
         function toggleAccordion(item) {
             item.classList.toggle('open');
+            const hdr = item.querySelector('.accordion-hdr');
+            if (hdr) hdr.setAttribute('aria-expanded', item.classList.contains('open') ? 'true' : 'false');
         }
 
-        function setActiveQuickPill(btnEl) {
-            if (btnEl) {
-                const attr = btnEl.getAttribute('onclick') || '';
-                const match = attr.match(/'([^']+)'/);
-                if (match && match[1]) {
-                    applySyncPreset(match[1], 'float32', 'auto-max', btnEl);
-                }
-            }
-        }
+        // C1/U1: `setActiveQuickPill` stood here. It re-parsed the pill's own `onclick`
+        // attribute with a regex and called `applySyncPreset` a second time, on top of the
+        // call the attribute had already made — so every pill click applied its preset
+        // twice. `renderPresetControls` attaches one listener per control and
+        // `setActivePresetControls` does the painting, so neither the regex nor the double
+        // dispatch has anywhere left to live.
 
         function switchNavTab(tab, el) {
             document.querySelectorAll('.sidebar-nav .nav-item').forEach(i => i.classList.remove('active'));
@@ -2501,6 +2726,11 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
                     if (attr && attr.includes(`'${tab}'`)) i.classList.add('active');
                 });
             }
+            // C5/U4: the `active` class was the only record of which tab was selected, so a
+            // screen reader had no way to know. `aria-selected` mirrors it on every item.
+            document.querySelectorAll('.sidebar-nav .nav-item').forEach(i => {
+                i.setAttribute('aria-selected', i.classList.contains('active') ? 'true' : 'false');
+            });
             closeSidebar();
 
             // Update breadcrumbs
@@ -2656,35 +2886,93 @@ import { normalizeWorkletMessage } from './audio-worklets/worklet-message-protoc
         function switchMobileTab(tab) {
             document.body.setAttribute('data-mobile-tab', tab);
             document.querySelectorAll('.mobile-tab-item').forEach(item => {
-                if (item.getAttribute('data-tab') === tab) {
-                    item.classList.add('active');
-                } else {
-                    item.classList.remove('active');
-                }
+                const on = item.getAttribute('data-tab') === tab;
+                item.classList.toggle('active', on);
+                item.setAttribute('aria-selected', on ? 'true' : 'false');
             });
             const ws = document.getElementById('mainWorkspace');
             if (ws) ws.scrollTo({ top: 0, behavior: 'smooth' });
         }
 
-        function showProfileSuggestion(mode, text) {
-            const toast = document.getElementById('profileSuggestionToast');
-            const txtEl = document.getElementById('profileSuggestionText');
-            const btnEl = document.getElementById('profileSuggestionBtn');
-            if (!toast || !txtEl || !btnEl) return;
-            txtEl.textContent = text;
-            toast.style.display = 'flex';
-            btnEl.onclick = () => {
-                selectPresetCard(mode, mode === 'esports' ? 'cardEsports' : 'cardStability');
-                toast.style.display = 'none';
-            };
-            setTimeout(() => { toast.style.display = 'none'; }, 15000);
+        // C1/U1: `showProfileSuggestion` stood here. Its Apply button called
+        // `selectPresetCard`, which is not defined anywhere in the bundle — so the single
+        // action the toast offered threw a ReferenceError. Both the toast and its markup are
+        // gone; see the two removed call sites in the master ticker.
+
+        /**
+         * C5/U4: keyboard activation for the controls that are not real buttons.
+         *
+         * The sidebar navigation, the mobile tab bar and the setup accordion were all
+         * `<a>`/`<div>` elements carrying an `onclick` and nothing else — an anchor without
+         * an `href` is not focusable, so **the entire navigation of this page was unreachable
+         * by keyboard**, and neither Enter nor Space did anything on any of them. The markup
+         * now carries `role`/`tabindex`; this closes the other half by dispatching a click on
+         * Enter and Space, which is what the platform does for a real button.
+         *
+         * Delegated on `document` rather than per element so that controls rendered later
+         * (`renderPresetControls`, the listener map) inherit the behaviour without
+         * re-registering.
+         *
+         * Space is `preventDefault`ed: its default action inside a scroll container is to
+         * page down, and a control that both activates and scrolls the page out from under
+         * the user is worse than one that only scrolls.
+         */
+        function installKeyboardActivation() {
+            document.addEventListener('keydown', (ev) => {
+                if (ev.key !== 'Enter' && ev.key !== ' ' && ev.key !== 'Spacebar') return;
+                const el = ev.target;
+                if (!el || !el.getAttribute) return;
+                const role = el.getAttribute('role');
+                if (role !== 'button' && role !== 'tab') return;
+                // Native controls already do this; double-dispatching would fire twice.
+                const tag = el.tagName;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+                if (el.getAttribute('aria-disabled') === 'true') return;
+                ev.preventDefault();
+                el.click();
+            });
+
+            // Escape closes the mobile sidebar. It is opened by a hamburger and dismissed by
+            // a click on the scrim — which is a pointer-only affordance, so without this the
+            // only way out with a keyboard was to tab through the whole drawer.
+            document.addEventListener('keydown', (ev) => {
+                if (ev.key !== 'Escape') return;
+                const sb = document.getElementById('sidebar');
+                if (sb && sb.classList.contains('open')) closeSidebar();
+            });
+        }
+
+        /**
+         * C5/U4: host-gate the desktop-only controls at load instead of erroring on click.
+         *
+         * HUD mode needs a Tauri window (`toggle_hud_mode` is a Rust command, and the
+         * always-on-top transparent window has no browser equivalent). It used to render
+         * enabled in the web build and `alert()` on activation — a control whose only
+         * possible outcome was a refusal. Disabled-with-a-reason keeps the feature
+         * discoverable without spending the user's click on a failure.
+         */
+        function gateDesktopOnlyControls() {
+            if (window.__TAURI__) return;
+            markUnavailable(
+                document.getElementById('hudToggle'),
+                'Transparent HUD mode needs the desktop app — a browser tab cannot create an ' +
+                'always-on-top transparent window.'
+            );
         }
 
         document.addEventListener('DOMContentLoaded', () => {
             updateThemeUI(document.documentElement.getAttribute('data-theme') || 'dark');
             const savedCombo = localStorage.getItem('hifi-combo') || 'aurora';
             document.documentElement.setAttribute('data-combo', savedCombo);
+            // C1/U1: captions come from the table before anything can read them, and the
+            // default stop is painted here rather than hardcoded as `class="active"` in
+            // three separate blocks of markup. `loadReceiverPrefs` overrides it if a depth
+            // was stored.
+            renderPresetControls();
+            setActivePresetControls(DEFAULT_PRESET);
             switchNavTab('dashboard', null);
+            gateDesktopOnlyControls();
+            installKeyboardActivation();
             if (window.innerWidth <= 768 || ('ontouchstart' in window)) {
                 switchMobileTab('live');
             }
@@ -2763,7 +3051,12 @@ function toggleWavRecording() {
 
 function startWavRecording() {
     if (!audioCtx) {
-        alert('Please connect to an active stream before starting a recording.');
+        notify({
+            title: 'Nothing to record',
+            message: 'Connect to an active stream first — the recorder taps the live output, ' +
+                'so there is no audio to capture until a session is playing.',
+            level: 'warn',
+        });
         return;
     }
     isWavRecording = true;
@@ -2935,5 +3228,13 @@ function selectComboTheme(combo: string) {
 (window as any).switchVizMode = switchVizMode;
 (window as any).selectComboTheme = selectComboTheme;
 (window as any).applyDspPreset = typeof applyDspPreset !== 'undefined' ? applyDspPreset : null;
+// C1/U1: the buffer controls reach the HTML through here. `applySyncPreset` was called
+// from `onclick` attributes but never exported to `window`, and this file is loaded as
+// `<script type="module">` — so every preset card in the document threw a ReferenceError
+// on click. The presets bind their own listeners now; these two stay because the slider's
+// `oninput` and any external caller still go through the global.
+(window as any).handleBufferSlider = handleBufferSlider;
+(window as any).applySyncPreset = applySyncPreset;
+
 
 

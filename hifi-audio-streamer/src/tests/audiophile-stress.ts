@@ -4,8 +4,10 @@ import { PacketCodec } from '../audio/PacketCodec.js';
 export function runStressTest() {
     console.log('[StressTest] Initializing High-Jitter Audiophile Loopback Test...');
     
-    // Simulate 2MB Ring Buffer (Shared Memory)
-    const sab = new SharedArrayBuffer(2 * 1024 * 1024);
+    // Simulate 2MB Ring Buffer (Shared Memory). Header + 2^k: `RingBuffer`
+    // requires a power-of-two payload capacity, and the 64-slot header sits
+    // outside it.
+    const sab = new SharedArrayBuffer(256 + 2 * 1024 * 1024);
     const ring = new RingBuffer(sab, true);
     
     // Generate simulated audio packets

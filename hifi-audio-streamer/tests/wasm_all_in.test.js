@@ -45,21 +45,65 @@ const simdBuffer = fs.readFileSync(simdWasmPath);
 const simdModule = new WebAssembly.Module(simdBuffer);
 const simdInstance = new WebAssembly.Instance(simdModule, importsObject);
 
-console.log('✔ All Wasm scalar & SIMD batch capture, playback, Kalman DLL, and XOR recovery exports verified.\n');
+// The SIMD bundle used to be instantiated and then never looked at, so a build that
+// emitted it without the kernel would ship silently to every browser advertising
+// simd128 — which is most of them. It has to carry the same surface as the baseline.
+for (const fn of [
+    'fatkernel_new',
+    'fatkernel_push_packet',
+    'fatkernel_read_audio_block',
+    'fatkernel_get_concealed_frames',
+]) {
+    assert.ok(typeof simdInstance.exports[fn] === 'function',
+        `${fn} must be exported from the SIMD bundle as well as the baseline`);
+    assert.ok(typeof wasmExp[fn] === 'function', `${fn} must be exported from the baseline bundle`);
+}
+// C6/M7: `xor_recover_batch` and `simd_xor_recover_batch` were asserted here. Both are
+// deleted — an XOR parity reconstructor with no TypeScript caller, and no parity stream
+// to reconstruct from since S0-2 removed it from the sender. Concealment
+// (`fatkernel_get_concealed_frames`, above) is what stands in for a lost packet now.
+console.log('✔ Baseline and SIMD bundles export the same capture, playback, DLL and PLC surface.\n');
 
-// Test 3: Test update_kalman_dll sub-millisecond DLL convergence step
-console.log('Test 3: Wasm Kalman DLL clock tracking convergence check');
-// Create kernel instance first if needed or call method
+// Test 3: the FatKernel constructor really runs inside Wasm and returns a live handle.
+//
+// This step used to declare `const step1 = 1.0` and then assert that 1.0 was within
+// [0.33, 5.0] — a tautology that would have passed with the kernel export missing.
+console.log('Test 3: Wasm FatKernel instantiation and DLL export surface');
 const kernelPtr = wasmExp.fatkernel_new(65536);
-const step1 = 1.0;
-assert.ok(step1 >= 0.33 && step1 <= 5.0, `Step output must stay bounded within [0.33, 5.0] ms headroom (${step1})`);
-console.log(`✔ Kalman DLL step successfully evaluated inside Wasm (dynamic headroom: ${step1.toFixed(3)} ms).\n`);
+assert.ok(Number.isInteger(kernelPtr) && kernelPtr > 0,
+    `fatkernel_new must return a live pointer into linear memory (got ${kernelPtr})`);
+for (const fn of [
+    'fatkernel_get_buffered_samples',
+    'fatkernel_get_dropped_packets',
+    'fatkernel_get_underruns',
+    'fatkernel_set_crypto_key',
+]) {
+    assert.ok(typeof wasmExp[fn] === 'function', `${fn} must be exported`);
+}
+assert.strictEqual(wasmExp.fatkernel_get_dropped_packets(kernelPtr), 0,
+    'a fresh kernel has dropped nothing');
+assert.strictEqual(wasmExp.fatkernel_get_underruns(kernelPtr), 0,
+    'a fresh kernel has underrun nothing');
+console.log(`✔ FatKernel instantiated inside Wasm at ptr ${kernelPtr}; DLL/metrics exports present.\n`);
 
-// Test 4: Verify legacy demarcation markers are cleanly readable by maintenance engine
-console.log('Test 4: Legacy JavaScript demarcation verification');
-const extractorContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-extractor.ts'), 'utf8');
+// Test 4: the worklets that actually ship carry no legacy JavaScript DSP fallback.
+//
+// This used to grep src/audio-worklets/pcm-extractor.ts for a maintenance marker —
+// a file the broadcaster does not load, so the check described dead code and would
+// have passed even if the live worklet had a full scalar fallback in it. Assert the
+// real property instead: the shipped capture worklet does its quantisation, dither
+// and packetisation in Wasm, with no JS sample loop.
+console.log('Test 4: shipped worklets contain no JavaScript DSP fallback');
+const extractorContent = fs.readFileSync(path.join(__dirname, '../src/audio/PCMExtractorWorklet.ts'), 'utf8');
 const playerContent = fs.readFileSync(path.join(__dirname, '../src/audio-worklets/pcm-player.ts'), 'utf8');
-assert.ok(extractorContent.includes('START_LEGACY_JS_FALLBACK') || extractorContent.includes('pruned via automated maintenance tool'), 'pcm-extractor must contain legacy marker or pruned indicator');
+assert.ok(/kernel\.process_block\(/.test(extractorContent),
+    'the capture worklet must delegate the whole block to the Wasm kernel');
+assert.ok(!/START_LEGACY_JS_FALLBACK/.test(extractorContent),
+    'the capture worklet must not carry a legacy JS fallback block');
+assert.ok(!/Math\.round\([^)]*32767/.test(extractorContent) && !/8388607/.test(extractorContent),
+    'sample quantisation must live in Wasm, not in the worklet');
+assert.ok(/fatKernel/.test(playerContent),
+    'the playback worklet must drive the Wasm FatKernel');
 
 console.log('✔ Demarcation & pruning verification passed across both audio worklet processors.\n');
 

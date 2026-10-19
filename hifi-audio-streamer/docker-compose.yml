@@ -5,17 +5,24 @@ services:
       dockerfile: Dockerfile
     container_name: hifi-audio-streamer
     restart: unless-stopped
+    # Host networking is required, not cosmetic: mDNS/DNS-SD discovery (UDP 5353)
+    # and the LAN audio datagram socket (UDP 41234) both need to see broadcast
+    # traffic on the host's own interface. A `ports:` block cannot coexist with
+    # it — Compose rejects published ports under host mode — and it would be
+    # redundant anyway, since every listener is already bound on the host.
     network_mode: host
     environment:
-      - PORT=3001
+      # The Rust server terminates HTTP itself and serves the built frontend from
+      # STATIC_DIR (baked to /app/dist). There is no reverse proxy in front of it
+      # any more, so PORT and PUBLIC_PORT are the same value.
+      - PORT=3000
       - PUBLIC_PORT=3000
       - PUBLIC_SCHEME=https
       - RUST_LOG=info
     volumes:
-      - ./cert.pem:/app/cert.pem:ro
-      - ./key.pem:/app/key.pem:ro
-    ports:
-      - "3000:3000"
-      - "3001:3001"
-      - "4433:4433/udp"
-      - "41234:41234/udp"
+      # Mounted read-only rather than baked into the image: a private key in an
+      # image layer is readable by anyone who can pull the image. WebTransport
+      # (UDP 4433) needs this pair; without it the server logs a warning and
+      # runs with WebTransport disabled.
+      - ./cert.pem:/app/certs/cert.pem:ro
+      - ./key.pem:/app/certs/key.pem:ro

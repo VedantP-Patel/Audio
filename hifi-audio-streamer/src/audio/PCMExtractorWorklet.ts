@@ -13,14 +13,26 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
     constructor(options) {
         super();
         const opts = (options && options.processorOptions) ? options.processorOptions : {};
-        
+
         // Mode mapping: float32=1, int24=4, int16=0 (default)
         this.modeTag = opts.mode === 'float32' ? 1 : (opts.mode === 'int24' ? 4 : 0);
         this.sampleRateVal = typeof sampleRate !== 'undefined' ? sampleRate : (opts.sampleRate || 48000);
         this.sampleRateCode = Math.round(this.sampleRateVal);
-        
+
         this.BATCH_SIZE = opts.batchSize || 60;
-        
+
+        // SSRC identifies this sender in the RTP header. It used to be omitted
+        // entirely from the four-argument Rust constructor, so every browser
+        // broadcast on the network claimed SSRC 0 and a receiver could not tell
+        // two senders apart.
+        this.ssrc = (opts.ssrc !== undefined && opts.ssrc !== null)
+            ? (opts.ssrc >>> 0)
+            : (Math.floor(Math.random() * 0xFFFFFFFF) >>> 0);
+
+        // Held until the kernel exists, so a key that arrives before
+        // `init-dsp-kernel` is not silently dropped.
+        this.pendingCryptoKey = typeof opts.cryptoKey === 'string' ? opts.cryptoKey : null;
+
         this.port.onmessage = (e) => this.handleMessage(e.data);
     }
 
@@ -30,53 +42,94 @@ class HighFidelityPCMExtractor extends AudioWorkletProcessor {
                 // Initialize WASM synchronously using bytes from main thread
                 const instance = initSync(data.wasmBytes);
                 wasmMemory = instance.memory;
-                
-                kernel = new ExtractorKernel(this.BATCH_SIZE, this.sampleRateCode, this.modeTag);
+
+                kernel = new ExtractorKernel(this.BATCH_SIZE, this.sampleRateCode, this.modeTag, this.ssrc);
                 inPtrL = kernel.get_ring_l_ptr();
                 inPtrR = kernel.get_ring_r_ptr();
-                
-                this.port.postMessage({ type: 'WASM_LOADED' });
+
+                if (this.pendingCryptoKey) {
+                    this.applyCryptoKey(this.pendingCryptoKey);
+                    this.pendingCryptoKey = null;
+                }
+
+                this.port.postMessage({ type: 'WASM_LOADED', ssrc: this.ssrc });
             } catch (e) {
                 console.error("Failed to load wasm-pcm-extractor:", e);
             }
         }
-        
+
         if (data.mode) {
             this.modeTag = data.mode === 'float32' ? 1 : (data.mode === 'int24' ? 4 : 0);
             if (kernel) kernel.set_mode(this.modeTag);
         }
-        
+
         if (data.fecRedundancy !== undefined) {
             if (kernel) kernel.set_fec_redundancy(data.fecRedundancy);
         }
+
+        // Room key, 64 hex characters. `null` clears it and reverts to cleartext.
+        // `set-e2ee-key` is what the broadcaster has always posted here; the
+        // worklet simply never had a branch for it, so every browser broadcast
+        // went out in the clear no matter what the UI said.
+        if (data.command === 'set-e2ee-key' || data.command === 'set-crypto-key') {
+            if (data.key) {
+                if (kernel) {
+                    this.applyCryptoKey(data.key);
+                } else {
+                    this.pendingCryptoKey = data.key;
+                }
+            } else {
+                this.pendingCryptoKey = null;
+                if (kernel) kernel.clear_crypto_key();
+                this.port.postMessage({ type: 'CRYPTO_STATE', encrypted: false });
+            }
+        }
+    }
+
+    // Install a key and report what actually happened, rather than letting the
+    // UI assume an encrypted stream that the kernel rejected.
+    applyCryptoKey(hexKey) {
+        const ok = kernel.set_crypto_key(hexKey);
+        this.port.postMessage({
+            type: 'CRYPTO_STATE',
+            encrypted: kernel.is_encrypted(),
+            error: ok ? null : 'Room key must be exactly 64 hex characters',
+        });
     }
 
     process(inputs) {
         if (!kernel || !inputs[0]?.[0]) return true;
-        
+
         const L = inputs[0][0];
         const R = inputs[0][1] ?? inputs[0][0];
         const frameCount = L.length;
-        
+
         // Zero-copy: write directly into Wasm linear memory
         new Float32Array(wasmMemory.buffer, inPtrL, frameCount).set(L);
         new Float32Array(wasmMemory.buffer, inPtrR, frameCount).set(R);
-        
-        // Use performance.timeOrigin for PTP time if available, otherwise 0
-        let ptpTime = 0;
+
+        // The header field is microseconds since the Unix epoch (`get_time_us` on
+        // every native sender). This used to pass milliseconds, so a browser's
+        // timestamps were 1000x smaller than everyone else's and any receiver
+        // comparing them computed a nonsense clock offset.
+        let ptpTimeUs = 0;
         if (typeof performance !== 'undefined' && performance.timeOrigin) {
-            ptpTime = (typeof currentTime !== 'undefined' ? currentTime * 1000 : Date.now()) + performance.timeOrigin;
+            const epochMs = performance.timeOrigin
+                + (typeof currentTime !== 'undefined' ? currentTime * 1000 : 0);
+            ptpTimeUs = Math.round(epochMs * 1000);
+        } else {
+            ptpTimeUs = Date.now() * 1000;
         }
-        
-        const byteLen = kernel.process_block(frameCount, false, ptpTime); // apply_limiter = false for now
-        
+
+        const byteLen = kernel.process_block(frameCount, false, ptpTimeUs); // apply_limiter = false for now
+
         if (byteLen > 0) {
             const outPtr = kernel.get_output_ptr();
             // Single allocation (unavoidable for transfer), zero JS math/objects
             const packet = new Uint8Array(wasmMemory.buffer, outPtr, byteLen).slice();
             this.port.postMessage(packet.buffer, [packet.buffer]);
         }
-        
+
         return true;
     }
 }

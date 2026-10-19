@@ -1,0 +1,261 @@
+name: CI
+
+# The project lives in the `hifi-audio-streamer/` subdirectory of this
+# repository, but GitHub Actions only discovers workflows in the repo-root
+# `.github/workflows/`. The earlier copy at `hifi-audio-streamer/.github/`
+# was never executed by GitHub at all. Hence: workflow at the root, every
+# `run:` step defaulted into the project directory, and every `uses:` step
+# (which `defaults.run` does not touch) given an explicit prefixed path.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every job that touches wasm-bindgen must agree with the version in
+  # Cargo.lock: the CLI refuses to process glue emitted by a different version.
+  WASM_BINDGEN_VERSION: 0.2.127
+  # The verified MSRV (see `rust-version` in the workspace Cargo.toml).
+  RUST_MSRV: 1.88.0
+
+defaults:
+  run:
+    working-directory: hifi-audio-streamer
+
+jobs:
+  # Host toolchain: format, lint, and test the whole workspace at the declared
+  # MSRV, so a crate that quietly needs a newer compiler fails here rather than
+  # in a user's build.
+  rust-checks:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install System Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libasound2-dev pkg-config libdbus-1-dev
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_MSRV }}
+        components: clippy, rustfmt
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: hifi-audio-streamer
+        shared-key: "hifi-audio-streamer"
+
+    # No `|| true`. A formatting job that cannot fail is not a gate, and the
+    # tree drifted out of `cargo fmt` shape while this line was here.
+    - name: Run Cargo Format
+      run: cargo fmt --all -- --check
+
+    - name: Run Cargo Check
+      run: cargo check --workspace --all-targets --all-features
+
+    - name: Run Cargo Clippy
+      run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+    - name: Run Cargo Test
+      run: cargo test --workspace --all-targets --all-features
+
+  # The DSP kernel ships three byte-swappable Wasm bundles and the host job above
+  # compiles none of them: `target_feature = "simd128"` gates whole functions, so
+  # the SIMD arms are invisible to a native `cargo clippy`. Each feature set is
+  # therefore linted separately.
+  wasm-checks:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_MSRV }}
+        targets: wasm32-unknown-unknown
+        components: clippy
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: hifi-audio-streamer
+        shared-key: "hifi-audio-streamer-wasm"
+
+    # RUSTFLAGS *replaces* the `[target.wasm32-unknown-unknown] rustflags` in
+    # .cargo/config.toml rather than appending to it, which is why each matrix
+    # entry below repeats opt-level and the initial-memory link arg.
+    - name: Clippy — dsp-kernel (scalar baseline)
+      env:
+        RUSTFLAGS: "-C opt-level=3 -C link-arg=--initial-memory=33554432 -C target-feature=-simd128"
+      run: cargo clippy -p dsp-kernel --target wasm32-unknown-unknown --all-features -- -D warnings
+
+    - name: Clippy — dsp-kernel (+simd128)
+      env:
+        RUSTFLAGS: "-C opt-level=3 -C link-arg=--initial-memory=33554432 -C target-feature=+simd128"
+      run: cargo clippy -p dsp-kernel --target wasm32-unknown-unknown --all-features -- -D warnings
+
+    - name: Clippy — dsp-kernel (+simd128,+relaxed-simd)
+      env:
+        RUSTFLAGS: "-C opt-level=3 -C link-arg=--initial-memory=33554432 -C target-feature=+simd128,+relaxed-simd"
+      run: cargo clippy -p dsp-kernel --target wasm32-unknown-unknown --all-features -- -D warnings
+
+    - name: Clippy — wasm-broadcaster & wasm-pcm-extractor
+      run: |
+        cargo clippy -p wasm-broadcaster --target wasm32-unknown-unknown --all-features -- -D warnings
+        cargo clippy -p wasm-pcm-extractor --target wasm32-unknown-unknown --all-features -- -D warnings
+
+  # `npm run build` shells out to cargo and wasm-bindgen (scripts/build-wasm.js),
+  # so this job needs the Rust toolchain even though it looks like a Node job.
+  # Without it the build step failed at the first `cargo` invocation.
+  node-checks:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+        cache-dependency-path: hifi-audio-streamer/package-lock.json
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_MSRV }}
+        targets: wasm32-unknown-unknown
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: hifi-audio-streamer
+        shared-key: "hifi-audio-streamer-wasm"
+
+    - name: Install wasm-bindgen-cli
+      run: cargo install wasm-bindgen-cli --version ${{ env.WASM_BINDGEN_VERSION }} --locked
+
+    - name: Install NPM Dependencies
+      run: npm ci
+
+    # Build first: the Node test suite loads src/dsp/dsp-kernel.wasm, which
+    # build:wasm generates. Running tests against a stale committed bundle is how
+    # a scalar-path panic stayed hidden.
+    - name: Run NPM Build
+      run: npm run build
+
+    - name: Run NPM Tests
+      run: npm run test
+
+  # The Android receiver was never built in CI, so a release-only failure (a
+  # missing proguard-rules.pro, a renamed JNI class) reached users first.
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    # AGP 9.3.2 + Gradle 9.7 + compileSdk 37 is the combination this project
+    # pins, and the JVM it is actually built against locally is the Android
+    # Studio JBR (OpenJDK 25). JDK 21 is below what AGP 9.x accepts, so the job
+    # matches the verified local toolchain instead.
+    - name: Set up JDK 25
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '25'
+
+    - name: Set up Android SDK
+      uses: android-actions/setup-android@v3
+
+    - name: Install NDK & CMake
+      run: |
+        sdkmanager --install "ndk;28.2.13676358" "cmake;3.22.1"
+        echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_MSRV }}
+        targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+        components: clippy
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: hifi-audio-streamer
+        shared-key: "hifi-audio-streamer-android"
+
+    # cargo-ndk must be installed *before* the lint step below, not after it.
+    # `oboe-sys` compiles C++ through cc-rs/cmake, so a bare
+    # `cargo clippy --target aarch64-linux-android` dies at
+    # `failed to find tool "clang++"` — the exact failure reproduced locally.
+    # cargo-ndk is what exports CC_/CXX_/AR_ and the cmake toolchain file.
+    - name: Install cargo-ndk
+      run: cargo install cargo-ndk --locked
+
+    # BUILD-02: `native-receiver/rust-core` is `#![cfg(target_os = "android")]`,
+    # so on the host it compiles to an empty crate and the ~3k lines of JNI +
+    # Oboe callback code are never type-checked. This is the only job that sees
+    # them at all. All three ABIs are linted: the 32-bit arm build has its own
+    # pointer-width and NEON-availability differences.
+    - name: Clippy — hifi-receive-core (all ABIs)
+      working-directory: hifi-audio-streamer/native-receiver/rust-core
+      run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 clippy --all-targets -- -D warnings
+
+    - name: Build Rust JNI libraries
+      working-directory: hifi-audio-streamer/native-receiver/rust-core
+      run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
+
+    - name: Gradle assembleRelease
+      working-directory: hifi-audio-streamer/native-receiver
+      run: ./gradlew --no-daemon assembleRelease
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: hifi-receive-release-apk
+        path: hifi-audio-streamer/native-receiver/app/build/outputs/apk/release/*.apk
+        if-no-files-found: error
+
+  # The container build was broken in a way no other job could catch: it COPYed a
+  # directory that does not exist in the repo and pinned a Rust image below the
+  # real MSRV.
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Build image
+      uses: docker/build-push-action@v6
+      with:
+        context: hifi-audio-streamer
+        push: false
+        load: true
+        tags: hifi-audio-streamer:ci
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    # A container that exits immediately is the failure mode this catches: the
+    # server must come up and answer /api/status with the built frontend present.
+    - name: Smoke test
+      run: |
+        docker run -d --name hifi-ci -p 3000:3000 -e PORT=3000 hifi-audio-streamer:ci
+        for i in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:3000/api/status > /dev/null; then
+            echo "server responded after ${i}s"
+            docker rm -f hifi-ci
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "server did not answer /api/status within 30s"
+        docker logs hifi-ci
+        docker rm -f hifi-ci
+        exit 1

@@ -49,7 +49,17 @@ class AudioService : Service() {
             cpuWakeLock?.setReferenceCounted(false)
         }
         if (cpuWakeLock?.isHeld == false) {
-            cpuWakeLock?.acquire(10 * 60 * 1000L) // 10 minutes timeout
+            // C4/U3: untimed, for the length of the session.
+            //
+            // This used to be `acquire(10 * 60 * 1000L)` — and `MainActivity` held a
+            // *second* `PARTIAL_WAKE_LOCK` with the same 10-minute fuse — so a stream
+            // left playing died partway through an album with no diagnostic, since the
+            // acquire was wrapped in a swallowed catch. A timeout is the wrong tool for
+            // a duration nobody can predict; the correct bound is the session, and the
+            // release in `onDestroy` below is what enforces it. Safe because this is a
+            // foreground service: if the user stops playback the service stops, and if
+            // the process is killed the kernel releases the lock with it.
+            cpuWakeLock?.acquire()
         }
 
         val ipAddress = intent?.getStringExtra("IP_ADDRESS") ?: "Local Network"
