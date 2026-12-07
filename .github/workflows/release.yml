@@ -122,7 +122,9 @@ jobs:
 
       - name: Build Android Installable APK
         working-directory: hifi-audio-streamer/native-receiver
-        run: ./gradlew --no-daemon assembleDebug
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug
 
       - name: Rename Android APKs for Release
         shell: bash

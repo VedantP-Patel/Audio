@@ -478,14 +478,15 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     ip: JString<'_>,
     pin: JString<'_>,
 ) -> jlong {
-    let target_ip: String = env.get_string(&ip).map(|s| s.into()).unwrap_or_default();
+    let target_ip: String = env
+        .get_string(&ip)
+        .map_or_else(|_| String::new(), Into::into);
     // The session PIN. The server refuses to relay audio to a listener that did
     // not present a PIN belonging to a live room, so an empty string here means
     // this receiver will only ever hear the multicast group for its PIN.
     let session_pin: String = env
         .get_string(&pin)
-        .map(String::from)
-        .unwrap_or_default()
+        .map_or_else(|_| String::new(), String::from)
         .trim()
         .to_string();
 
@@ -1684,7 +1685,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
     let mut local_v4_prefixes: Vec<[u8; 3]> = Vec::new();
     unsafe {
         let mut ifaddrs_ptr: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs_ptr) == 0 && !ifaddrs_ptr.is_null() {
+        if libc::getifaddrs(&raw mut ifaddrs_ptr) == 0 && !ifaddrs_ptr.is_null() {
             let mut cur = ifaddrs_ptr;
             while !cur.is_null() {
                 let ifa = &*cur;
@@ -1692,7 +1693,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
                     && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
                     && (ifa.ifa_flags & (libc::IFF_LOOPBACK as u32)) == 0
                 {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let sin = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
                     let octets = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
                     local_v4_prefixes.push([octets[0], octets[1], octets[2]]);
                 }
@@ -1740,7 +1741,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
                         };
                         candidates.push((score, ip));
                     }
-                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
                     for (_score, ip) in candidates {
                         let probe =
                             std::net::SocketAddr::new(ip, hifi_core::ports::DEFAULT_CONTROL_HTTP);

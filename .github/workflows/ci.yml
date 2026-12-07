@@ -216,7 +216,9 @@ jobs:
 
     - name: Gradle assembleRelease
       working-directory: hifi-audio-streamer/native-receiver
-      run: ./gradlew --no-daemon assembleRelease
+      run: |
+        chmod +x ./gradlew
+        ./gradlew --no-daemon assembleRelease
 
     - uses: actions/upload-artifact@v4
       with:

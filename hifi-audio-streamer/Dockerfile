@@ -15,6 +15,8 @@ WORKDIR /app
 # the bundles by hand in the Dockerfile would drift from that script.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
+    cmake \
+    libopus-dev \
     libasound2-dev \
     libssl-dev \
     curl \
