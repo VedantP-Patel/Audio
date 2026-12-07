@@ -11,14 +11,14 @@ enum class AudioMode(
     val eqGains: FloatArray
 ) {
     SMART(
-        title = "Smart (Adaptive AI)",
-        subtitle = "Intelligent dynamic auto-tuning for volume leveling, dialogue clarity & balanced bass.",
-        bufferMs = 18,
-        badge = "Smart AI",
+        title = "Smart (Pure Wireless)",
+        subtitle = "Clean bit-accurate wireless output with flat neutral response and low-jitter buffering.",
+        bufferMs = 12,
+        badge = "Pure Wireless",
         isLipSync = true,
-        normalizer = true,
-        spatializer = true,
-        eqGains = floatArrayOf(2.0f, 2.5f, 1.5f, 0.0f, 0.0f, 1.0f, 1.5f, 2.0f, 2.5f, 2.0f)
+        normalizer = false,
+        spatializer = false,
+        eqGains = floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f)
     ),
     MUSIC(
         title = "Music (Studio Hi-Fi)",
@@ -407,6 +407,9 @@ data class StreamHealth(
     val maxDwellMs: Double,
     val droppedFrames: Long,
     val underruns: Long,
+    val outputLatencyMs: Double,
+    val syncErrorUs: Long,
+    val groupDelayMs: Long,
     val lossPerSec: Double?
 ) {
     /** True once a stream is actually flowing, as opposed to merely connected. */
@@ -456,6 +459,9 @@ data class StreamHealth(
                     maxDwellMs = o.optDouble("maxDwellMs", 0.0),
                     droppedFrames = o.optLong("droppedFrames", 0L),
                     underruns = o.optLong("underruns", 0L),
+                    outputLatencyMs = o.optDouble("outputLatencyMs", 0.0),
+                    syncErrorUs = o.optLong("syncErrorUs", 0L),
+                    groupDelayMs = o.optLong("groupDelayMs", 0L),
                     // `isNull` rather than a default, so "not measured yet" survives
                     // the crossing instead of arriving as a confident zero.
                     lossPerSec = if (o.isNull("lossPerSec")) null else o.optDouble("lossPerSec")

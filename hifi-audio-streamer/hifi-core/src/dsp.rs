@@ -469,6 +469,22 @@ pub struct AudioRingBuffer {
     pub ema_buffered_frames: AtomicUsize,
     /// Set to true once pre-buffer target is reached; reset on underrun
     pub playback_started: AtomicBool,
+    /// Set to true once initial timeline / pre-buffer alignment completed; kept true
+    /// across mid-stream underruns so packet bursts resume immediately instead of silent holds.
+    pub initial_synced: AtomicBool,
+    /// One-shot startup phase snap latch (default `true` so standalone/test rings behave unchanged;
+    /// `arm_initial_resnap()` clears it so real devices snap cleanly inside `±2.5 ms` once HAL
+    /// latency and ClockSync settle).
+    pub initial_snap_done: AtomicBool,
+    /// True once hardware HAL output latency has been measured (`calculate_latency_millis()`).
+    pub latency_settled: AtomicBool,
+    /// Wall-clock deadline (receiver microseconds) limiting when the one-shot startup snap may act.
+    initial_snap_deadline_us: std::sync::atomic::AtomicU64,
+    /// Low-pass smoothed timeline error (microseconds, `i64::MIN` when unset) fed to drift PI
+    /// so arrival jitter does not modulate ASRC pitch.
+    ema_sync_err_us: AtomicI64,
+    /// Asymmetrically smoothed relative-delay buffer target in microseconds (`f64` bits).
+    ema_target_us: std::sync::atomic::AtomicU64,
     /// Consecutive starved frames for pre-buffer hysteresis
     pub consecutive_starved: AtomicUsize,
     /// Underrun *events* — the number of times the pre-buffer gate has been
@@ -548,13 +564,21 @@ pub struct AudioRingBuffer {
     /// every test that pushes a chunk.
     ///
     /// The lockstep is the invariant that matters, and it is local: every
-    /// `queue.push`/`queue.pop` in this file is paired with one here, including
-    /// both eviction paths and the pre-buffer trim. Untagged chunks (the tests,
-    /// the browser path) carry [`Self::UNTAGGED`].
-    chunk_seqs: crossbeam_queue::ArrayQueue<u64>,
+    /// Pair `(seq, sender_capture_ts_us)` of each queued chunk, in lockstep with `queue`.
+    chunk_meta: crossbeam_queue::ArrayQueue<(u64, u64)>,
     /// Sequence of the chunk the consumer is currently playing out of, or
     /// [`Self::UNTAGGED`]. Written only by the consumer.
     current_chunk_seq: std::sync::atomic::AtomicU64,
+    /// Sender capture timestamp (microseconds) of the chunk currently playing.
+    pub current_chunk_capture_us: std::sync::atomic::AtomicU64,
+    /// Shared multi-device playout delay target in microseconds (`0` = solo local mode).
+    pub group_playout_delay_us: std::sync::atomic::AtomicU64,
+    /// Local hardware output latency + manual speaker offset in microseconds.
+    pub output_latency_us: std::sync::atomic::AtomicI64,
+    /// True once clock synchronization has provided a settled offset.
+    pub clock_synced: AtomicBool,
+    /// Latest measured playout timeline error (`now - target_render`, microseconds).
+    pub sync_error_us: AtomicI64,
 }
 
 /// Check drift every N stereo frames (~20ms at 48kHz)
@@ -575,9 +599,15 @@ impl AudioRingBuffer {
     /// up as plausible-looking latency numbers rather than as an error.
     #[inline]
     pub fn pop_queued(&self) -> Option<(Vec<f64>, u64)> {
-        let chunk = self.queue.pop()?;
-        let seq = self.chunk_seqs.pop().unwrap_or(Self::UNTAGGED);
+        let (chunk, seq, _) = self.pop_queued_meta()?;
         Some((chunk, seq))
+    }
+
+    #[inline]
+    pub fn pop_queued_meta(&self) -> Option<(Vec<f64>, u64, u64)> {
+        let chunk = self.queue.pop()?;
+        let (seq, cap_us) = self.chunk_meta.pop().unwrap_or((Self::UNTAGGED, 0));
+        Some((chunk, seq, cap_us))
     }
 
     #[must_use]
@@ -618,6 +648,12 @@ impl AudioRingBuffer {
             ema_buffered_frames: AtomicUsize::new(0),
             target_buffer_ms: AtomicUsize::new(12),
             playback_started: AtomicBool::new(false),
+            initial_synced: AtomicBool::new(false),
+            initial_snap_done: AtomicBool::new(true),
+            latency_settled: AtomicBool::new(true),
+            initial_snap_deadline_us: std::sync::atomic::AtomicU64::new(0),
+            ema_sync_err_us: AtomicI64::new(i64::MIN),
+            ema_target_us: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             consecutive_starved: AtomicUsize::new(0),
             underruns: AtomicUsize::new(0),
             drift_correction: AtomicI32::new(0),
@@ -631,13 +667,18 @@ impl AudioRingBuffer {
             // asked for, and 400 ms comfortably covers the worst arrival delay ever
             // measured on this project's Wi-Fi path.
             relative_delay: std::sync::Mutex::new(crate::clock::RelativeDelay::new(
-                1_000, 400_000, 4_000,
+                1_000, 400_000, 2_000,
             )),
             kalman_x: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             kalman_p: std::sync::atomic::AtomicU64::new(1f64.to_bits()),
             error_accumulator: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
-            chunk_seqs: crossbeam_queue::ArrayQueue::new(capacity),
+            chunk_meta: crossbeam_queue::ArrayQueue::new(capacity),
             current_chunk_seq: std::sync::atomic::AtomicU64::new(Self::UNTAGGED),
+            current_chunk_capture_us: std::sync::atomic::AtomicU64::new(0),
+            group_playout_delay_us: std::sync::atomic::AtomicU64::new(0),
+            output_latency_us: std::sync::atomic::AtomicI64::new(0),
+            clock_synced: AtomicBool::new(false),
+            sync_error_us: AtomicI64::new(0),
         }
     }
 
@@ -645,14 +686,78 @@ impl AudioRingBuffer {
         while let Some(chunk) = self.pop_queued().map(|(c, _)| c) {
             self.recycle(chunk);
         }
-        self.current_chunk_seq.store(Self::UNTAGGED, Ordering::Relaxed);
+        self.current_chunk_seq
+            .store(Self::UNTAGGED, Ordering::Relaxed);
+        self.current_chunk_capture_us.store(0, Ordering::Relaxed);
+        self.sync_error_us.store(0, Ordering::Relaxed);
         self.frames_pushed.store(0, Ordering::Relaxed);
         self.frames_popped.store(0, Ordering::Relaxed);
         self.ema_buffered_frames.store(0, Ordering::Relaxed);
         self.playback_started.store(false, Ordering::Relaxed);
+        self.initial_synced.store(false, Ordering::Relaxed);
+        self.ema_sync_err_us.store(i64::MIN, Ordering::Relaxed);
+        self.ema_target_us.store(0f64.to_bits(), Ordering::Relaxed);
         self.consecutive_starved.store(0, Ordering::Relaxed);
         self.drift_correction.store(0, Ordering::Relaxed);
         self.samples_since_drift_check.store(0, Ordering::Relaxed);
+    }
+
+    pub fn set_group_playout_delay_ms(&self, ms: u64) {
+        self.group_playout_delay_us
+            .store(ms.saturating_mul(1_000), Ordering::Relaxed);
+    }
+
+    pub fn set_output_latency_us(&self, us: i64) {
+        self.output_latency_us.store(us, Ordering::Relaxed);
+    }
+
+    /// Arm a one-shot post-settle phase snap for fresh stream startup or device route changes.
+    pub fn arm_initial_resnap(&self) {
+        self.initial_snap_done.store(false, Ordering::Relaxed);
+        self.latency_settled.store(false, Ordering::Relaxed);
+        self.initial_snap_deadline_us.store(0, Ordering::Relaxed);
+        self.ema_sync_err_us.store(i64::MIN, Ordering::Relaxed);
+    }
+
+    /// Notify the ring that hardware output HAL latency has settled, opening a short 2.5 s window
+    /// for the one-shot phase snap to lock inside `±2.5 ms` as soon as `clock_synced` is true.
+    pub fn mark_latency_settled(&self) {
+        if !self.latency_settled.swap(true, Ordering::AcqRel) {
+            self.initial_snap_deadline_us
+                .store(get_time_us().saturating_add(2_500_000), Ordering::Release);
+        }
+    }
+
+    /// Playout deadline error (`now_us - target_local_render_us`) in microseconds when
+    /// shared multi-device timeline sync is active (`group_playout_delay_us > 0`).
+    /// Positive means this device is behind the group (needs to speed up / consume faster);
+    /// negative means this device is ahead (needs to slow down / wait).
+    #[must_use]
+    pub fn timeline_error_us_at(
+        &self,
+        chunk_capture_us: u64,
+        cursor_frames: usize,
+        sample_rate: usize,
+        now_us: u64,
+    ) -> Option<i64> {
+        let group_delay_us = self.group_playout_delay_us.load(Ordering::Relaxed);
+        if group_delay_us == 0
+            || !self.clock_synced.load(Ordering::Relaxed)
+            || chunk_capture_us == 0
+        {
+            return None;
+        }
+        let sr = sample_rate.max(8_000) as u64;
+        let frame_offset_us = (cursor_frames as u64).saturating_mul(1_000_000) / sr;
+        let frame_sender_us = chunk_capture_us.saturating_add(frame_offset_us);
+        let clock_offset_us = self.clock_offset_us.load(Ordering::Relaxed);
+        let output_lat_us = self.output_latency_us.load(Ordering::Relaxed);
+
+        let target_local_render_us = (frame_sender_us as i128) - (clock_offset_us as i128)
+            + (group_delay_us as i128)
+            - (output_lat_us as i128);
+        let diff_us = (now_us as i128) - target_local_render_us;
+        Some(diff_us.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
     /// Buffered stereo frames, counting the chunk the consumer is part-way
@@ -700,7 +805,8 @@ impl AudioRingBuffer {
     pub fn trim_backlog(&self, max_frames: usize) {
         while self.buffered_frames() > max_frames {
             if let Some((old_chunk, _)) = self.pop_queued() {
-                self.frames_popped.fetch_add(old_chunk.len() / 2, Ordering::Release);
+                self.frames_popped
+                    .fetch_add(old_chunk.len() / 2, Ordering::Release);
                 self.recycle(old_chunk);
             } else {
                 break;
@@ -736,18 +842,10 @@ impl AudioRingBuffer {
     }
 
     pub fn update_clock_offset(&self, sample_offset: i64) {
-        let current = self.clock_offset_us.load(Ordering::Relaxed);
-        if current == 0 {
-            self.clock_offset_us.store(sample_offset, Ordering::Relaxed);
-        } else {
-            // FIX(B3): The original `* 5 / 100` used integer arithmetic where
-            // the division truncates to 0 before the multiply, so the EMA never
-            // converged. Use floating-point to compute a proper 5% alpha EMA.
-            let current_f = current as f64;
-            let target_f = sample_offset as f64;
-            let new_offset = (current_f + (target_f - current_f) * 0.05) as i64;
-            self.clock_offset_us.store(new_offset, Ordering::Relaxed);
-        }
+        // `ClockSync::offset_us_at` already supplies a min-RTT + drift-extrapolated
+        // estimate; applying a slow 0.05 EMA on top introduced phase lag during sync.
+        self.clock_offset_us.store(sample_offset, Ordering::Relaxed);
+        self.clock_synced.store(true, Ordering::Relaxed);
     }
 
     /// Record one packet's arrival and re-derive the buffer target from it.
@@ -780,37 +878,38 @@ impl AudioRingBuffer {
 
         // Below the histogram's minimum count this is `None`, and the right response
         // is to leave the target alone rather than to size it from two packets.
-        let Some(jitter_us) = hist.percentile_us(0.98) else {
+        let Some(jitter_us) = hist.percentile_us(0.985) else {
             return;
         };
         drop(hist);
 
-        // One packet time of headroom on top of the measured spread: the percentile
-        // says how late a packet can be relative to the best one, and playback still
-        // has to survive the frame currently in flight.
+        // One packet time of headroom on top of the 98.5th-percentile spread: catches Wi-Fi
+        // burst tails immediately without stalling on rare single-packet outliers.
         let adaptive_target_us = jitter_us as f64 + 3_000.0;
 
-        // B1/B2: the ring is now the *only* buffer that holds audio on purpose, so its
-        // floor is the receiver's floor and its ceiling is the receiver's ceiling. The
-        // 20 ms PCM minimum existed because the packet buffer was already contributing
-        // an unconditional 50 ms and there was no point in the ring being tighter than
-        // the thing in front of it; with that gone, the floor is set by what playback
-        // actually needs — one packet in flight plus one Oboe callback — not by a number
-        // chosen to be small relative to 50.
-        //
-        // The ceilings come down too. 150 ms is longer than any Wi-Fi arrival tail this
-        // link has been measured to have, and a target that high is indistinguishable
-        // from a stall to the listener; if the percentile really asks for more than
-        // 120 ms the honest answer is that the link cannot carry the stream, which U2's
-        // health strip should say rather than the buffer silently absorbing.
         let (min_us, max_us) = if format_is_opus {
-            (5_000.0, 60_000.0)
+            (5_000.0, 40_000.0)
         } else {
-            (6_000.0, 120_000.0)
+            (6_000.0, 48_000.0)
         };
 
-        let target_ms = (adaptive_target_us.clamp(min_us, max_us) / 1000.0) as usize;
-        self.target_buffer_ms.store(target_ms, Ordering::Relaxed);
+        let clamped_us = adaptive_target_us.clamp(min_us, max_us);
+        let prev_us = f64::from_bits(self.ema_target_us.load(Ordering::Relaxed));
+        let smoothed_us = if prev_us <= 0.0 {
+            clamped_us
+        } else if clamped_us > prev_us {
+            // Fast upward attack to absorb sudden hotspot bursts before micro-pauses happen.
+            prev_us + (clamped_us - prev_us) * 0.35
+        } else {
+            // Slow release back toward minimum latency once link stabilizes.
+            prev_us + (clamped_us - prev_us) * 0.04
+        };
+        self.ema_target_us
+            .store(smoothed_us.to_bits(), Ordering::Relaxed);
+
+        let target_ms = (smoothed_us.clamp(min_us, max_us) / 1000.0).round() as usize;
+        self.target_buffer_ms
+            .store(target_ms.clamp(3, 200), Ordering::Relaxed);
     }
 
     pub fn get_free_chunk(&self, capacity_needed: usize) -> Vec<f64> {
@@ -833,24 +932,27 @@ impl AudioRingBuffer {
     }
 
     /// Push decoded samples, remembering which packet they came from.
-    ///
-    /// The sequence is carried only so the audio callback can stamp
-    /// [`crate::trace::Stage::Dequeue`] against it; nothing in the audio path
-    /// reads it. Pass [`Self::UNTAGGED`] when there is no packet.
     pub fn push_chunk_tagged(&self, chunk: Vec<f64>, seq: u64) {
+        self.push_chunk_synced(chunk, seq, 0);
+    }
+
+    /// Push decoded samples with both sequence and sender capture timestamp.
+    pub fn push_chunk_synced(&self, chunk: Vec<f64>, seq: u64, capture_ts_us: u64) {
         let frames_in_chunk = chunk.len() / 2;
         let mut pushed = false;
 
         let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed).max(44100) as usize;
-        let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(3);
+        let group_ms = (self.group_playout_delay_us.load(Ordering::Relaxed) / 1000) as usize;
+        let target_ms = self
+            .target_buffer_ms
+            .load(Ordering::Relaxed)
+            .max(group_ms)
+            .max(3);
         let hard_overrun_frames = Self::hard_overrun_frames(target_ms, sample_rate);
 
         while self.buffered_frames() > hard_overrun_frames {
             if let Some((evicted, _)) = self.pop_queued() {
                 let evicted_frames = evicted.len() / 2;
-                // The producer owns `frames_pushed`, and an evicted chunk is one
-                // that was pushed but will never be popped — so the correction
-                // belongs on this side of the pair, not the consumer's.
                 self.frames_pushed
                     .fetch_sub(evicted_frames, Ordering::Relaxed);
                 self.recycle(evicted);
@@ -877,9 +979,8 @@ impl AudioRingBuffer {
 
         if pushed {
             // Pushed after the chunk, so the consumer can never pop a chunk whose
-            // sequence has not been enqueued yet. `force_push` would be wrong here:
-            // it evicts the *oldest* sequence, which is the one about to be popped.
-            let _ = self.chunk_seqs.push(seq);
+            // metadata has not been enqueued yet.
+            let _ = self.chunk_meta.push((seq, capture_ts_us));
             // Release: the chunk's contents must be visible to the consumer
             // before the count that tells it the chunk is there.
             self.frames_pushed
@@ -910,108 +1011,187 @@ impl AudioRingBuffer {
         guard: &mut Option<(Vec<f64>, usize)>,
         plc: &mut BurgConcealer,
     ) -> (f64, f64) {
-        let check_drift = match *guard {
-            Some((_, cursor)) => (cursor & 255) == 0,
-            None => true,
-        };
-        if check_drift {
-            let samples = self
-                .samples_since_drift_check
-                .fetch_add(128, Ordering::Relaxed)
-                + 128;
-            if samples >= DRIFT_CHECK_INTERVAL {
-                self.samples_since_drift_check.store(0, Ordering::Relaxed);
+        // Count every actual stereo frame consumed (consumer-exclusive store) so drift
+        // cadence stays exact on 84/169/225/240-frame chunks as well as 256-frame ones.
+        let samples = self.samples_since_drift_check.load(Ordering::Relaxed) + 1;
+        if samples >= DRIFT_CHECK_INTERVAL {
+            self.samples_since_drift_check.store(0, Ordering::Relaxed);
 
-                let sample_rate =
-                    self.stream_sample_rate.load(Ordering::Relaxed).max(44100) as usize;
+            let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed).max(44100) as usize;
+            let cursor_frames = guard.as_ref().map_or(0, |(_, cursor)| *cursor / 2);
+            let cap_us = self.current_chunk_capture_us.load(Ordering::Relaxed);
+            let now_us = get_time_us();
+            let timeline_err_us =
+                self.timeline_error_us_at(cap_us, cursor_frames, sample_rate, now_us);
+
+            // One-shot clickless startup phase snap once hardware HAL latency and ClockSync
+            // have both settled, eliminating 20-35 s cold-start ASRC drift convergence.
+            if let Some(mut err_us) = timeline_err_us
+                && !self.initial_snap_done.load(Ordering::Relaxed)
+                && self.latency_settled.load(Ordering::Acquire)
+            {
+                let deadline = self.initial_snap_deadline_us.load(Ordering::Acquire);
+                if deadline != 0 && now_us > deadline {
+                    self.initial_snap_done.store(true, Ordering::Relaxed);
+                } else if err_us.abs() <= 8_000 {
+                    self.initial_snap_done.store(true, Ordering::Relaxed);
+                } else if err_us > 12_000 {
+                    let min_keep_frames = ((sample_rate * 12) / 1000).max(576);
+                    let mut snapped = false;
+                    while err_us > 2_500 && self.buffered_frames() > min_keep_frames {
+                        if let Some((evicted, cursor)) = guard.take() {
+                            let rem = evicted.len().saturating_sub(cursor) / 2;
+                            let popped = self.frames_popped.load(Ordering::Relaxed);
+                            self.frames_popped.store(popped + rem, Ordering::Release);
+                            self.recycle(evicted);
+                            snapped = true;
+                        }
+                        if let Some((next, next_seq, next_cap)) = self.pop_queued_meta() {
+                            self.current_chunk_seq.store(next_seq, Ordering::Relaxed);
+                            self.current_chunk_capture_us
+                                .store(next_cap, Ordering::Relaxed);
+                            *guard = Some((next, 0));
+                            if let Some(updated_err) =
+                                self.timeline_error_us_at(next_cap, 0, sample_rate, now_us)
+                            {
+                                err_us = updated_err;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if snapped {
+                        plc.arm_soft_transition(sample_rate as u32);
+                        self.ema_sync_err_us.store(err_us, Ordering::Relaxed);
+                        self.error_accumulator
+                            .store(0f64.to_bits(), Ordering::Relaxed);
+                        self.initial_snap_done.store(true, Ordering::Relaxed);
+                    }
+                } else if err_us < -12_000 && self.buffered_frames() > 0 {
+                    // Too far ahead of group timeline: re-arm pre-buffer wait so playout aligns
+                    // inside ±1.5 ms once, with a 2 ms soft transition.
+                    plc.arm_soft_transition(sample_rate as u32);
+                    self.playback_started.store(false, Ordering::Relaxed);
+                    self.initial_synced.store(false, Ordering::Relaxed);
+                    self.ema_sync_err_us.store(i64::MIN, Ordering::Relaxed);
+                    self.error_accumulator
+                        .store(0f64.to_bits(), Ordering::Relaxed);
+                    self.initial_snap_done.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let updated_cap_us = self.current_chunk_capture_us.load(Ordering::Relaxed);
+            let error_ms = if let Some(err_us) = self.timeline_error_us_at(
+                updated_cap_us,
+                guard.as_ref().map_or(0, |(_, cursor)| *cursor / 2),
+                sample_rate,
+                now_us,
+            ) {
+                self.sync_error_us.store(err_us, Ordering::Relaxed);
+                let prev_ema = self.ema_sync_err_us.load(Ordering::Relaxed);
+                let filtered_us = if prev_ema == i64::MIN {
+                    err_us
+                } else {
+                    (prev_ema.saturating_mul(4) + err_us) / 5
+                };
+                self.ema_sync_err_us.store(filtered_us, Ordering::Relaxed);
+                (filtered_us as f64 / 1000.0).clamp(-40.0, 40.0)
+            } else {
+                self.sync_error_us.store(0, Ordering::Relaxed);
+                self.ema_sync_err_us.store(i64::MIN, Ordering::Relaxed);
                 let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(3);
                 let target_frames = (target_ms * sample_rate) / 1000;
                 let current_buffered = self.buffered_frames();
-
-                // 1D Kalman Filter for estimating continuous clock drift from jittery buffer levels
                 let error_frames = current_buffered as isize - target_frames as isize;
-                // B2: in `f64`, from frames, with no division in integers.
-                //
-                // This was `(error_frames * 1000) / (sample_rate as isize)`. At 48 kHz a
-                // millisecond is 48 frames, so every error under 48 frames truncated to
-                // exactly 0 — not to something small, to nothing. The controller
-                // therefore had a ±1 ms dead zone that no gain could close and the
-                // integrator could not accumulate out of, because its input was zero
-                // rather than tiny. A 48-frame standing offset is 1 ms of latency the
-                // ASRC was structurally forbidden from correcting, and the hunting either
-                // side of it is what makes a sustained tone wobble.
-                let error_ms = (error_frames as f64 * 1000.0) / sample_rate as f64;
+                (error_frames as f64 * 1000.0) / sample_rate as f64
+            };
 
-                let mut x = f64::from_bits(self.kalman_x.load(Ordering::Relaxed));
-                let mut p = f64::from_bits(self.kalman_p.load(Ordering::Relaxed));
+            let mut x = f64::from_bits(self.kalman_x.load(Ordering::Relaxed));
+            let mut p = f64::from_bits(self.kalman_p.load(Ordering::Relaxed));
 
-                let q = 1e-4; // Process noise (how fast true drift changes)
-                let r = 250.0; // Measurement noise (Wi-Fi jitter variance)
+            let q = 1e-4; // Process noise (how fast true drift changes)
+            let r = 250.0; // Measurement noise (Wi-Fi jitter variance)
 
-                // Predict
-                p += q;
+            // Predict
+            p += q;
 
-                // Update
-                let k = p / (p + r);
-                x += k * (error_ms - x);
-                p *= 1.0 - k;
+            // Update
+            let k = p / (p + r);
+            x += k * (error_ms - x);
+            p *= 1.0 - k;
 
-                self.kalman_x.store(x.to_bits(), Ordering::Relaxed);
-                self.kalman_p.store(p.to_bits(), Ordering::Relaxed);
+            self.kalman_x.store(x.to_bits(), Ordering::Relaxed);
+            self.kalman_p.store(p.to_bits(), Ordering::Relaxed);
 
-                // Adaptive Buffer Sizing based on Jitter Variance
-                let current_ema = f64::from_bits(self.ema_buffer_err_ms.load(Ordering::Relaxed));
-                let current_var = f64::from_bits(self.var_buffer_err_ms.load(Ordering::Relaxed));
+            // Adaptive Buffer Sizing based on Jitter Variance
+            let current_ema = f64::from_bits(self.ema_buffer_err_ms.load(Ordering::Relaxed));
+            let current_var = f64::from_bits(self.var_buffer_err_ms.load(Ordering::Relaxed));
 
-                let new_ema = current_ema * 0.95 + error_ms * 0.05;
-                let diff = error_ms - new_ema;
-                let new_var = current_var * 0.95 + (diff * diff) * 0.05;
+            let new_ema = current_ema * 0.95 + error_ms * 0.05;
+            let diff = error_ms - new_ema;
+            let new_var = current_var * 0.95 + (diff * diff) * 0.05;
 
-                self.ema_buffer_err_ms
-                    .store(new_ema.to_bits(), Ordering::Relaxed);
-                self.var_buffer_err_ms
-                    .store(new_var.to_bits(), Ordering::Relaxed);
+            self.ema_buffer_err_ms
+                .store(new_ema.to_bits(), Ordering::Relaxed);
+            self.var_buffer_err_ms
+                .store(new_var.to_bits(), Ordering::Relaxed);
 
-                // A1: this block used to *also* write `target_buffer_ms`, from
-                // `5 + 3σ` of its own buffer-depth error. That is a feedback loop with
-                // no external input — the target sets the error, the error sets the
-                // target — and it ran 50 times a second against `record_network_delay`'s
-                // 375, so whichever wrote last won and the arrival statistics were
-                // routinely overwritten by the ring's own noise. The target now has one
-                // owner (the relative-delay percentile) and this controller keeps only
-                // the job it can actually do: driving the ASRC ppm to hold the ring at
-                // whatever target it is given. Full single-`TargetController` unification
-                // is B2; this is the part A1 needs in order to be measurable at all.
-                let std_dev = new_var.sqrt().max(1.0);
-                self.buffer_err_stddev_ms
-                    .store(std_dev.to_bits(), Ordering::Relaxed);
+            // A1: this block used to *also* write `target_buffer_ms`, from
+            // `5 + 3σ` of its own buffer-depth error. That is a feedback loop with
+            // no external input — the target sets the error, the error sets the
+            // target — and it ran 50 times a second against `record_network_delay`'s
+            // 375, so whichever wrote last won and the arrival statistics were
+            // routinely overwritten by the ring's own noise. The target now has one
+            // owner (the relative-delay percentile) and this controller keeps only
+            // the job it can actually do: driving the ASRC ppm to hold the ring at
+            // whatever target it is given. Full single-`TargetController` unification
+            // is B2; this is the part A1 needs in order to be measurable at all.
+            let std_dev = new_var.sqrt().max(1.0);
+            self.buffer_err_stddev_ms
+                .store(std_dev.to_bits(), Ordering::Relaxed);
 
-                // Proportional + Integral Controller.
-                //
-                // B2: same quadratic-with-linear-floor shape as before, in `f64`. The
-                // quadratic is what lets one expression cover both regimes — 0.1 ms of
-                // error asks for 2 ppm and 10 ms asks for the 3000 ppm clamp — but it
-                // only works if small errors survive to reach it, which before B2 they
-                // did not.
-                let abs_ms = error_ms.abs();
-                let magnitude = (abs_ms * abs_ms * 1.5 + abs_ms * 10.0).min(500.0);
-                let p_term = if error_ms > 0.0 { magnitude } else { -magnitude };
+            // Proportional + Integral Controller.
+            //
+            // B2: same quadratic-with-linear-floor shape as before, in `f64`. The
+            // quadratic is what lets one expression cover both regimes — 0.1 ms of
+            // error asks for 2 ppm and 10 ms asks for the 3000 ppm clamp — but it
+            // only works if small errors survive to reach it, which before B2 they
+            // did not.
+            let abs_ms = error_ms.abs();
+            let magnitude = (abs_ms * abs_ms * 1.5 + abs_ms * 12.0).min(1500.0);
+            let p_term = if error_ms > 0.0 {
+                magnitude
+            } else {
+                -magnitude
+            };
 
-                let mut accum = f64::from_bits(self.error_accumulator.load(Ordering::Relaxed));
-                accum += x * 0.05; // Gentle integration
-                accum = accum.clamp(-100.0, 100.0); // Anti-windup
-                self.error_accumulator.store(accum.to_bits(), Ordering::Relaxed);
+            let mut accum = f64::from_bits(self.error_accumulator.load(Ordering::Relaxed));
+            accum += x * 0.05; // Gentle integration
+            accum = accum.clamp(-100.0, 100.0); // Anti-windup
+            self.error_accumulator
+                .store(accum.to_bits(), Ordering::Relaxed);
 
-                let i_term = accum * 1.0;
-                let ppm = (p_term + i_term).clamp(-200.0, 200.0) as i32;
-                self.drift_correction.store(ppm, Ordering::Relaxed);
-            }
+            let i_term = accum * 1.0;
+            let max_ppm = if abs_ms > 8.0 {
+                1500.0
+            } else if abs_ms > 2.0 {
+                600.0
+            } else {
+                200.0
+            };
+            let ppm = (p_term + i_term).clamp(-max_ppm, max_ppm) as i32;
+            self.drift_correction.store(ppm, Ordering::Relaxed);
+        } else {
+            self.samples_since_drift_check
+                .store(samples, Ordering::Relaxed);
         }
 
         if let Some(sample) = self.pop_stereo_inner(guard) {
             self.consecutive_starved.store(0, Ordering::Relaxed);
-            plc.observe(sample);
-            sample
+            let sr = self.stream_sample_rate.load(Ordering::Relaxed).max(8_000);
+            plc.observe_recovered(sample, sr)
         } else {
             let starved = self.consecutive_starved.fetch_add(1, Ordering::Relaxed) + 1;
             let sr = self.stream_sample_rate.load(Ordering::Relaxed).max(8_000);
@@ -1044,25 +1224,95 @@ impl AudioRingBuffer {
     /// chunk while the latency trace is armed.
     fn pop_stereo_inner(&self, guard: &mut Option<(Vec<f64>, usize)>) -> Option<(f64, f64)> {
         loop {
+            if !self.playback_started.load(Ordering::Relaxed) {
+                let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed).max(1) as usize;
+                let group_delay_us = self.group_playout_delay_us.load(Ordering::Relaxed);
+                let sync_active = group_delay_us > 0 && self.clock_synced.load(Ordering::Relaxed);
+                let already_aligned = self.initial_synced.load(Ordering::Relaxed);
+
+                if sync_active {
+                    let min_fill_frames = if already_aligned {
+                        ((sample_rate * 2) / 1000).max(96)
+                    } else {
+                        ((sample_rate * 12) / 1000).max(384)
+                    };
+                    if guard.is_none() {
+                        if self.buffered_frames() < min_fill_frames {
+                            return None;
+                        }
+                        if let Some((next, seq, cap_us)) = self.pop_queued_meta() {
+                            self.current_chunk_seq.store(seq, Ordering::Relaxed);
+                            self.current_chunk_capture_us
+                                .store(cap_us, Ordering::Relaxed);
+                            *guard = Some((next, 0));
+                        } else {
+                            return None;
+                        }
+                    }
+
+                    let cap_us = self.current_chunk_capture_us.load(Ordering::Relaxed);
+                    let cursor_frames = guard.as_ref().map_or(0, |(_, c)| *c / 2);
+                    if let Some(err_us) =
+                        self.timeline_error_us_at(cap_us, cursor_frames, sample_rate, get_time_us())
+                    {
+                        let min_keep_frames = ((sample_rate * 16) / 1000).max(768);
+                        if !already_aligned && err_us < -1_500 {
+                            return None; // Wait silently only on initial synchronized playout
+                        }
+                        if err_us > 25_000 && self.buffered_frames() > min_keep_frames {
+                            if let Some((evicted, cursor)) = guard.take() {
+                                let rem = evicted.len().saturating_sub(cursor) / 2;
+                                let popped = self.frames_popped.load(Ordering::Relaxed);
+                                self.frames_popped.store(popped + rem, Ordering::Release);
+                                self.recycle(evicted);
+                            }
+                            continue;
+                        }
+                    }
+                    self.initial_synced.store(true, Ordering::Relaxed);
+                    self.playback_started.store(true, Ordering::Relaxed);
+                } else {
+                    if let Some((old_chunk, _)) = guard.take() {
+                        self.recycle(old_chunk);
+                    }
+                    let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(3);
+                    let target_frames = if already_aligned {
+                        ((sample_rate * 4) / 1000)
+                            .max(128)
+                            .min((target_ms * sample_rate) / 1000)
+                    } else {
+                        (target_ms * sample_rate) / 1000
+                    };
+
+                    if self.buffered_frames() < target_frames {
+                        return None; // Pre-buffering
+                    }
+
+                    // Trim initial socket handshake backlog down to target_frames before first audio frame
+                    if !already_aligned {
+                        while self.buffered_frames() > target_frames {
+                            if let Some((evicted, _)) = self.pop_queued() {
+                                let evicted_frames = evicted.len() / 2;
+                                self.frames_popped
+                                    .fetch_add(evicted_frames, Ordering::Release);
+                                self.recycle(evicted);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    self.initial_synced.store(true, Ordering::Relaxed);
+                    self.playback_started.store(true, Ordering::Relaxed);
+                }
+            }
+
             if let Some((ref chunk, ref mut cursor)) = *guard
                 && *cursor + 1 < chunk.len()
             {
                 let l = chunk[*cursor];
                 let r = chunk[*cursor + 1];
                 *cursor += 2;
-                // Single-writer counter: nothing but this thread ever stores to
-                // `frames_popped`, so a load/add/store is sound here and compiles
-                // to a plain store. What it replaces was
-                // `buffered_frames.fetch_sub(1, AcqRel)` — a locked RMW on a
-                // cacheline the producer was writing, once per frame, i.e. 48,000
-                // times a second at 48 kHz and 96,000 at 96 kHz, on the thread
-                // with the hardest deadline in the system.
-                //
-                // FIX(A4)'s reason for the ordering still holds and is kept:
-                // release on the store so the decrement is visible to the producer
-                // on ARMv8's weak model before its next read of the level. Release
-                // is free on x86 and `stlr` on AArch64 — still far cheaper than
-                // the `ldaxr/stlxr` pair a `fetch_sub` needs.
                 let popped = self.frames_popped.load(Ordering::Relaxed);
                 self.frames_popped.store(popped + 1, Ordering::Release);
                 return Some((l, r));
@@ -1071,43 +1321,10 @@ impl AudioRingBuffer {
                 self.recycle(old_chunk);
             }
 
-            // Pre-buffering gate: on initial startup ONLY, wait until target buffer is filled
-            if !self.playback_started.load(Ordering::Relaxed) {
-                let sample_rate = self.stream_sample_rate.load(Ordering::Relaxed) as usize;
-                let target_ms = self.target_buffer_ms.load(Ordering::Relaxed).max(3);
-                let target_frames = (target_ms * sample_rate) / 1000;
-
-                if self.buffered_frames() < target_frames {
-                    return None; // Pre-buffering
-                }
-
-                // Trim initial socket handshake backlog down to target_frames before the first audio frame
-                while self.buffered_frames() > target_frames {
-                    if let Some((evicted, _)) = self.pop_queued() {
-                        let evicted_frames = evicted.len() / 2;
-                        // Consumer-side eviction, so it counts as consumed rather
-                        // than un-pushed — same reasoning as `push_chunk`'s
-                        // correction, mirrored.
-                        self.frames_popped
-                            .fetch_add(evicted_frames, Ordering::Release);
-                        self.recycle(evicted);
-                    } else {
-                        break;
-                    }
-                }
-
-                self.playback_started.store(true, Ordering::Relaxed);
-            }
-
-            if let Some((next, seq)) = self.pop_queued() {
+            if let Some((next, seq, cap_us)) = self.pop_queued_meta() {
                 self.current_chunk_seq.store(seq, Ordering::Relaxed);
-                // S1-1: the instant this packet's samples left the jitter buffer,
-                // which is what closes the `enqueue->dequeue` leg — the dwell time,
-                // and the largest controllable term in the whole budget.
-                //
-                // On the audio thread, so it is gated on `is_armed` and costs one
-                // relaxed load when tracing is off. When it is on, it is one clock
-                // read per *chunk* (~200/s at 5 ms framing), not per sample.
+                self.current_chunk_capture_us
+                    .store(cap_us, Ordering::Relaxed);
                 if seq != Self::UNTAGGED {
                     let tracer = crate::trace::global();
                     if tracer.is_armed() {
@@ -2175,8 +2392,12 @@ pub fn pack_pcm_frame(
         AudioFormat::Pcm24 => {
             // The clamp is on the *code*, not the sample, so it also absorbs the
             // dither — `l = 1.0` with `dither = +1.0` cannot wrap to negative.
-            let l_i = ((l * 8_388_607.0) + dither_l).clamp(-8_388_608.0, 8_388_607.0).round() as i32;
-            let r_i = ((r * 8_388_607.0) + dither_r).clamp(-8_388_608.0, 8_388_607.0).round() as i32;
+            let l_i = ((l * 8_388_607.0) + dither_l)
+                .clamp(-8_388_608.0, 8_388_607.0)
+                .round() as i32;
+            let r_i = ((r * 8_388_607.0) + dither_r)
+                .clamp(-8_388_608.0, 8_388_607.0)
+                .round() as i32;
             let lb = l_i.to_le_bytes();
             let rb = r_i.to_le_bytes();
             dst[0..3].copy_from_slice(&lb[0..3]);
@@ -2283,6 +2504,30 @@ pub fn decode_and_push(
     fec: bool,
     seq: u64,
 ) {
+    decode_and_push_with_ts(
+        payload,
+        format_opt,
+        ring,
+        opus_decoder,
+        flac_decoder,
+        fec,
+        seq,
+        0,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_push_with_ts(
+    payload: &[u8],
+    format_opt: Option<AudioFormat>,
+    ring: &AudioRingBuffer,
+    opus_decoder: Option<&mut crate::codec::OpusDecoderWrapper>,
+    flac_decoder: Option<&mut crate::codec::FlacDecoderWrapper>,
+    fec: bool,
+    seq: u64,
+    sender_ts_us: u64,
+) {
     let format = match format_opt {
         Some(f) => f,
         None => return, // Drop packet if format is unknown/corrupt
@@ -2375,7 +2620,7 @@ pub fn decode_and_push(
                 tracer.stamp(seq, crate::trace::Stage::Enqueue, now);
             }
         }
-        ring.push_chunk_tagged(decoded, seq);
+        ring.push_chunk_synced(decoded, seq, sender_ts_us);
     }
 }
 
@@ -2489,7 +2734,10 @@ mod tests {
         let handoff = EqFirHandoff::new();
         let mut designer = EqFirDesigner::new(dsp.fir_engine.taps.len(), 48_000.0);
 
-        assert!(dsp.request_eq_gains(&handoff, &[9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert!(dsp.request_eq_gains(
+            &handoff,
+            &[9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ));
         assert!(dsp.eq_active || !dsp.eq_enabled);
         assert!(!handoff.serve(&mut designer), "nothing should be pending");
     }
@@ -2915,9 +3163,16 @@ mod tests {
         // 0 dBFS is therefore attenuated slightly — that is what a soft knee *is*,
         // and the previous test asserted the opposite.
         let ceiling_in = LIMITER_KNEE + (1.0 - LIMITER_KNEE) * 1.5;
-        assert!(close(limit(ceiling_in), 1.0), "curve misses unity: {}", limit(ceiling_in));
+        assert!(
+            close(limit(ceiling_in), 1.0),
+            "curve misses unity: {}",
+            limit(ceiling_in)
+        );
         assert!(close(limit(-ceiling_in), -1.0));
-        assert!(close(limit(ceiling_in + 0.5), 1.0), "no clamp above the ceiling");
+        assert!(
+            close(limit(ceiling_in + 0.5), 1.0),
+            "no clamp above the ceiling"
+        );
         assert!(close(limit(-ceiling_in - 0.5), -1.0));
         assert!(close(limit(f64::INFINITY), 1.0));
 
@@ -2989,7 +3244,10 @@ mod tests {
         // full scale after the narrowing conversion.
         for x in [0.1f32, 0.5, 0.88, 0.9, 1.0, 1.05, 1.2, -0.93] {
             let y = soft_limit(f64::from(x)) as f32;
-            assert!(y.abs() <= 1.0, "f32 round trip escaped full scale at {x}: {y}");
+            assert!(
+                y.abs() <= 1.0,
+                "f32 round trip escaped full scale at {x}: {y}"
+            );
         }
     }
 
@@ -3039,12 +3297,123 @@ mod tests {
         let mut prev = clean;
         for amp in [0.9, 0.95, 1.0, 1.05] {
             let thd = thd_percent(amp);
-            assert!(thd > prev, "THD did not rise from {prev}% at amplitude {amp}");
+            assert!(
+                thd > prev,
+                "THD did not rise from {prev}% at amplitude {amp}"
+            );
             prev = thd;
         }
         assert!(
             prev < 5.0,
             "THD at +0.4 dBFS is {prev}%, far worse than the soft knee should give"
+        );
+    }
+
+    #[test]
+    fn timeline_sync_aligns_two_devices_across_clocks_and_hal_latencies() {
+        let dev_a = AudioRingBuffer::new(256);
+        let dev_b = AudioRingBuffer::new(256);
+        dev_a.set_group_playout_delay_ms(30);
+        dev_b.set_group_playout_delay_ms(30);
+
+        // Device A clock lags sender by 25 s, fast 4 ms HAL latency.
+        dev_a.update_clock_offset(25_000_000);
+        dev_a.set_output_latency_us(4_000);
+
+        // Device B clock leads sender by 10 s, slower 18 ms HAL latency.
+        dev_b.update_clock_offset(-10_000_000);
+        dev_b.set_output_latency_us(18_000);
+
+        let packet_sender_ts = 100_000_000u64;
+        // Exact simultaneous acoustic exit time on sender clock = 100_030_000 us.
+        // Local time at which each device should render frame 0 so acoustic exit aligns:
+        let now_a = (packet_sender_ts as i64 - 25_000_000 + 30_000 - 4_000) as u64;
+        let now_b = (packet_sender_ts as i64 - (-10_000_000) + 30_000 - 18_000) as u64;
+
+        assert_eq!(
+            dev_a.timeline_error_us_at(packet_sender_ts, 0, 48_000, now_a),
+            Some(0)
+        );
+        assert_eq!(
+            dev_b.timeline_error_us_at(packet_sender_ts, 0, 48_000, now_b),
+            Some(0)
+        );
+        // 5 ms late on Device B yields +5000 us positive error (speed up).
+        assert_eq!(
+            dev_b.timeline_error_us_at(packet_sender_ts, 0, 48_000, now_b + 5_000),
+            Some(5_000)
+        );
+    }
+
+    #[test]
+    fn drift_check_cadence_holds_for_non_power_of_two_chunk_sizes() {
+        let ring = AudioRingBuffer::new(256);
+        ring.target_buffer_ms.store(12, Ordering::Relaxed);
+        ring.playback_started.store(true, Ordering::Relaxed);
+        let sample = vec![0.1; 169 * 2];
+        // 169 stereo frames (Float32 UDP chunk, not divisible by 128).
+        for _ in 0..8 {
+            ring.push_chunk(pooled(&ring, &sample));
+        }
+        let mut guard = None;
+        let mut plc = crate::plc::BurgConcealer::new();
+        for _ in 0..959 {
+            let _ = ring.pop_stereo(&mut guard, &mut plc);
+        }
+        assert_eq!(ring.samples_since_drift_check.load(Ordering::Relaxed), 959);
+        let _ = ring.pop_stereo(&mut guard, &mut plc);
+        assert_eq!(ring.samples_since_drift_check.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn midstream_underrun_resumes_immediately_without_silence_wait() {
+        let ring = AudioRingBuffer::new(32);
+        ring.stream_sample_rate.store(48_000, Ordering::Relaxed);
+        ring.set_group_playout_delay_ms(40);
+        ring.update_clock_offset(0);
+        ring.initial_synced.store(true, Ordering::Relaxed);
+        // After an underrun, playback_started is false, and the arriving packet's deadline
+        // is still slightly in the future (now + 20 ms -> err_us = -20_000 us). Mid-stream
+        // recovery must resume output cleanly instead of stalling in silence.
+        let future_ts = get_time_us() + 20_000;
+        let sample = vec![0.25; 128 * 2];
+        ring.push_chunk_synced(pooled(&ring, &sample), 1, future_ts);
+        let mut guard = None;
+        let mut plc = crate::plc::BurgConcealer::new();
+        let (l, r) = ring.pop_stereo(&mut guard, &mut plc);
+        assert!(ring.playback_started.load(Ordering::Relaxed));
+        assert!((l - 0.25).abs() < 1e-6 && (r - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn initial_resnap_locks_large_startup_offset_once_settled() {
+        let ring = AudioRingBuffer::new(128);
+        ring.stream_sample_rate.store(48_000, Ordering::Relaxed);
+        ring.set_group_playout_delay_ms(30);
+        ring.update_clock_offset(0);
+        ring.arm_initial_resnap();
+
+        let now = get_time_us();
+        // Push chunks whose timestamps are already 60 ms old (+30 ms behind 30 ms playout budget).
+        for i in 0..8u64 {
+            let chunk = vec![0.2; 480 * 2]; // 10 ms per chunk -> 80 ms queued
+            ring.push_chunk_synced(pooled(&ring, &chunk), i + 1, now - 60_000 + i * 10_000);
+        }
+        let mut guard = None;
+        let mut plc = crate::plc::BurgConcealer::new();
+        // Settle hardware HAL latency after initial push.
+        ring.mark_latency_settled();
+        for _ in 0..960 {
+            let _ = ring.pop_stereo(&mut guard, &mut plc);
+        }
+        assert!(
+            ring.initial_snap_done.load(Ordering::Relaxed),
+            "startup snap did not latch after latency settled"
+        );
+        assert!(
+            ring.sync_error_us.load(Ordering::Relaxed).abs() < 12_000,
+            "residual sync error stayed too large after startup snap: {} us",
+            ring.sync_error_us.load(Ordering::Relaxed)
         );
     }
 }

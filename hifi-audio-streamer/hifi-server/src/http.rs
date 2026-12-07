@@ -245,7 +245,8 @@ pub async fn register_receiver_handler(
     }
 
     if !state.rooms.contains_key(&params.pin) {
-        if state.rooms.is_empty() && (peer_is_local || crate::state::is_lan_destination(addr.ip())) {
+        if state.rooms.is_empty() && (peer_is_local || crate::state::is_lan_destination(addr.ip()))
+        {
             let now = crate::signaling::coarse_now_ms();
             state.rooms.insert(
                 params.pin.clone(),
@@ -315,6 +316,8 @@ pub async fn register_receiver_handler(
             port: udp_addr.port(),
             pin: params.pin.clone(),
             last_seen: std::time::Instant::now(),
+            jitter_target_ms: 14,
+            net_jitter_ms: 14,
         },
     );
     if state.native_listeners.len() > 32 {
@@ -435,16 +438,93 @@ pub async fn receivers_handler(
     .into_response()
 }
 
-pub async fn listeners_handler(State(state): State<AppState>) -> impl IntoResponse {
-    state
-        .native_listeners
-        .retain(|_, l| l.last_seen.elapsed().as_secs() < 60);
+#[derive(serde::Deserialize, Default)]
+pub struct ListenersParams {
+    pub pin: Option<String>,
+}
+
+pub async fn listeners_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<ListenersParams>,
+) -> impl IntoResponse {
+    let filter_pin = params
+        .pin
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
     let mut addrs = Vec::new();
+    let mut details = Vec::new();
+    let mut saw_stale = false;
+    let mut active_count = 0usize;
+    let mut worst_jitter_ms = 14u16;
     for entry in state.native_listeners.iter() {
-        addrs.push(entry.key().to_string());
+        let listener = entry.value();
+        let age_s = listener.last_seen.elapsed().as_secs();
+        if age_s >= 60 {
+            saw_stale = true;
+            continue;
+        }
+        if let Some(ref want_pin) = filter_pin
+            && &listener.pin != want_pin
+        {
+            continue;
+        }
+        active_count += 1;
+        worst_jitter_ms = worst_jitter_ms.max(listener.net_jitter_ms);
+        let addr = listener.addr(*entry.key());
+        addrs.push(addr.to_string());
+        details.push(serde_json::json!({
+            "addr": addr.to_string(),
+            "ip": entry.key().to_string(),
+            "port": listener.port,
+            "net_jitter_ms": listener.net_jitter_ms,
+            "budget_ms": listener.jitter_target_ms,
+            "age_s": age_s
+        }));
     }
+    if saw_stale {
+        let now_ms = crate::signaling::coarse_now_ms();
+        let prev = state
+            .relay_telemetry
+            .last_listeners_prune_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 10_000
+            && state
+                .relay_telemetry
+                .last_listeners_prune_ms
+                .compare_exchange(
+                    prev,
+                    now_ms,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            state
+                .native_listeners
+                .retain(|_, l| l.last_seen.elapsed().as_secs() < 60);
+        }
+    }
+    let now_ms = crate::signaling::coarse_now_ms();
+    let nack_rate_per_s = state.relay_telemetry.nack_rate_per_s(now_ms);
+    let group_delay_ms = state
+        .relay_telemetry
+        .current_group_delay_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let worst_jitter_ms = worst_jitter_ms.max(
+        state
+            .relay_telemetry
+            .worst_jitter_ms
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
     axum::Json(serde_json::json!({
-        "listeners": addrs
+        "listeners": addrs,
+        "listener_details": details,
+        "group_stats": {
+            "active_count": active_count,
+            "worst_jitter_ms": worst_jitter_ms,
+            "group_delay_ms": group_delay_ms,
+            "nack_rate_per_s": nack_rate_per_s
+        }
     }))
     .into_response()
 }
@@ -609,6 +689,7 @@ mod tests {
             rooms: Arc::new(dashmap::DashMap::new()),
             udp_socket: None,
             native_listeners: Arc::new(dashmap::DashMap::new()),
+            relay_cache: Arc::new(dashmap::DashMap::new()),
             ip_rate_limiter: Arc::new(RateLimiter::keyed(
                 Quota::per_second(std::num::NonZeroU32::new(100).unwrap())
                     .allow_burst(std::num::NonZeroU32::new(200).unwrap()),
@@ -619,6 +700,7 @@ mod tests {
             )),
             mdns: None,
             prometheus_handle: test_prometheus_handle(),
+            relay_telemetry: Arc::new(crate::state::RelayTelemetry::new()),
         }
     }
 
@@ -710,10 +792,16 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert!(
-            state.native_listeners.contains_key(&"192.168.1.50".parse().unwrap()),
+            state
+                .native_listeners
+                .contains_key(&"192.168.1.50".parse().unwrap()),
             "listener must be keyed by the peer's real address"
         );
-        assert!(!state.native_listeners.contains_key(&"192.168.1.99".parse().unwrap()));
+        assert!(
+            !state
+                .native_listeners
+                .contains_key(&"192.168.1.99".parse().unwrap())
+        );
     }
 
     /// The loopback path is the one legitimate proxy: `start_usb_mode.ps1`
@@ -732,7 +820,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(state.native_listeners.contains_key(&"192.168.42.7".parse().unwrap()));
+        assert!(
+            state
+                .native_listeners
+                .contains_key(&"192.168.42.7".parse().unwrap())
+        );
     }
 
     /// The stored PIN is what scopes the audio fan-out to one room, so it has
@@ -750,5 +842,42 @@ mod tests {
         assert_eq!(entry.port, 41500);
         assert_eq!(entry.pin, "111111");
         assert!(entry.is_fresh());
+    }
+
+    #[tokio::test]
+    async fn listeners_preserves_port_and_filters_by_pin() {
+        let state = test_state();
+        open_room(&state, "11111111");
+        open_room(&state, "22222222");
+        assert_eq!(
+            register(&state, "10.0.0.5:9000", &[], "11111111", 41500).await,
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            register(&state, "10.0.0.6:9000", &[], "22222222", 41600).await,
+            axum::http::StatusCode::OK
+        );
+
+        let body_bytes = axum::body::to_bytes(
+            super::listeners_handler(
+                State(state.clone()),
+                Query(super::ListenersParams {
+                    pin: Some("11111111".to_string()),
+                }),
+            )
+            .await
+            .into_response()
+            .into_body(),
+            4096,
+        )
+        .await
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        let list = json["listeners"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].as_str().unwrap(), "10.0.0.5:41500");
+        assert_eq!(json["group_stats"]["active_count"].as_u64(), Some(1));
+        assert_eq!(json["listener_details"].as_array().unwrap().len(), 1);
+        assert_eq!(json["listener_details"][0]["ip"].as_str(), Some("10.0.0.5"));
     }
 }

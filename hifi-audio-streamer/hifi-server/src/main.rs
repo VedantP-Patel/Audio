@@ -17,6 +17,7 @@ use socket2::{Domain, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
@@ -96,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rooms: Arc::new(dashmap::DashMap::new()),
         udp_socket,
         native_listeners: Arc::new(dashmap::DashMap::new()),
+        relay_cache: Arc::new(dashmap::DashMap::new()),
         ip_rate_limiter: Arc::new(RateLimiter::keyed(
             Quota::per_second(std::num::NonZeroU32::new(100).unwrap())
                 .allow_burst(std::num::NonZeroU32::new(200).unwrap()),
@@ -107,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
         mdns,
         prometheus_handle,
+        relay_telemetry: Arc::new(crate::state::RelayTelemetry::new()),
     };
     let initial_pin = std::env::args()
         .position(|a| a == "--pin")
@@ -149,6 +152,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Spawn a 1 Hz HIFI_BROADCASTER beacon when idle, backing off to 5 s once receivers are
+    // actively listening to reduce 802.11 basic-rate DTIM broadcast contention.
+    let listeners_beacon = state.native_listeners.clone();
+    std::thread::spawn(move || {
+        if let Ok(beacon_sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            let _ = beacon_sock.set_broadcast(true);
+            let port = hifi_core::ports::DEFAULT_AUDIO;
+            loop {
+                let _ = beacon_sock.send_to(b"HIFI_BROADCASTER", format!("255.255.255.255:{port}"));
+                if let Ok(addrs) = if_addrs::get_if_addrs() {
+                    for iface in addrs {
+                        if iface.is_loopback() {
+                            continue;
+                        }
+                        if let if_addrs::IfAddr::V4(v4) = iface.addr
+                            && (v4.ip.is_private() || v4.ip.is_link_local())
+                        {
+                            let ip_u32 = u32::from(v4.ip);
+                            let mask_u32 = u32::from(v4.netmask);
+                            let bcast = std::net::Ipv4Addr::from(ip_u32 | !mask_u32);
+                            let _ = beacon_sock.send_to(b"HIFI_BROADCASTER", (bcast, port));
+                        }
+                    }
+                }
+                let has_active_listeners = listeners_beacon.iter().any(|e| e.value().is_fresh());
+                let sleep_ms = if has_active_listeners { 5000 } else { 1000 };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            }
+        }
+    });
+
     // Spawn a background task to listen for UDP HIFI_PING from Android clients.
     // This bypasses Windows Firewall TCP blocking (which breaks the HTTP registration endpoint).
     if let Some(udp) = &state.udp_socket {
@@ -156,6 +190,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let udp_send_clone = udp.clone();
         let listeners_clone = state.native_listeners.clone();
         let rooms_clone = state.rooms.clone();
+        let relay_cache_rtcp = state.relay_cache.clone();
+        let relay_cache_udp = state.relay_cache.clone();
+        let listeners_rtcp = state.native_listeners.clone();
+        let relay_telemetry_rtcp = state.relay_telemetry.clone();
+        let relay_telemetry_udp = state.relay_telemetry.clone();
+        let udp_rtcp_send = udp.clone();
+        std::thread::spawn(move || {
+            if let Ok(rtcp_sock) = std::net::UdpSocket::bind((
+                "0.0.0.0",
+                hifi_core::ports::rtcp_for(hifi_core::ports::DEFAULT_AUDIO),
+            )) {
+                let mut rtcp_buf = [0u8; 512];
+                let mut nack_cooldown = crate::state::NackCooldownTracker::new();
+                while let Ok((len, src)) = rtcp_sock.recv_from(&mut rtcp_buf) {
+                    let Some(nack) = hifi_core::rtcp::NackPacket::decode(&rtcp_buf[..len]) else {
+                        continue;
+                    };
+                    let Some(listener) = listeners_rtcp.get(&src.ip()) else {
+                        continue;
+                    };
+                    if listener.last_seen.elapsed().as_secs() >= 60 {
+                        continue;
+                    }
+                    let target_addr = listener.addr(src.ip());
+                    let pin = listener.pin.clone();
+                    drop(listener);
+                    let burst_cap = if listeners_rtcp.len() >= 6 { 6 } else { 16 };
+                    let now_inst = std::time::Instant::now();
+                    let now_ms = crate::signaling::coarse_now_ms();
+                    if let Some(cache_entry) = relay_cache_rtcp.get(&pin)
+                        && let Ok(cache) = cache_entry.lock()
+                    {
+                        for seq16 in nack.get_missing_sequences().into_iter().take(burst_cap) {
+                            if !nack_cooldown.allow_retransmit(src.ip(), seq16, now_inst, 20) {
+                                continue;
+                            }
+                            if let Some(pkt) = cache.get_u16(seq16) {
+                                if udp_rtcp_send.send_to(pkt, target_addr).is_ok() {
+                                    relay_telemetry_rtcp.record_nack_retransmit(now_ms);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
         std::thread::spawn(move || {
             // RT-02: unlike the other three sites, this thread *is* the worker — the
             // `recv_from` loop below runs on it — so promoting it here is correct.
@@ -173,7 +253,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // smaller default stack than the main thread on some targets, and this
             // buffer is allocated exactly once for the life of the process anyway.
             let mut buf = vec![0u8; 65536].into_boxed_slice();
+            let mut fanout_addrs: Vec<std::net::SocketAddr> = Vec::with_capacity(16);
             let mut last_cleanup = std::time::Instant::now();
+            let mut smoothed_group_ms: u16 = 0;
+            let mut last_group_decay = std::time::Instant::now();
+            let mut cached_local_pin: Option<String> = None;
+            let mut cached_room_cache: Option<
+                std::sync::Arc<std::sync::Mutex<crate::state::RelayPacketCache>>,
+            > = None;
+            let mut last_pin_refresh = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(5))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut last_rooms_len = usize::MAX;
             loop {
                 if let Ok((size, src)) = udp_clone.recv_from(&mut buf) {
                     let is_binary_ping = size == 32 && buf[0] == 0xFF && buf[1] == 0;
@@ -200,21 +291,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     broadcaster_id: "auto-lan-udp".to_string(),
                                     token: uuid::Uuid::new_v4().to_string(),
                                     created_at: now,
-                                    last_active: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now)),
+                                    last_active: std::sync::Arc::new(
+                                        std::sync::atomic::AtomicU64::new(now),
+                                    ),
                                 },
                             );
-                            tracing::info!("✔ Auto-initialized room for PIN {} via UDP HIFI_PING from {}", pin, src);
+                            tracing::info!(
+                                "✔ Auto-initialized room for PIN {} via UDP HIFI_PING from {}",
+                                pin,
+                                src
+                            );
                         }
 
                         let pin_ok = !pin.is_empty() && rooms_clone.contains_key(&pin);
 
                         if (pin_ok || from_local) && is_lan {
+                            let prev_entry = listeners_clone.get(&src.ip());
+                            let prev_jitter =
+                                prev_entry.as_ref().map_or(14, |e| e.jitter_target_ms);
+                            let prev_net_jitter =
+                                prev_entry.as_ref().map_or(14, |e| e.net_jitter_ms);
+                            drop(prev_entry);
                             listeners_clone.insert(
                                 src.ip(),
                                 crate::state::NativeListener {
                                     port: src.port(),
                                     pin,
                                     last_seen: std::time::Instant::now(),
+                                    jitter_target_ms: prev_jitter,
+                                    net_jitter_ms: prev_net_jitter,
                                 },
                             );
                         } else {
@@ -235,9 +340,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // registration (as this used to) reopened the exact hole the
                         // text-ping branch above closes.
                         let t2 = hifi_core::dsp::get_time_us();
+                        let reported_budget = u16::from_le_bytes([buf[2], buf[3]]);
+                        let reported_net_jitter = u16::from_le_bytes([buf[4], buf[5]]);
+                        if reported_budget > 0
+                            && let Some(mut entry) = listeners_clone.get_mut(&src.ip())
+                        {
+                            entry.jitter_target_ms = reported_budget.clamp(6, 200);
+                            entry.net_jitter_ms = if reported_net_jitter > 0 {
+                                reported_net_jitter.clamp(4, 180)
+                            } else {
+                                reported_budget.saturating_sub(24).clamp(6, 180)
+                            };
+                        }
+                        let mut active_count = 0usize;
+                        let mut worst_budget: u16 = 14;
+                        let mut worst_net_jitter: u16 = 14;
+                        for entry in listeners_clone.iter() {
+                            if entry.value().is_fresh() {
+                                active_count += 1;
+                                worst_budget = worst_budget.max(entry.value().jitter_target_ms);
+                                worst_net_jitter =
+                                    worst_net_jitter.max(entry.value().net_jitter_ms);
+                            }
+                        }
+                        let active_count = active_count.max(1);
+                        let raw_group_ms =
+                            crate::state::scaled_group_delay_ms(active_count, worst_budget);
+                        if raw_group_ms == 0 {
+                            smoothed_group_ms = 0;
+                        } else if raw_group_ms >= smoothed_group_ms || smoothed_group_ms == 0 {
+                            smoothed_group_ms = raw_group_ms;
+                        } else if last_group_decay.elapsed() >= std::time::Duration::from_secs(1) {
+                            last_group_decay = std::time::Instant::now();
+                            smoothed_group_ms =
+                                smoothed_group_ms.saturating_sub(1).max(raw_group_ms);
+                        }
+                        let group_delay_ms = smoothed_group_ms;
+                        relay_telemetry_udp.update_group_metrics(worst_net_jitter, group_delay_ms);
                         let mut pong = [0u8; 32];
                         pong[0] = 0xFF;
                         pong[1] = 1; // PONG
+                        pong[2..4].copy_from_slice(
+                            &(active_count.min(u16::MAX as usize) as u16).to_le_bytes(),
+                        );
+                        pong[4..6].copy_from_slice(&group_delay_ms.to_le_bytes());
                         pong[8..16].copy_from_slice(&buf[8..16]); // echo back t1
                         pong[16..24].copy_from_slice(&t2.to_le_bytes()); // t2
                         let t3 = hifi_core::dsp::get_time_us();
@@ -259,11 +405,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Forwarding is also scoped to listeners in the same room
                         // once a PIN is known, so two concurrent sessions on one
                         // server no longer hear each other's audio.
+                        // Forwarding is scoped to listeners of the local-desktop room
+                        // (or single active room) so concurrent sessions stay isolated.
+                        let rooms_len = rooms_clone.len();
+                        if rooms_len != last_rooms_len
+                            || last_pin_refresh.elapsed() >= std::time::Duration::from_millis(500)
+                        {
+                            last_rooms_len = rooms_len;
+                            last_pin_refresh = std::time::Instant::now();
+                            let next_pin: Option<String> = rooms_clone
+                                .iter()
+                                .find(|r| r.value().broadcaster_id == "local-desktop")
+                                .map(|r| r.key().clone())
+                                .or_else(|| {
+                                    if rooms_len == 1 {
+                                        rooms_clone.iter().next().map(|r| r.key().clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if next_pin != cached_local_pin || cached_room_cache.is_none() {
+                                cached_room_cache = next_pin.as_ref().map(|want_pin| {
+                                    relay_cache_udp
+                                        .entry(want_pin.clone())
+                                        .or_insert_with(|| {
+                                            std::sync::Arc::new(std::sync::Mutex::new(
+                                                crate::state::RelayPacketCache::new(),
+                                            ))
+                                        })
+                                        .value()
+                                        .clone()
+                                });
+                                cached_local_pin = next_pin;
+                            }
+                        }
+                        let seq_opt = hifi_core::packet::sequence_from_header(&buf[..size]);
+                        if let (Some(cache), Some(seq)) = (cached_room_cache.as_ref(), seq_opt)
+                            && let Ok(mut guard) = cache.lock()
+                        {
+                            guard.insert(seq, &buf[..size]);
+                        }
+                        fanout_addrs.clear();
                         for entry in listeners_clone.iter() {
                             let target = *entry.key();
                             let listener = entry.value();
+                            if let Some(ref want_pin) = cached_local_pin
+                                && &listener.pin != want_pin
+                                && !target.is_loopback()
+                            {
+                                continue;
+                            }
                             let target_addr = listener.addr(target);
                             if listener.is_fresh() && target_addr != src {
+                                fanout_addrs.push(target_addr);
+                            }
+                        }
+                        let n = fanout_addrs.len();
+                        if n > 0 {
+                            let start = seq_opt.map_or(0, |s| (s as usize) % n);
+                            for i in 0..n {
+                                let target_addr = fanout_addrs[(start + i) % n];
                                 let _ = udp_send_clone.send_to(&buf[..size], target_addr);
                             }
                         }
@@ -287,6 +488,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // meant the production image shipped a built frontend it never served.
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "public".to_string());
     let serve_dir = ServeDir::new(&static_dir);
+
+    let pna_header = HeaderName::from_static("access-control-allow-private-network");
+    let pna_val = HeaderValue::from_static("true");
 
     let app = Router::new()
         .route("/api/status", get(status_handler))
@@ -316,9 +520,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .fallback_service(serve_dir)
+        .layer(CorsLayer::permissive())
         .layer(SetResponseHeaderLayer::overriding(coop_header, coop_val))
         .layer(SetResponseHeaderLayer::overriding(coep_header, coep_val))
         .layer(SetResponseHeaderLayer::overriding(cache_header, cache_val))
+        .layer(SetResponseHeaderLayer::overriding(pna_header, pna_val))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT")

@@ -135,6 +135,11 @@ pub struct BurgConcealer {
     /// reintroduced by arithmetic. The fit is once per gap, so the width is free.
     fwd: [f64; HISTORY],
     bwd: [f64; HISTORY],
+    /// Frames elapsed / total frames in the active gap-exit raised-cosine crossfade.
+    recovery_pos: u32,
+    recovery_total: u32,
+    /// Last output sample emitted (concealed or live), used for clickless discontinuity smoothing.
+    last_out: (f64, f64),
     /// Total frames this consumer has concealed, for reporting.
     total_concealed: u64,
 }
@@ -162,6 +167,9 @@ impl BurgConcealer {
             last: (0.0, 0.0),
             fwd: [0.0; HISTORY],
             bwd: [0.0; HISTORY],
+            recovery_pos: 0,
+            recovery_total: 0,
+            last_out: (0.0, 0.0),
             total_concealed: 0,
         }
     }
@@ -188,8 +196,24 @@ impl BurgConcealer {
         self.gap_frames = 0;
         self.peak = 0.0;
         self.last = (0.0, 0.0);
+        self.recovery_pos = 0;
+        self.recovery_total = 0;
+        self.last_out = (0.0, 0.0);
         self.left.hist.fill(0.0);
         self.right.hist.fill(0.0);
+    }
+
+    /// Arm a short raised-cosine fade from the most recent output sample (`last_out`)
+    /// into incoming live audio after a deliberate playout trim or phase snap.
+    pub fn arm_soft_transition(&mut self, sample_rate: u32) {
+        let frames = ((u64::from(sample_rate.max(8_000)) * 2) / 1000).clamp(16, 384) as u32;
+        self.in_gap = false;
+        self.gap_frames = 0;
+        self.order = 0;
+        let (ll, lr) = self.last_out;
+        self.last = (ll as f32, lr as f32);
+        self.recovery_pos = 0;
+        self.recovery_total = frames;
     }
 
     /// Record one real (non-concealed) frame. Two stores and an index bump — this is on
@@ -205,7 +229,76 @@ impl BurgConcealer {
             self.filled += 1;
         }
         self.last = (l, r);
+        self.last_out = sample;
         self.in_gap = false;
+        self.recovery_pos = 0;
+        self.recovery_total = 0;
+    }
+
+    /// Record one real frame and crossfade cleanly out of any preceding concealment gap
+    /// or phase snap (`~2 ms` raised-cosine overlap), preventing audible boundary clicks.
+    /// Cold-start pre-buffering (`filled == 0`) begins playout cleanly without smearing.
+    #[inline]
+    pub fn observe_recovered(&mut self, sample: (f64, f64), sample_rate: u32) -> (f64, f64) {
+        if self.in_gap {
+            self.in_gap = false;
+            if self.filled > 0 {
+                self.recovery_pos = 0;
+                self.recovery_total =
+                    ((u64::from(sample_rate.max(8_000)) * 2) / 1000).clamp(16, 384) as u32;
+            } else {
+                self.recovery_pos = 0;
+                self.recovery_total = 0;
+            }
+        }
+
+        let out = if self.recovery_pos < self.recovery_total {
+            let pred = self.next_extrapolated_frame();
+            let pos = self.recovery_pos + 1;
+            self.recovery_pos = pos;
+            let phase = f64::from(pos) / f64::from(self.recovery_total.max(1));
+            let alpha = 0.5 - 0.5 * (core::f64::consts::PI * phase).cos();
+            let inv = 1.0 - alpha;
+            if self.recovery_pos >= self.recovery_total {
+                self.recovery_pos = 0;
+                self.recovery_total = 0;
+            }
+            (
+                pred.0 * inv + sample.0 * alpha,
+                pred.1 * inv + sample.1 * alpha,
+            )
+        } else {
+            sample
+        };
+
+        let l = sample.0 as f32;
+        let r = sample.1 as f32;
+        self.left.hist[self.write] = l;
+        self.right.hist[self.write] = r;
+        self.write = (self.write + 1) % HISTORY;
+        if self.filled < HISTORY {
+            self.filled += 1;
+        }
+        self.last = (l, r);
+        self.last_out = out;
+        out
+    }
+
+    #[inline]
+    fn next_extrapolated_frame(&mut self) -> (f64, f64) {
+        let g = self.gain();
+        self.gap_frames = self.gap_frames.saturating_add(1);
+        if g <= 0.0 {
+            return (0.0, 0.0);
+        }
+        if self.order == 0 {
+            return (f64::from(self.last.0 * g), f64::from(self.last.1 * g));
+        }
+        let peak = f64::from(self.peak);
+        let gd = f64::from(g);
+        let l = Self::step(&mut self.left, self.order, peak);
+        let r = Self::step(&mut self.right, self.order, peak);
+        (l * gd, r * gd)
     }
 
     /// Produce one concealed frame. Fits the model on the first call of each gap.
@@ -215,6 +308,8 @@ impl BurgConcealer {
     #[inline]
     pub fn conceal(&mut self, sample_rate: u32) -> (f64, f64) {
         if !self.in_gap {
+            self.recovery_pos = 0;
+            self.recovery_total = 0;
             self.begin_gap(sample_rate);
         }
 
@@ -223,6 +318,7 @@ impl BurgConcealer {
         self.total_concealed = self.total_concealed.saturating_add(1);
 
         if g <= 0.0 {
+            self.last_out = (0.0, 0.0);
             return (0.0, 0.0);
         }
 
@@ -230,17 +326,18 @@ impl BurgConcealer {
             // Degenerate path: not enough history to fit anything (a gap in the first few
             // milliseconds of a stream). Fade the last real sample, which is what the old
             // code did for *every* gap.
-            return (
-                f64::from(self.last.0 * g),
-                f64::from(self.last.1 * g),
-            );
+            let out = (f64::from(self.last.0 * g), f64::from(self.last.1 * g));
+            self.last_out = out;
+            return out;
         }
 
         let peak = f64::from(self.peak);
         let gd = f64::from(g);
         let l = Self::step(&mut self.left, self.order, peak);
         let r = Self::step(&mut self.right, self.order, peak);
-        (l * gd, r * gd)
+        let out = (l * gd, r * gd);
+        self.last_out = out;
+        out
     }
 
     /// Envelope for the current gap position.
@@ -295,14 +392,26 @@ impl BurgConcealer {
         let write = self.write;
 
         // Left is already in `fwd`.
-        Self::fit(&mut self.fwd, &mut self.bwd, usable, order, &mut self.left.coeff);
+        Self::fit(
+            &mut self.fwd,
+            &mut self.bwd,
+            usable,
+            order,
+            &mut self.left.coeff,
+        );
         Self::seed_tail(&self.left.hist, write, order, &mut self.left.tail);
 
         for i in 0..usable {
             let idx = (write + HISTORY - usable + i) % HISTORY;
             self.fwd[i] = f64::from(self.right.hist[idx]);
         }
-        Self::fit(&mut self.fwd, &mut self.bwd, usable, order, &mut self.right.coeff);
+        Self::fit(
+            &mut self.fwd,
+            &mut self.bwd,
+            usable,
+            order,
+            &mut self.right.coeff,
+        );
         Self::seed_tail(&self.right.hist, write, order, &mut self.right.tail);
     }
 
@@ -372,9 +481,8 @@ impl BurgConcealer {
 
         // Denominator: twice the energy, less the two endpoints that only appear in one
         // of the forward/backward sums.
-        let mut den: f64 = 2.0 * x[..n].iter().map(|v| v * v).sum::<f64>()
-            - x[0] * x[0]
-            - x[n - 1] * x[n - 1];
+        let mut den: f64 =
+            2.0 * x[..n].iter().map(|v| v * v).sum::<f64>() - x[0] * x[0] - x[n - 1] * x[n - 1];
 
         // Order selection, and the reason this is not simply `for m in 0..order`. On a
         // signal a low order already explains — a held tone is the extreme case, rank 2 —
@@ -581,7 +689,10 @@ mod tests {
         plc.observe((0.25, 0.25));
         assert_eq!(plc.current_gap_frames(), 0, "a real sample closed the gap");
         let (l, _) = plc.conceal(48_000);
-        assert!(l.abs() > 0.0, "the next gap starts at unity gain, not faded out");
+        assert!(
+            l.abs() > 0.0,
+            "the next gap starts at unity gain, not faded out"
+        );
     }
 
     /// Concealing before any audio has been seen must be silence, not a fitted model of
@@ -663,5 +774,31 @@ mod tests {
         b.conceal_block(&mut bl, &mut br, 48_000);
         assert_eq!(al, bl);
         assert_eq!(ar, br);
+    }
+
+    #[test]
+    fn recovery_crossfade_smooths_out_of_phase_resumption() {
+        let mut plc = BurgConcealer::new();
+        feed_sine(&mut plc, 440.0, 48_000.0, 512, 0.0);
+        let mut prev = 0.0f64;
+        for _ in 0..240 {
+            prev = plc.conceal(48_000).0;
+        }
+        // Resume with an intentionally opposite-polarity signal (-0.9) and verify
+        // the recovery blend avoids an immediate >1.0 full-scale click step.
+        let first_recovered = plc.observe_recovered((-0.9, -0.9), 48_000).0;
+        let jump = (first_recovered - prev).abs();
+        assert!(
+            jump < 0.15,
+            "first recovered sample jumped by {jump} against concealed sample {prev}"
+        );
+        let mut tail = 0.0f64;
+        for _ in 0..120 {
+            tail = plc.observe_recovered((-0.9, -0.9), 48_000).0;
+        }
+        assert!(
+            (tail - (-0.9)).abs() < 1e-6,
+            "recovery did not settle back to exact real samples: got {tail}"
+        );
     }
 }

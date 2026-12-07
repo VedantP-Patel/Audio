@@ -10,6 +10,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,11 +43,26 @@ import com.example.hifireceive.ui.theme.TextMuted
 fun StreamHealthStrip(health: StreamHealth?, modifier: Modifier = Modifier) {
     if (health == null) return
 
-    // Green only when audio is actually flowing. "connected" alone is not enough:
-    // the pre-buffer gate can be closed, which is silence, and amber is the honest
-    // colour for that.
+    var wasHealthy by remember { mutableStateOf(false) }
+    var degradedStreak by remember { mutableIntStateOf(0) }
+    val rawClean = health.isLive && (health.lossPerSec ?: 0.0) < 2.0
+    LaunchedEffect(health) {
+        if (rawClean) {
+            wasHealthy = true
+            degradedStreak = 0
+        } else if (health.state == "connected" || health.state == "listening") {
+            degradedStreak++
+        } else {
+            wasHealthy = false
+            degradedStreak = 0
+        }
+    }
+
+    // Green when flowing cleanly, with 2-tick hysteresis against brief 1 s jitter
+    // bursts so micro-concealed Wi-Fi stalls do not strobe the dot yellow/green.
     val dot = when {
-        health.isLive && (health.lossPerSec ?: 0.0) < 1.0 -> Color(0xFF3DDC84)
+        rawClean -> Color(0xFF3DDC84)
+        wasHealthy && degradedStreak < 2 && health.state == "connected" -> Color(0xFF3DDC84)
         health.isLive -> Color(0xFFFFB020)
         health.state == "connected" || health.state == "listening" -> Color(0xFFFFB020)
         else -> TextMuted

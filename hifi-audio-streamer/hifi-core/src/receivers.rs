@@ -78,6 +78,8 @@ pub struct ReceiverEntry {
     /// Whether a ping has ever been received from this address. A pinned target starts
     /// `false`: it is where audio is *aimed*, not proof anything is there.
     pub heard: bool,
+    /// Last reported jitter buffer target in milliseconds (`PING[2..4]`).
+    pub jitter_target_ms: u16,
 }
 
 impl ReceiverEntry {
@@ -88,6 +90,7 @@ impl ReceiverEntry {
             last_seen: now,
             pinned,
             heard: false,
+            jitter_target_ms: 14,
         }
     }
 }
@@ -197,6 +200,23 @@ impl ReceiverRegistry {
     /// not anything is there.
     pub fn heard_count(&self) -> usize {
         self.entries.iter().filter(|e| e.heard).count()
+    }
+
+    /// Record a receiver's reported jitter/playout budget in ms (clamped to sane wireless bounds).
+    pub fn update_jitter(&mut self, addr: SocketAddr, jitter_ms: u16) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.addr == addr) {
+            entry.jitter_target_ms = jitter_ms.clamp(6, 200);
+        }
+    }
+
+    /// Maximum reported jitter buffer target across currently heard receivers.
+    pub fn max_heard_jitter_ms(&self) -> u16 {
+        self.entries
+            .iter()
+            .filter(|e| e.heard)
+            .map(|e| e.jitter_target_ms)
+            .max()
+            .unwrap_or(14)
     }
 
     pub fn state(&self) -> LinkState {

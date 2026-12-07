@@ -112,7 +112,7 @@ const MAX_DRIFT_PPM: f64 = 500.0;
 
 impl Default for ClockSync {
     fn default() -> Self {
-        Self::new(16)
+        Self::new(64)
     }
 }
 
@@ -191,25 +191,32 @@ impl ClockSync {
                 winner = Some(s);
             }
         }
-        let Some(winner) = winner else {
+        let Some(mut winner) = winner else {
             return;
         };
 
         if let Some(previous) = self.best {
-            // Drift is only measurable across a span long enough that the offset
-            // difference is larger than the residual asymmetry in either sample. A
-            // second is a compromise: short enough to converge within a settle phase,
-            // long enough that two sub-millisecond-accurate offsets a second apart
-            // resolve tens of ppm.
+            let max_expected_rtt = previous.rtt_us.saturating_mul(2).saturating_add(2_000);
             let elapsed_us = winner.at_us.saturating_sub(previous.at_us);
-            if elapsed_us >= 1_000_000 && winner.at_us != previous.at_us {
+            if elapsed_us >= 1_000_000
+                && winner.at_us != previous.at_us
+                && winner.rtt_us <= max_expected_rtt
+            {
                 let delta_us = (winner.offset_us - previous.offset_us) as f64;
                 let observed_ppm = delta_us / (elapsed_us as f64) * 1_000_000.0;
                 if observed_ppm.is_finite() && observed_ppm.abs() <= MAX_DRIFT_PPM {
-                    // A slow EMA, because a drift estimate that chases individual
-                    // exchanges is a second offset estimator wearing a disguise.
                     self.drift_ppm = self.drift_ppm * 0.8 + observed_ppm * 0.2;
                 }
+            }
+
+            // When an older clean anchor ages out of a production-sized window and is replaced
+            // by a noisier higher-RTT exchange, slew the step rather than shocking the audio
+            // playout deadline by tens of milliseconds in one tick.
+            if self.window >= 16
+                && winner.rtt_us > previous.rtt_us.saturating_mul(2).saturating_add(1_000)
+            {
+                let delta = winner.offset_us - previous.offset_us;
+                winner.offset_us = previous.offset_us + delta.clamp(-1_000, 1_000);
             }
         }
 
@@ -508,9 +515,15 @@ mod tests {
         cs.observe(t1, t2, t3, t4).unwrap();
 
         // t4 before t1.
-        assert_eq!(cs.observe(2_000_000, 2_000_100, 2_000_150, 1_999_000), Some(5_000));
+        assert_eq!(
+            cs.observe(2_000_000, 2_000_100, 2_000_150, 1_999_000),
+            Some(5_000)
+        );
         // Sender's stamps run backwards.
-        assert_eq!(cs.observe(3_000_000, 3_000_500, 3_000_100, 3_002_000), Some(5_000));
+        assert_eq!(
+            cs.observe(3_000_000, 3_000_500, 3_000_100, 3_002_000),
+            Some(5_000)
+        );
         assert_eq!(cs.rejected, 2);
         assert_eq!(cs.accepted, 1);
         assert_eq!(cs.best_rtt_us(), Some(3_000));
@@ -534,6 +547,27 @@ mod tests {
         assert!(
             later > at_selection,
             "the offset did not advance between exchanges: {at_selection} then {later}"
+        );
+    }
+
+    #[test]
+    fn noisy_ageout_in_large_window_is_slew_limited() {
+        let mut cs = ClockSync::default();
+        assert_eq!(cs.window, 64);
+        let (a, b, c, d) = exchange(5_000, 1_000, 1_000, 1_000_000);
+        cs.observe(a, b, c, d);
+        let before = cs.offset_us_at(1_000_000);
+
+        // Push 64 higher-RTT asymmetric exchanges so the original clean anchor ages out.
+        for i in 1..=64u64 {
+            let at = 1_000_000 + i * 1_000_000;
+            let (t1, t2, t3, t4) = exchange(30_000, 10_000, 10_000, at);
+            cs.observe(t1, t2, t3, t4);
+        }
+        let after = cs.offset_us_at(65_000_000);
+        assert!(
+            (after - before).abs() <= 2_500,
+            "expected slew-limited transition, jumped from {before} to {after}"
         );
     }
 
@@ -648,4 +682,3 @@ mod tests {
         );
     }
 }
-

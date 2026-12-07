@@ -86,6 +86,8 @@ pub async fn ws_handler(
         "http://localhost",
         "https://localhost",
         "tauri://localhost",
+        "https://tauri.localhost",
+        "http://tauri.localhost",
         "https://hifi-audio.app",
         "http://hifi-audio.app",
         "http://127.0.0.1",
@@ -339,7 +341,8 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
         match msg {
             Message::Binary(bin) => {
                 match pending_binary.take() {
-                    Some(PendingBinary::Broadcast) => {
+                    Some(pb @ (PendingBinary::Broadcast | PendingBinary::NativeUdp)) => {
+                        let native_only = matches!(pb, PendingBinary::NativeUdp);
                         let pin = state
                             .broadcasters
                             .get(&client_id)
@@ -358,19 +361,21 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         }
 
                         if let Some(udp) = &state.udp_socket {
-                            let multicast_addr = get_multicast_addr_for_pin(&pin);
-                            let _ = udp.send_to(&bin, multicast_addr);
+                            static MULTICAST_ENABLED: std::sync::OnceLock<bool> =
+                                std::sync::OnceLock::new();
+                            if *MULTICAST_ENABLED.get_or_init(|| {
+                                std::env::var_os("HIFI_ENABLE_MULTICAST")
+                                    .is_some_and(|v| v == "1" || v == "true")
+                            }) {
+                                let multicast_addr = get_multicast_addr_for_pin(&pin);
+                                let _ = udp.send_to(&bin, multicast_addr);
+                            }
+
+                            crate::state::cache_relayed_packet(&state, &pin, &bin);
 
                             // FIX(B10): Previously all native UDP listeners received audio from any
                             // broadcaster, regardless of room/PIN. Now only relay to listeners
                             // whose registered PIN matches the current broadcaster's PIN.
-                            //
-                            // That match used to be inferred, not checked: the listener's IP was
-                            // looked up in `state.receivers`, a table only websocket clients enter.
-                            // The Android receiver never opens the websocket, so the lookup always
-                            // failed and this unicast path was dead code — Android audio only ever
-                            // arrived via multicast. `NativeListener` now carries the PIN it
-                            // authenticated with, so the comparison is direct.
                             for entry in state.native_listeners.iter() {
                                 let listener = entry.value();
                                 if listener.last_seen.elapsed().as_secs() < 60
@@ -381,17 +386,21 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                             }
                         }
 
-                        let targets: Vec<mpsc::Sender<Vec<Message>>> = {
-                            let recs = &state.receivers;
-                            let guard = &state.clients;
-                            recs.iter()
-                                .map(|r| r.value().clone())
-                                .filter(|info| info.broadcaster_id == client_id)
-                                .filter_map(|info| guard.get(&info.id).map(|r| r.value().clone()))
-                                .collect()
-                        };
-                        for tx in targets {
-                            let _ = tx.try_send(create_chunk_messages(bin.clone()));
+                        if !native_only {
+                            let targets: Vec<mpsc::Sender<Vec<Message>>> = {
+                                let recs = &state.receivers;
+                                let guard = &state.clients;
+                                recs.iter()
+                                    .map(|r| r.value().clone())
+                                    .filter(|info| info.broadcaster_id == client_id)
+                                    .filter_map(|info| {
+                                        guard.get(&info.id).map(|r| r.value().clone())
+                                    })
+                                    .collect()
+                            };
+                            for tx in targets {
+                                let _ = tx.try_send(create_chunk_messages(bin.clone()));
+                            }
                         }
                     }
                     Some(PendingBinary::Targeted(target_id)) => {
@@ -460,7 +469,10 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.trim().to_string())
                                 // Support PINs from 4 to 8 digits (e.g. 6-digit standard PINs and 8-digit random PINs).
-                                .filter(|s| (4..=8).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()));
+                                .filter(|s| {
+                                    (4..=8).contains(&s.len())
+                                        && s.chars().all(|c| c.is_ascii_digit())
+                                });
 
                             let provided_token: Option<String> = payload
                                 .get("token")
@@ -1235,6 +1247,9 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                         "audio-stream-chunk" => {
                             pending_binary = Some(PendingBinary::Broadcast);
                         }
+                        "audio-stream-chunk-udp" => {
+                            pending_binary = Some(PendingBinary::NativeUdp);
+                        }
                         "audio-stream-chunk-targeted" => {
                             if let Some(target_id) = payload.get("target").and_then(|v| v.as_str())
                             {
@@ -1253,6 +1268,8 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, client_ip: String
                     {
                         if event == "audio-stream-chunk" {
                             pending_binary = Some(PendingBinary::Broadcast);
+                        } else if event == "audio-stream-chunk-udp" {
+                            pending_binary = Some(PendingBinary::NativeUdp);
                         } else if event == "audio-stream-chunk-targeted" {
                             let target_id = arr
                                 .get(1)
@@ -1335,9 +1352,14 @@ pub async fn cleanup_expired_rooms(state: &AppState) {
             // Static room configured at startup via CLI or start.ps1; do not prune.
             continue;
         }
-        let has_listeners = state.native_listeners.iter().any(|l| l.value().pin == *r.key() && l.value().is_fresh());
+        let has_listeners = state
+            .native_listeners
+            .iter()
+            .any(|l| l.value().pin == *r.key() && l.value().is_fresh());
         if has_listeners {
-            r.value().last_active.store(now, std::sync::atomic::Ordering::Relaxed);
+            r.value()
+                .last_active
+                .store(now, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         let last_active = r
@@ -1427,6 +1449,7 @@ mod tests {
             receivers: Arc::new(dashmap::DashMap::new()),
             rooms: Arc::new(dashmap::DashMap::new()),
             native_listeners: Arc::new(dashmap::DashMap::new()),
+            relay_cache: Arc::new(dashmap::DashMap::new()),
             udp_socket: None,
             ip_rate_limiter: Arc::new(RateLimiter::keyed(
                 Quota::per_second(std::num::NonZeroU32::new(10).unwrap())
@@ -1439,6 +1462,7 @@ mod tests {
             )),
             mdns: None,
             prometheus_handle,
+            relay_telemetry: Arc::new(crate::state::RelayTelemetry::new()),
         };
         let broadcaster_id = "broadcaster-1".to_string();
         let receiver_id = "receiver-1".to_string();
@@ -1512,6 +1536,7 @@ mod tests {
             receivers: Arc::new(dashmap::DashMap::new()),
             rooms: Arc::new(dashmap::DashMap::new()),
             native_listeners: Arc::new(dashmap::DashMap::new()),
+            relay_cache: Arc::new(dashmap::DashMap::new()),
             udp_socket: None,
             ip_rate_limiter: Arc::new(governor::RateLimiter::keyed(
                 governor::Quota::per_second(std::num::NonZeroU32::new(10).unwrap())
@@ -1524,6 +1549,7 @@ mod tests {
             )),
             mdns: None,
             prometheus_handle: get_prometheus_handle(),
+            relay_telemetry: Arc::new(crate::state::RelayTelemetry::new()),
         });
         let mut handles = Vec::new();
 

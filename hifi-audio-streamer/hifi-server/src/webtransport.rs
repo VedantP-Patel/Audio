@@ -154,6 +154,15 @@ async fn handle_incoming_session(incoming: IncomingSession, state: AppState) {
                         let _ = receiver_conn.send_datagram(datagram.as_ref());
                     }
                 }
+                if let Some(udp) = &state.udp_socket {
+                    crate::state::cache_relayed_packet(&state, &pin, datagram.as_ref());
+                    for entry in state.native_listeners.iter() {
+                        let listener = entry.value();
+                        if listener.last_seen.elapsed().as_secs() < 60 && listener.pin == pin {
+                            let _ = udp.send_to(datagram.as_ref(), listener.addr(*entry.key()));
+                        }
+                    }
+                }
             } else {
                 info!("WebTransport Broadcaster disconnected for PIN: {}", pin);
                 break;

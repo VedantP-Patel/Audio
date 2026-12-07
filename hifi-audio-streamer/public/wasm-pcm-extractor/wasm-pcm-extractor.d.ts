@@ -385,10 +385,10 @@ export interface InitOutput {
     readonly asrcpllengine_get_current_ppm: (a: number) => number;
     readonly asrcpllengine_get_phase_increment: (a: number) => number;
     readonly asrcpllengine_new: (a: number) => number;
-    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: any) => number;
+    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => number;
     readonly asrcpllengine_set_ppm_offset: (a: number, b: number) => void;
     readonly asrcpllengine_set_ratio: (a: number, b: number, c: number) => void;
-    readonly decrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly decrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly dspkernel_get_capacity: (a: number) => number;
     readonly dspkernel_get_limiter_gain_db: (a: number) => number;
     readonly dspkernel_get_read_idx: (a: number) => number;
@@ -401,8 +401,8 @@ export interface InitOutput {
     readonly dspkernel_get_write_idx: (a: number) => number;
     readonly dspkernel_new: (a: number) => number;
     readonly dspkernel_process_batch_capture: (a: number, b: number, c: number, d: number) => number;
-    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
-    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number, k: number, l: number) => number;
+    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
+    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => number;
     readonly dspkernel_push_stereo: (a: number, b: number, c: number) => void;
     readonly dspkernel_push_stereo_interleaved_slice: (a: number, b: number, c: number) => void;
     readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
@@ -415,10 +415,10 @@ export interface InitOutput {
     readonly ebur128loudnessmeter_get_short_term_lufs: (a: number) => number;
     readonly ebur128loudnessmeter_new: () => number;
     readonly ebur128loudnessmeter_process_sample: (a: number, b: number, c: number) => void;
-    readonly ecdhkeypair_derive_shared_secret: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly ecdhkeypair_get_public_key: (a: number) => [number, number];
+    readonly ecdhkeypair_derive_shared_secret: (a: number, b: number, c: number, d: number) => void;
+    readonly ecdhkeypair_get_public_key: (a: number, b: number) => void;
     readonly ecdhkeypair_new: () => number;
-    readonly encrypt_master_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly encrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly fatkernel_clear_crypto_key: (a: number) => void;
     readonly fatkernel_get_buffered_samples: (a: number) => number;
     readonly fatkernel_get_concealed_frames: (a: number) => number;
@@ -475,14 +475,11 @@ export interface InitOutput {
     readonly extractorkernel_set_fec_redundancy: (a: number, b: number) => void;
     readonly extractorkernel_set_mode: (a: number, b: number) => void;
     readonly extractorkernel_set_noise_shaping: (a: number, b: number) => void;
-    readonly __wbindgen_exn_store: (a: number) => void;
-    readonly __externref_table_alloc: () => number;
-    readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_start: () => void;
+    readonly __wbindgen_export: (a: number) => void;
+    readonly __wbindgen_export2: (a: number, b: number) => number;
+    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export4: (a: number, b: number, c: number, d: number) => number;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

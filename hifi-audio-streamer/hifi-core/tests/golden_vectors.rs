@@ -23,8 +23,8 @@
 
 #![allow(clippy::float_cmp)] // Tolerances are explicit per vector; see `check_samples`.
 
-use hifi_core::dsp::{decode_and_push, extract_primary_payload, AudioFormat, AudioRingBuffer};
-use hifi_core::packet::{sequence_from_header, RtpPacket, RTP_HEADER_SIZE};
+use hifi_core::dsp::{AudioFormat, AudioRingBuffer, decode_and_push, extract_primary_payload};
+use hifi_core::packet::{RTP_HEADER_SIZE, RtpPacket, sequence_from_header};
 use serde_json::Value;
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/wire_vectors.json");

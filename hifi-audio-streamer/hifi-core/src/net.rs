@@ -112,7 +112,10 @@ mod tests {
     fn ipv6_is_not_mangled() {
         assert_eq!(split_host_port("fe80::1"), ("fe80::1", None));
         assert_eq!(split_host_port("::1"), ("::1", None));
-        assert_eq!(split_host_port("2001:db8::dead:beef"), ("2001:db8::dead:beef", None));
+        assert_eq!(
+            split_host_port("2001:db8::dead:beef"),
+            ("2001:db8::dead:beef", None)
+        );
         assert_eq!(split_host_port("[::1]"), ("::1", None));
         assert_eq!(split_host_port("[::1]:3001"), ("::1", Some(3001)));
         assert_eq!(

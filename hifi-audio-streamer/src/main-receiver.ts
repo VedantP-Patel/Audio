@@ -393,7 +393,7 @@ import { notify, notifyError, markUnavailable } from './ui/notify.js';
         let activeRoomKey = null;
         document.addEventListener('DOMContentLoaded', () => {
             const urlPin = new URLSearchParams(window.location.search).get('pin');
-            if (urlPin && /^\d{5,6}$/.test(urlPin)) {
+            if (urlPin && /^\d{4,8}$/.test(urlPin)) {
                 activePin = urlPin;
                 const pinIn = document.getElementById('roomPinInput');
                 if (pinIn) pinIn.value = urlPin;
@@ -545,10 +545,10 @@ import { notify, notifyError, markUnavailable } from './ui/notify.js';
             if (!isReceiving) {
                 const pinEl = document.getElementById('roomPinInput');
                 const pinVal = pinEl ? pinEl.value.trim() : (activePin || '');
-                if (!pinVal || !/^\d{8}$/.test(pinVal)) {
+                if (!pinVal || !/^\d{4,8}$/.test(pinVal)) {
                     const errEl = document.getElementById('pinErrorBanner');
                     if (errEl) {
-                        errEl.textContent = 'Please enter a valid 8-digit room PIN or scan a Studio QR code.';
+                        errEl.textContent = 'Please enter a valid 4–8 digit room PIN or scan a Studio QR code.';
                         errEl.style.display = 'block';
                     }
                     if (pinEl) pinEl.focus();
@@ -1562,6 +1562,8 @@ import { notify, notifyError, markUnavailable } from './ui/notify.js';
             handshakeRetryCount = 0;
             releaseWakeLock(); clearMediaSession();
             if (playerNode) { try { playerNode.port.postMessage({ command: 'reset' }); playerNode.disconnect(); } catch (e) { } playerNode = null; (window as any)._playerRingBuffer = null; }
+            if ((window as any)._browserOpusDecoder) { try { (window as any)._browserOpusDecoder.close(); } catch (e) {} (window as any)._browserOpusDecoder = null; }
+            (window as any)._opusMetaQueue = null;
             if (fallbackScriptNode) { try { fallbackScriptNode.disconnect(); } catch (e) { } fallbackScriptNode = null; }
             if (peerConnection) { peerConnection.close(); peerConnection = null; }
             if (audioCtx) { try { audioCtx.close(); } catch (e) { } audioCtx = null; }
@@ -1826,6 +1828,68 @@ import { notify, notifyError, markUnavailable } from './ui/notify.js';
                 else if (formatTag === 6) activeFormatText = ` FLAC Lossless / ${activeSampleRate}Hz`;
                 else if (formatTag === 1) activeFormatText = ` 32-Bit Float Native / ${activeSampleRate}Hz`;
                 else activeFormatText = ` 16-Bit PCM / ${activeSampleRate}Hz`;
+
+                if (formatTag === 5 && typeof AudioDecoder !== 'undefined' && u8.byteLength >= 34) {
+                    const opusLen = view.getUint16(32, true);
+                    if (opusLen > 0 && 34 + opusLen <= u8.byteLength) {
+                        const opusPayload = u8.subarray(34, 34 + opusLen);
+                        const hdrCopy = new Uint8Array(32);
+                        hdrCopy.set(u8.subarray(0, 32));
+                        hdrCopy[24] = (hdrCopy[24] & 0xF0) | 1; // Decoded output is Float32 PCM
+                        if (!(window as any)._opusMetaQueue) (window as any)._opusMetaQueue = [];
+                        const metaQ = (window as any)._opusMetaQueue as Uint8Array[];
+                        if (!(window as any)._browserOpusDecoder) {
+                            const dec = new AudioDecoder({
+                                output: (audioData: AudioData) => {
+                                    try {
+                                        const hdr = metaQ.shift() || hdrCopy;
+                                        const frames = audioData.numberOfFrames;
+                                        const nCh = Math.min(2, audioData.numberOfChannels);
+                                        const outBytes = 32 + frames * 8;
+                                        const outPkt = new Uint8Array(outBytes);
+                                        outPkt.set(hdr, 0);
+                                        const f32 = new Float32Array(outPkt.buffer, 32, frames * 2);
+                                        if (audioData.format === 'f32' && nCh === 2) {
+                                            audioData.copyTo(f32, { planeIndex: 0 });
+                                        } else {
+                                            const ch0 = new Float32Array(frames);
+                                            audioData.copyTo(ch0, { planeIndex: 0, format: 'f32-planar' });
+                                            const ch1 = nCh > 1 ? new Float32Array(frames) : ch0;
+                                            if (nCh > 1) audioData.copyTo(ch1, { planeIndex: 1, format: 'f32-planar' });
+                                            for (let i = 0; i < frames; i++) {
+                                                f32[i * 2] = ch0[i];
+                                                f32[i * 2 + 1] = ch1[i];
+                                            }
+                                        }
+                                        if ((window as any)._playerRingBuffer) {
+                                            (window as any)._playerRingBuffer.push(outPkt);
+                                        } else if (playerNode?.port) {
+                                            playerNode.port.postMessage(outPkt.buffer, [outPkt.buffer]);
+                                        }
+                                    } finally {
+                                        audioData.close();
+                                    }
+                                },
+                                error: () => {
+                                    metaQ.length = 0;
+                                }
+                            });
+                            dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+                            (window as any)._browserOpusDecoder = dec;
+                        }
+                        const dec: AudioDecoder = (window as any)._browserOpusDecoder;
+                        if (dec.state === 'configured') {
+                            if (metaQ.length > 64) metaQ.shift();
+                            metaQ.push(hdrCopy);
+                            dec.decode(new EncodedAudioChunk({
+                                type: 'key',
+                                timestamp: Number(view.getUint32(16, true)) + Number(view.getUint32(20, true)) * 4294967296,
+                                data: opusPayload,
+                            }));
+                        }
+                        return;
+                    }
+                }
 
                 if ((window as any)._playerRingBuffer) {
                     (window as any)._playerRingBuffer.push(u8);

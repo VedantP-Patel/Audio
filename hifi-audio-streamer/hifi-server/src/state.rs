@@ -1,8 +1,10 @@
 use axum::extract::ws::Message;
 use dashmap::DashMap;
 use governor::{RateLimiter, state::keyed::DefaultKeyedStateStore};
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Shared server state.
@@ -24,12 +26,211 @@ pub struct AppState {
     pub rooms: Arc<DashMap<String, RoomInfo>>,      // pin -> RoomInfo
     pub udp_socket: Option<Arc<UdpSocket>>,
     pub native_listeners: Arc<DashMap<std::net::IpAddr, NativeListener>>,
+    pub relay_cache: Arc<DashMap<String, Arc<std::sync::Mutex<RelayPacketCache>>>>,
     pub ip_rate_limiter:
         Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
     pub pin_rate_limiter:
         Arc<RateLimiter<String, DefaultKeyedStateStore<String>, governor::clock::DefaultClock>>,
     pub mdns: Option<mdns_sd::ServiceDaemon>,
     pub prometheus_handle: metrics_exporter_prometheus::PrometheusHandle,
+    pub relay_telemetry: Arc<RelayTelemetry>,
+}
+
+/// Lock-free RF/relay telemetry shared between the UDP relay, RTCP NACK responder, and HTTP polling.
+pub struct RelayTelemetry {
+    pub nack_retransmits_total: AtomicU64,
+    pub current_group_delay_ms: AtomicU16,
+    pub worst_jitter_ms: AtomicU16,
+    pub last_listeners_prune_ms: AtomicU64,
+    nack_window_started_ms: AtomicU64,
+    nack_window_count: AtomicU64,
+    nack_rate_tenths: AtomicU64,
+}
+
+impl Default for RelayTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayTelemetry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            nack_retransmits_total: AtomicU64::new(0),
+            current_group_delay_ms: AtomicU16::new(0),
+            worst_jitter_ms: AtomicU16::new(14),
+            last_listeners_prune_ms: AtomicU64::new(0),
+            nack_window_started_ms: AtomicU64::new(0),
+            nack_window_count: AtomicU64::new(0),
+            nack_rate_tenths: AtomicU64::new(0),
+        }
+    }
+
+    pub fn update_group_metrics(&self, worst_jitter_ms: u16, group_delay_ms: u16) {
+        self.worst_jitter_ms
+            .store(worst_jitter_ms, Ordering::Relaxed);
+        self.current_group_delay_ms
+            .store(group_delay_ms, Ordering::Relaxed);
+    }
+
+    pub fn record_nack_retransmit(&self, now_ms: u64) {
+        self.nack_retransmits_total.fetch_add(1, Ordering::Relaxed);
+        let started = self.nack_window_started_ms.load(Ordering::Relaxed);
+        if started == 0 || now_ms.saturating_sub(started) >= 2_000 {
+            let prev_cnt = self.nack_window_count.swap(1, Ordering::Relaxed);
+            let elapsed = now_ms.saturating_sub(started).max(1);
+            if started != 0 {
+                let tenths = (prev_cnt.saturating_mul(10_000)) / elapsed;
+                self.nack_rate_tenths.store(tenths, Ordering::Relaxed);
+            }
+            self.nack_window_started_ms.store(now_ms, Ordering::Relaxed);
+        } else {
+            self.nack_window_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[must_use]
+    pub fn nack_rate_per_s(&self, now_ms: u64) -> f64 {
+        let started = self.nack_window_started_ms.load(Ordering::Relaxed);
+        if started == 0 {
+            return 0.0;
+        }
+        if now_ms.saturating_sub(started) > 6_000 {
+            return 0.0;
+        }
+        let elapsed = now_ms.saturating_sub(started);
+        if elapsed >= 500 {
+            let cur = self.nack_window_count.load(Ordering::Relaxed);
+            let cur_rate = (cur as f64) * 1000.0 / (elapsed as f64);
+            let prev_rate = (self.nack_rate_tenths.load(Ordering::Relaxed) as f64) / 10.0;
+            cur_rate.max(prev_rate * 0.5)
+        } else {
+            (self.nack_rate_tenths.load(Ordering::Relaxed) as f64) / 10.0
+        }
+    }
+}
+
+/// Zero-allocation bounded ring tracking recent per-peer RTCP NACK retransmits to suppress storms.
+pub struct NackCooldownTracker {
+    entries: [Option<(IpAddr, u16, Instant)>; 128],
+    cursor: usize,
+}
+
+impl Default for NackCooldownTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NackCooldownTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; 128],
+            cursor: 0,
+        }
+    }
+
+    /// Returns `true` if `(ip, seq16)` has not been retransmitted within `cooldown_ms`.
+    pub fn allow_retransmit(
+        &mut self,
+        ip: IpAddr,
+        seq16: u16,
+        now: Instant,
+        cooldown_ms: u64,
+    ) -> bool {
+        let cooldown = std::time::Duration::from_millis(cooldown_ms);
+        for slot in &mut self.entries {
+            if let Some((prev_ip, prev_seq, prev_at)) = slot
+                && *prev_ip == ip
+                && *prev_seq == seq16
+            {
+                if now.saturating_duration_since(*prev_at) < cooldown {
+                    return false;
+                }
+                *prev_at = now;
+                return true;
+            }
+        }
+        self.entries[self.cursor] = Some((ip, seq16, now));
+        self.cursor = (self.cursor + 1) & 127;
+        true
+    }
+}
+
+/// Group playout floor without penalizing solo (`1` device) or clean small groups (`2..=4`).
+#[must_use]
+pub fn scaled_group_delay_ms(active_count: usize, worst_jitter_ms: u16) -> u16 {
+    if active_count <= 1 {
+        return 0;
+    }
+    let floor = match active_count {
+        2..=4 => 16,
+        5..=8 => 22,
+        _ => 28,
+    };
+    worst_jitter_ms.clamp(floor, 180)
+}
+
+/// Bounded per-room cache of recent relayed audio datagrams for RTCP NACK recovery.
+pub struct RelayPacketCache {
+    slots: Vec<Option<(u64, Vec<u8>)>>,
+}
+
+impl Default for RelayPacketCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayPacketCache {
+    const CAPACITY: usize = 1024;
+    const MASK: usize = Self::CAPACITY - 1;
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: (0..Self::CAPACITY).map(|_| None).collect(),
+        }
+    }
+
+    pub fn insert(&mut self, seq: u64, packet: &[u8]) {
+        let idx = (seq as usize) & Self::MASK;
+        match &mut self.slots[idx] {
+            Some((slot_seq, buf)) => {
+                *slot_seq = seq;
+                buf.clear();
+                buf.extend_from_slice(packet);
+            }
+            slot @ None => {
+                *slot = Some((seq, packet.to_vec()));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn get_u16(&self, seq16: u16) -> Option<&[u8]> {
+        let idx = (seq16 as usize) & Self::MASK;
+        self.slots[idx]
+            .as_ref()
+            .and_then(|(s, buf)| ((*s & 0xFFFF) as u16 == seq16).then_some(buf.as_slice()))
+    }
+}
+
+pub fn cache_relayed_packet(state: &AppState, pin: &str, packet: &[u8]) {
+    let Some(seq) = hifi_core::packet::sequence_from_header(packet) else {
+        return;
+    };
+    let cache = state
+        .relay_cache
+        .entry(pin.to_string())
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(RelayPacketCache::new())))
+        .value()
+        .clone();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(seq, packet);
+    }
 }
 
 /// One native (Android) receiver that asked for unicast UDP audio.
@@ -45,6 +246,10 @@ pub struct NativeListener {
     /// The session PIN this listener authenticated with.
     pub pin: String,
     pub last_seen: std::time::Instant,
+    /// Latest group playout budget (ms, includes receiver DAC pipeline) reported in NTP pings.
+    pub jitter_target_ms: u16,
+    /// Pure network arrival jitter target (ms, excludes receiver DAC pipeline) reported in NTP pings.
+    pub net_jitter_ms: u16,
 }
 
 impl NativeListener {
@@ -142,6 +347,7 @@ pub(crate) fn test_prometheus_handle() -> metrics_exporter_prometheus::Prometheu
 #[derive(Clone, Debug)]
 pub enum PendingBinary {
     Broadcast,
+    NativeUdp,
     Targeted(String), // receiver client_id
 }
 
@@ -165,8 +371,8 @@ mod tests {
             "169.254.10.10", // link-local, e.g. USB tethering with no DHCP
             "100.100.0.1",   // CGNAT / Tailscale
             "::1",
-            "fd00::1",       // unique-local
-            "fe80::1",       // link-local
+            "fd00::1", // unique-local
+            "fe80::1", // link-local
             "::ffff:192.168.0.9",
         ] {
             assert!(is_lan_destination(ip(s)), "{s} should be relayable");
@@ -190,5 +396,46 @@ mod tests {
         ] {
             assert!(!is_lan_destination(ip(s)), "{s} must not be relayable");
         }
+    }
+
+    #[test]
+    fn relay_packet_cache_stores_1024_and_matches_rtp_seq16() {
+        let mut cache = super::RelayPacketCache::new();
+        let mut pkt = Vec::new();
+        hifi_core::packet::build_rtp_packet(
+            &mut pkt,
+            0x05,
+            48_000,
+            0x0001_00AB,
+            999_999,
+            0x1234,
+            &[1, 2, 3, 4],
+            &None,
+        );
+        let seq = hifi_core::packet::sequence_from_header(&pkt).unwrap();
+        cache.insert(seq, &pkt);
+        assert_eq!(cache.get_u16(0x00AB), Some(pkt.as_slice()));
+        assert!(cache.get_u16(0x00AC).is_none());
+    }
+
+    #[test]
+    fn scaled_group_delay_preserves_solo_and_small_groups() {
+        assert_eq!(super::scaled_group_delay_ms(1, 20), 0);
+        assert_eq!(super::scaled_group_delay_ms(2, 14), 16);
+        assert_eq!(super::scaled_group_delay_ms(4, 14), 16);
+        assert_eq!(super::scaled_group_delay_ms(6, 14), 22);
+        assert_eq!(super::scaled_group_delay_ms(10, 14), 28);
+        assert_eq!(super::scaled_group_delay_ms(12, 42), 42);
+    }
+
+    #[test]
+    fn nack_cooldown_suppresses_immediate_duplicate_retransmit() {
+        let mut tracker = super::NackCooldownTracker::new();
+        let ip: std::net::IpAddr = "192.168.1.25".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(tracker.allow_retransmit(ip, 100, t0, 20));
+        assert!(!tracker.allow_retransmit(ip, 100, t0 + std::time::Duration::from_millis(5), 20));
+        assert!(tracker.allow_retransmit(ip, 101, t0 + std::time::Duration::from_millis(5), 20));
+        assert!(tracker.allow_retransmit(ip, 100, t0 + std::time::Duration::from_millis(25), 20));
     }
 }

@@ -363,7 +363,9 @@ impl DspKernel {
         let mask = self.capacity - 1;
         let phase = ((t.max(0.0) * 64.0) as usize) & 63;
         let taps = 32usize;
-        let half_taps = 16usize;
+        // `init_sinc_table` centers phase 0 at `t = 15` (`half_taps - 1`), so
+        // subtracting 15 aligns tap 15 with `idx_int` (matching `interpolate_lagrange_6pt`).
+        let half_taps = 15usize;
         let table_offset = phase * taps;
 
         // Base index of the first tap in the ring buffer.
@@ -1112,4 +1114,3 @@ impl SpectralDenoiser {
 // `ExtractorKernel::quantise`, where the shaper state lives on the long-lived
 // kernel and therefore survives between blocks.
 // =============================================================================
-

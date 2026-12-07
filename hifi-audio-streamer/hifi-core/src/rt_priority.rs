@@ -150,15 +150,22 @@ pub fn promote_current_thread(role: ThreadRole) -> Promotion {
 fn promote_windows(role: ThreadRole) -> Promotion {
     use windows_sys::Win32::System::Threading::{
         AVRT_PRIORITY_CRITICAL, AVRT_PRIORITY_HIGH, AvSetMmThreadCharacteristicsW,
-        AvSetMmThreadPriority, GetCurrentThread, SetThreadPriority,
-        THREAD_PRIORITY_TIME_CRITICAL,
+        AvSetMmThreadPriority, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
     };
 
     // "Pro Audio" is the lowest-latency MMCSS task class and the one WASAPI's own
     // engine threads join. UTF-16, NUL-terminated, as a `PCWSTR` must be.
     const PRO_AUDIO: &[u16] = &[
-        b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16, b'd' as u16,
-        b'i' as u16, b'o' as u16, 0,
+        b'P' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b' ' as u16,
+        b'A' as u16,
+        b'u' as u16,
+        b'd' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        0,
     ];
 
     let mut task_index: u32 = 0;
@@ -204,11 +211,8 @@ fn promote_posix(role: ThreadRole) -> Promotion {
             param.sched_priority = priority;
             // `&raw const`, not `&`: an implicit reference-to-pointer coercion at an
             // FFI boundary is exactly the place a stacked-borrows mistake hides.
-            if libc::pthread_setschedparam(
-                libc::pthread_self(),
-                libc::SCHED_FIFO,
-                &raw const param,
-            ) == 0
+            if libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &raw const param)
+                == 0
             {
                 return Promotion::Fifo(priority);
             }
@@ -322,7 +326,10 @@ mod tests {
     fn degenerate_ranges_are_survivable() {
         assert_eq!(desired_fifo_priority(ThreadRole::Audio, 7, 7), 7);
         assert_eq!(desired_fifo_priority(ThreadRole::Audio, 7, 3), 7);
-        assert_eq!(desired_fifo_priority(ThreadRole::Audio, i32::MAX, i32::MAX), i32::MAX);
+        assert_eq!(
+            desired_fifo_priority(ThreadRole::Audio, i32::MAX, i32::MAX),
+            i32::MAX
+        );
     }
 
     #[test]

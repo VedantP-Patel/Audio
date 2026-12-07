@@ -132,11 +132,22 @@ class MainActivity : ComponentActivity() {
         // notification without this on API 33+, and that notification is how a
         // background stream is visible and stoppable at all — so it is asked for up
         // front. The microphone is not: see [requestMicLauncher].
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        val startupPerms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= 37 &&
+                ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_LOCAL_NETWORK)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            }
+        }
+        if (startupPerms.isNotEmpty()) {
+            requestPermissionLauncher.launch(startupPerms.toTypedArray())
         }
 
         // C4/U3: no wake lock here.
@@ -194,7 +205,7 @@ class MainActivity : ComponentActivity() {
                     val launchIp = intent.getStringExtra("TARGET_IP")?.trim().orEmpty()
                     val isUsbSession = launchMode == "ULTRA_USB" || launchIp.contains("127.0.0.1") || launchIp.startsWith("192.168.42.")
                     var activeMode by remember { mutableStateOf(if (isUsbSession) AudioMode.ULTRA_USB else AudioMode.SMART) }
-                    var customBufferMs by remember { mutableIntStateOf(if (isUsbSession) 3 else 18) }
+                    var customBufferMs by remember { mutableIntStateOf(if (isUsbSession) 3 else 12) }
 
                     // The PIN comes from the launcher intent when the desktop app
                     // starts this activity over adb, and is otherwise whatever the
@@ -463,12 +474,27 @@ class MainActivity : ComponentActivity() {
                     var streamHealth by remember { mutableStateOf<StreamHealth?>(null) }
                     LaunchedEffect(engineHandle) {
                         streamHealth = null
+                        var tick = 0
                         while (isActive && engineHandle != 0L) {
                             val h = audioEngine.getStreamHealth()
                             streamHealth = h
-                            if (h != null && h.packets > 0 && connectFailure is ConnectFailure.NoAudioAfterConnect) {
-                                connectFailure = null
+                            if (h != null && h.packets > 0) {
+                                if (connectFailure is ConnectFailure.NoAudioAfterConnect) {
+                                    connectFailure = null
+                                }
+                                if (tick % 5 == 0) {
+                                    android.util.Log.i(
+                                        "HiFiHealth",
+                                        "fmt=${h.format} sr=${h.sampleRate} buf=${String.format("%.1f", h.bufferedMs)}/${String.format("%.0f", h.targetMs)}ms " +
+                                            "outLat=${String.format("%.1f", h.outputLatencyMs)}ms " +
+                                            "syncErr=${h.syncErrorUs}us grpDelay=${h.groupDelayMs}ms " +
+                                            "drift=${h.driftPpm}ppm lost=${h.lostPackets} gaps=${h.gapSkips} " +
+                                            "dwell=${String.format("%.1f", h.maxDwellMs)}ms ur=${h.underruns} " +
+                                            "loss=${h.lossPerSec?.let { String.format("%.2f", it) } ?: "null"}/s pkts=${h.packets}"
+                                    )
+                                }
                             }
+                            tick++
                             delay(1_000.milliseconds)
                         }
                     }

@@ -160,6 +160,26 @@ fn build_receiver_tcp_candidates(target_ip: &str, preferred_port: u16) -> Vec<St
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static WASAPI_RUNNING: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
 
+#[derive(Clone, Default, serde::Serialize)]
+struct NativeAudioSession {
+    active: bool,
+    pin: String,
+    format: String,
+    transport: String,
+}
+
+static NATIVE_AUDIO_SESSION: std::sync::Mutex<Option<NativeAudioSession>> =
+    std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn get_native_audio_state() -> NativeAudioSession {
+    NATIVE_AUDIO_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -204,6 +224,251 @@ impl PacketCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoTuneDecision {
+    format_flag: u8,
+    opus_chunk_frames: usize,
+    opus_bitrate: u32,
+}
+
+#[derive(Debug, Clone)]
+struct AutoTuneController {
+    opus_latched: bool,
+    frame_tier: u8,
+    bitrate_reduced: bool,
+    rf_bad_since_ms: Option<u64>,
+    rf_clean_since_ms: Option<u64>,
+    tier_up_since_ms: Option<u64>,
+    tier_down_since_ms: Option<u64>,
+    bitrate_bad_since_ms: Option<u64>,
+    bitrate_clean_since_ms: Option<u64>,
+}
+
+impl AutoTuneController {
+    fn new() -> Self {
+        Self {
+            opus_latched: false,
+            frame_tier: 0,
+            bitrate_reduced: false,
+            rf_bad_since_ms: None,
+            rf_clean_since_ms: None,
+            tier_up_since_ms: None,
+            tier_down_since_ms: None,
+            bitrate_bad_since_ms: None,
+            bitrate_clean_since_ms: None,
+        }
+    }
+
+    /// Evaluate optimal format, Opus frame aggregation (`5 / 10 / 20 ms`), and bitrate with
+    /// zero compromise for solo (`<= 1`) and clean small groups (`2..=4`), scaling Wi-Fi airtime
+    /// dynamically by frame size before ever touching audio bitrate.
+    fn evaluate(
+        &mut self,
+        format_str: &str,
+        active_rx: usize,
+        worst_jitter_ms: u16,
+        nack_rate_per_s: f64,
+        now_ms: u64,
+    ) -> AutoTuneDecision {
+        let mild_rf = worst_jitter_ms > 40 || nack_rate_per_s > 2.5;
+        let heavy_rf = worst_jitter_ms >= 65 || nack_rate_per_s > 8.0;
+        let clean_rf = worst_jitter_ms <= 32 && nack_rate_per_s < 0.5;
+
+        let format_flag = match format_str {
+            "auto" => {
+                if active_rx >= 5 {
+                    self.opus_latched = true;
+                    self.rf_bad_since_ms = None;
+                    self.rf_clean_since_ms = None;
+                } else if mild_rf {
+                    self.rf_clean_since_ms = None;
+                    let since = *self.rf_bad_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= 2_000 {
+                        self.opus_latched = true;
+                    }
+                } else {
+                    self.rf_bad_since_ms = None;
+                    if self.opus_latched && active_rx <= 4 && clean_rf {
+                        let since = *self.rf_clean_since_ms.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(since) >= 10_000 {
+                            self.opus_latched = false;
+                        }
+                    } else {
+                        self.rf_clean_since_ms = None;
+                    }
+                }
+                if self.opus_latched { 5u8 } else { 4u8 }
+            }
+            "float64" => 3u8,
+            "int24" => 4u8,
+            "int16" => 0u8,
+            "opus" | "opus_lowlatency" => 5u8,
+            "flac" => 6u8,
+            "int32" => 2u8,
+            _ => 1u8,
+        };
+
+        let wanted_tier = if active_rx >= 9 || heavy_rf {
+            2
+        } else if active_rx >= 5 || mild_rf {
+            1
+        } else {
+            0
+        };
+
+        if wanted_tier > self.frame_tier {
+            self.tier_down_since_ms = None;
+            let count_driven =
+                (wanted_tier == 2 && active_rx >= 9) || (wanted_tier == 1 && active_rx >= 5);
+            if count_driven {
+                self.frame_tier = wanted_tier;
+                self.tier_up_since_ms = None;
+            } else {
+                let since = *self.tier_up_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= 2_000 {
+                    self.frame_tier = wanted_tier;
+                    self.tier_up_since_ms = None;
+                }
+            }
+        } else if wanted_tier < self.frame_tier {
+            self.tier_up_since_ms = None;
+            let since = *self.tier_down_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= 3_000 {
+                self.frame_tier = wanted_tier;
+                self.tier_down_since_ms = None;
+            }
+        } else {
+            self.tier_up_since_ms = None;
+            self.tier_down_since_ms = None;
+        }
+
+        let opus_chunk_frames = match self.frame_tier {
+            0 => 240, // 5 ms (solo / clean small groups)
+            1 => 480, // 10 ms (-50% Wi-Fi TX pps)
+            _ => 960, // 20 ms (-75% Wi-Fi TX pps)
+        };
+
+        if nack_rate_per_s > 12.0 {
+            self.bitrate_clean_since_ms = None;
+            let since = *self.bitrate_bad_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= 3_000 {
+                self.bitrate_reduced = true;
+            }
+        } else {
+            self.bitrate_bad_since_ms = None;
+            if self.bitrate_reduced && nack_rate_per_s < 2.0 {
+                let since = *self.bitrate_clean_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= 10_000 {
+                    self.bitrate_reduced = false;
+                }
+            } else {
+                self.bitrate_clean_since_ms = None;
+            }
+        }
+
+        let is_low_latency = format_str == "opus_lowlatency";
+        let opus_bitrate = match (is_low_latency, self.bitrate_reduced) {
+            (true, false) => 256_000,
+            (true, true) => 192_000,
+            (false, false) => 320_000,
+            (false, true) => 256_000,
+        };
+
+        AutoTuneDecision {
+            format_flag,
+            opus_chunk_frames,
+            opus_bitrate,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativeMeterFrame {
+    rms_l: f32,
+    rms_r: f32,
+    peak_l: f32,
+    peak_r: f32,
+    wave_l: [f32; 64],
+    wave_r: [f32; 64],
+    format_flag: u8,
+    opus_chunk_frames: usize,
+    opus_bitrate: u32,
+    active_rx: usize,
+}
+
+fn describe_stream_telemetry(
+    format_flag: u8,
+    sample_rate: u32,
+    opus_chunk_frames: usize,
+    opus_bitrate: u32,
+) -> (&'static str, String, u32, u32) {
+    let sr = if format_flag == 5 {
+        48_000
+    } else {
+        sample_rate.max(1)
+    };
+    match format_flag {
+        5 => {
+            let chunk_ms = ((opus_chunk_frames as u64 * 1000) / 48_000).max(5) as u32;
+            let kbps = (opus_bitrate / 1000).max(64);
+            (
+                "opus",
+                format!("Opus {chunk_ms}ms · {kbps}k"),
+                kbps,
+                chunk_ms,
+            )
+        }
+        6 => (
+            "flac",
+            format!("FLAC · {} kHz", sr / 1000),
+            (sr * 2 * 16) / 1000,
+            20,
+        ),
+        4 => (
+            "int24",
+            format!("24-Bit PCM · {} kHz", sr / 1000),
+            (sr * 2 * 24) / 1000,
+            5,
+        ),
+        3 => (
+            "float64",
+            format!("64-Bit Float · {} kHz", sr / 1000),
+            (sr * 2 * 64) / 1000,
+            5,
+        ),
+        2 => (
+            "int32",
+            format!("32-Bit PCM · {} kHz", sr / 1000),
+            (sr * 2 * 32) / 1000,
+            5,
+        ),
+        1 => (
+            "float32",
+            format!("32-Bit Float · {} kHz", sr / 1000),
+            (sr * 2 * 32) / 1000,
+            5,
+        ),
+        _ => (
+            "int16",
+            format!("16-Bit PCM · {} kHz", sr / 1000),
+            (sr * 2 * 16) / 1000,
+            5,
+        ),
+    }
+}
+
+fn scaled_desktop_group_delay_ms(active_count: usize, worst_jitter_ms: u16) -> u16 {
+    if active_count <= 1 {
+        return 0;
+    }
+    let floor = match active_count {
+        2..=4 => 16,
+        5..=8 => 22,
+        _ => 28,
+    };
+    worst_jitter_ms.clamp(floor, 180)
+}
+
 #[tauri::command]
 async fn start_native_audio(
     window: tauri::AppHandle,
@@ -234,6 +499,17 @@ async fn start_native_audio(
             sf
         };
 
+        let session = NativeAudioSession {
+            active: true,
+            pin: pin.clone(),
+            format: format.clone(),
+            transport: transport.clone(),
+        };
+        if let Ok(mut sg) = NATIVE_AUDIO_SESSION.lock() {
+            *sg = Some(session.clone());
+        }
+        let _ = window.emit("native-audio-state", session);
+
         let pin_clone = pin.clone();
         std::thread::spawn(move || {
             // RT-02: this thread used to raise itself to `THREAD_PRIORITY_TIME_CRITICAL`
@@ -250,9 +526,12 @@ async fn start_native_audio(
             // Notify local hifi-server to open the room for this PIN
             if !pin.is_empty() {
                 for sig_port in hifi_core::ports::CONTROL_HTTP_CANDIDATES {
-                    if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port)) {
+                    if let Ok(mut stream) =
+                        std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port))
+                    {
                         use std::io::Write;
-                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+                        let _ =
+                            stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
                         let req = format!(
                             "GET /api/open_room?pin={} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
                             pin, sig_port
@@ -301,47 +580,15 @@ async fn start_native_audio(
                     default_config.channels()
                 );
 
-                // Broadcast UDP Beacons so Android Receivers can Auto-Discover this Broadcaster across
-                // Universal broadcast, Subnet directed broadcast, and Mobile Hotspots (e.g. 192.168.43.1 / 192.168.137.1)
-                let is_running_beacon = loop_run_flag.clone();
-                std::thread::spawn(move || {
-                    if let Ok(beacon_socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-                        let _ = beacon_socket.set_broadcast(true);
-                        let port = hifi_core::ports::DEFAULT_AUDIO;
-                        let universal_dest = format!("255.255.255.255:{port}");
-                        while is_running_beacon.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", &universal_dest);
-
-                            // Detect primary outbound LAN IP to compute directed subnet broadcast
-                            if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") {
-                                if probe.connect("8.8.8.8:80").is_ok()
-                                    || probe.connect("1.1.1.1:80").is_ok()
-                                {
-                                    if let Ok(std::net::SocketAddr::V4(addr)) = probe.local_addr() {
-                                        let octets = addr.ip().octets();
-                                        // Directed broadcast for /24 subnet (covers home/office Wi-Fi and hotspots)
-                                        let directed = format!("{}.{}.{}.255:{port}", octets[0], octets[1], octets[2]);
-                                        let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", &directed);
-                                    }
-                                }
-                            }
-
-                            // Also beacon directly to well-known mobile hotspot gateways
-                            let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", format!("192.168.43.1:{port}"));
-                            let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", format!("192.168.137.1:{port}"));
-
-                            std::thread::sleep(std::time::Duration::from_millis(1000));
-                        }
-                    }
-                });
-
-                let loopback_target =
-                    format!("127.0.0.1:{}", hifi_core::ports::DEFAULT_AUDIO);
+                let loopback_target = format!("127.0.0.1:{}", hifi_core::ports::DEFAULT_AUDIO);
                 let mut target_ip = loopback_target.clone();
+                let explicit_user_target = !pin.is_empty() && pin != "auto" && pin.contains('.');
+                let server_relay_active =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
                 // Only use PIN as an IP if it actually looks like an IP address.
-                // Ignore the 6-digit WebRTC room PINs.
-                if !pin.is_empty() && pin != "auto" && pin.contains('.') {
+                // Ignore room PINs.
+                if explicit_user_target {
                     target_ip = pin.to_string();
                 } else {
                     log::info!("Scanning for receivers...");
@@ -371,6 +618,11 @@ async fn start_native_audio(
 
                     // Fallback to signaling server if mDNS failed (e.g., across subnets)
                     if target_ip == loopback_target {
+                        let pin_query = if explicit_user_target || pin.is_empty() || pin == "auto" {
+                            String::new()
+                        } else {
+                            format!("?pin={}", pin.trim())
+                        };
                         for sig_port in hifi_core::ports::CONTROL_HTTP_CANDIDATES {
                             if let Ok(mut stream) =
                                 std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port))
@@ -379,8 +631,8 @@ async fn start_native_audio(
                                 let _ = stream
                                     .set_read_timeout(Some(std::time::Duration::from_millis(500)));
                                 let req = format!(
-                                    "GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-                                    sig_port
+                                    "GET /api/listeners{} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                                    pin_query, sig_port
                                 );
                                 let _ = stream.write_all(req.as_bytes());
                                 let mut resp = String::new();
@@ -390,27 +642,29 @@ async fn start_native_audio(
                                         if let Ok(json) =
                                             serde_json::from_str::<serde_json::Value>(json_str)
                                         {
+                                            server_relay_active.store(true, Ordering::Relaxed);
                                             if let Some(listeners) =
                                                 json.get("listeners").and_then(|l| l.as_array())
                                             {
                                                 if let Some(first) =
                                                     listeners.first().and_then(|f| f.as_str())
                                                 {
-                                                    // `split(':').next()` used to
-                                                    // stand here, which truncates
-                                                    // every IPv6 listener to
-                                                    // nothing useful.
+                                                    let (host, port) =
+                                                        hifi_core::net::split_host_port(first);
                                                     target_ip = hifi_core::net::join_host_port(
-                                                        hifi_core::net::host_of(first),
-                                                        hifi_core::ports::DEFAULT_AUDIO,
+                                                        host,
+                                                        port.unwrap_or(
+                                                            hifi_core::ports::DEFAULT_AUDIO,
+                                                        ),
                                                     );
                                                     log::info!(
-                                                        "Discovered WebRTC signaling receiver: {}",
+                                                        "Discovered signaling receiver: {}",
                                                         target_ip
                                                     );
                                                     break;
                                                 }
                                             }
+                                            break;
                                         }
                                     }
                                 }
@@ -457,6 +711,10 @@ async fn start_native_audio(
                 // nothing at all in exactly the case where retransmits matter
                 // most, and the receiver's NACKs went to a port belonging to
                 // whoever else was holding 41234.
+                let owns_audio_port = udp_socket.as_ref().is_some_and(|sock| {
+                    sock.local_addr()
+                        .is_ok_and(|a| a.port() == hifi_core::ports::DEFAULT_AUDIO)
+                });
                 let rtcp_port = udp_socket.as_ref().map_or(
                     hifi_core::ports::rtcp_for(hifi_core::ports::DEFAULT_AUDIO),
                     |sock| {
@@ -545,40 +803,90 @@ async fn start_native_audio(
                 let sample_rate = default_config.sample_rate().0;
                 let channels = default_config.channels() as usize;
 
-                // Opus strictly requires 48kHz, so we use ASRC only for Opus.
-                // FLAC and raw PCM will use the bit-perfect native sample rate.
-                let mut asrc = hifi_core::asrc::AsrcPllEngine::new(48000.0);
-                asrc.set_ratio(sample_rate as f32, 48000.0);
-
+                let wanted_fixed_frames = match default_config.buffer_size() {
+                    cpal::SupportedBufferSize::Range { min, max } => {
+                        let target = (sample_rate / 200).max(128);
+                        Some(target.clamp(*min, *max))
+                    }
+                    cpal::SupportedBufferSize::Unknown => None,
+                };
                 let mut config: cpal::StreamConfig = default_config.into();
-                config.buffer_size = cpal::BufferSize::Default;
+                config.buffer_size =
+                    wanted_fixed_frames.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
 
-                let mut opus_accumulator = Vec::<f32>::with_capacity(4096 * 4);
-                // The low-latency Opus profile used to be selected by
-                // `format_str.contains("gaming")` *inside* a branch guarded by
-                // `format_str == "opus"` — a condition that makes the test
-                // unsatisfiable, so the 96 kbit/s low-delay preset did not exist and
-                // every Opus stream got `Application::Audio` at 256 kbit/s. Since
-                // S0-3 made `OpusEncoderWrapper`'s low-latency flag actually do
-                // something (`Application::LowDelay`, ~2.5 ms of algorithmic delay
-                // instead of ~6.5 ms), the fix is to make the profile reachable
-                // rather than to delete it: it is now its own format string.
-                let mut opus_encoder = if format_str.starts_with("opus") {
-                    let low_latency = format_str == "opus_lowlatency";
-                    let bitrate = if low_latency { 96_000 } else { 256_000 };
-                    hifi_core::codec::OpusEncoderWrapper::new(48000, bitrate, low_latency).ok()
+                let opus_is_low_latency = format_str == "opus_lowlatency";
+                let base_opus_bitrate: u32 = if opus_is_low_latency {
+                    256_000
                 } else {
-                    None
+                    320_000
                 };
 
-                let mut flac_encoder = if format_str == "flac" {
-                    hifi_core::codec::FlacEncoderWrapper::new(sample_rate, 24).ok()
-                } else {
-                    None
-                };
-
-                // Emit the live tracking frequency to the UI
+                // Emit initial live tracking frequency + format telemetry to the UI
                 let _ = window.emit("live-sample-rate", sample_rate);
+                let (meter_tx, meter_rx) = crossbeam_channel::bounded::<NativeMeterFrame>(2);
+                {
+                    let stop_meter = loop_run_flag.clone();
+                    let win_meter = window.clone();
+                    let sr_meter = sample_rate;
+                    std::thread::spawn(move || {
+                        let mut last_tele: Option<(u8, usize, u32, usize)> = None;
+                        while stop_meter.load(Ordering::Relaxed) {
+                            match meter_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                                Ok(mut frame) => {
+                                    while let Ok(newer) = meter_rx.try_recv() {
+                                        frame = newer;
+                                    }
+                                    let _ = win_meter.emit(
+                                        "native-audio-meters",
+                                        serde_json::json!({
+                                            "rmsL": frame.rms_l,
+                                            "rmsR": frame.rms_r,
+                                            "peakL": frame.peak_l,
+                                            "peakR": frame.peak_r,
+                                            "waveL": frame.wave_l.as_slice(),
+                                            "waveR": frame.wave_r.as_slice(),
+                                        }),
+                                    );
+                                    let sig = (
+                                        frame.format_flag,
+                                        frame.opus_chunk_frames,
+                                        frame.opus_bitrate,
+                                        frame.active_rx,
+                                    );
+                                    if last_tele != Some(sig) {
+                                        last_tele = Some(sig);
+                                        let (fmt_key, fmt_label, bitrate_kbps, chunk_ms) =
+                                            describe_stream_telemetry(
+                                                frame.format_flag,
+                                                sr_meter,
+                                                frame.opus_chunk_frames,
+                                                frame.opus_bitrate,
+                                            );
+                                        let effective_sr = if frame.format_flag == 5 {
+                                            48_000
+                                        } else {
+                                            sr_meter
+                                        };
+                                        let _ = win_meter.emit(
+                                            "live-stream-telemetry",
+                                            serde_json::json!({
+                                                "sampleRateHz": effective_sr,
+                                                "formatTag": frame.format_flag,
+                                                "format": fmt_key,
+                                                "formatLabel": fmt_label,
+                                                "bitrateKbps": bitrate_kbps,
+                                                "chunkMs": chunk_ms,
+                                                "activeReceivers": frame.active_rx,
+                                            }),
+                                        );
+                                    }
+                                }
+                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    });
+                }
 
                 let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 // CRYPTO-02: the SSRC is what separates one session's keystream
@@ -613,22 +921,12 @@ async fn start_native_audio(
                 let stop = loop_run_flag.clone();
 
                 // --- SPSC Lock-Free Network Queue ---
-                let (tx, rx) = crossbeam_channel::bounded::<(u64, Vec<u8>)>(1024);
+                // Keep queue depth tight (~64 frames = 320 ms @ 5 ms Opus) so transient Wi-Fi
+                // stalls drop stale audio cleanly rather than stacking seconds of lag.
+                let (tx, rx) = crossbeam_channel::bounded::<(u64, Vec<u8>)>(64);
 
-                // RT-06: packets have to be *owned* to cross this channel, so the
-                // only way to stop allocating one per packet on the capture thread
-                // is to get the used ones back. The network thread returns each
-                // buffer here once it has been sent; the capture thread takes one
-                // instead of calling `Vec::with_capacity`.
-                //
-                // Primed with more buffers than the send queue can hold, so the
-                // steady state never reaches the `unwrap_or_default` fallback: if
-                // the pool is momentarily empty the callback allocates, exactly as
-                // it used to, rather than blocking or dropping audio.
-                let (pool_tx, pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(2048);
-                for _ in 0..1152 {
-                    // 1500 bytes covers any UDP packet this sender builds, including
-                    // both FEC parities, so a primed buffer is never grown.
+                let (pool_tx, pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(192);
+                for _ in 0..128 {
                     let _ = pool_tx.try_send(Vec::with_capacity(1500));
                 }
                 let pool_tx_net = pool_tx.clone();
@@ -680,38 +978,103 @@ async fn start_native_audio(
                     log::error!(
                         "Receiver target {normalized_target:?} does not resolve; not streaming"
                     );
-                    debug_log(&format!("Unresolvable receiver target: {normalized_target}"));
+                    debug_log(&format!(
+                        "Unresolvable receiver target: {normalized_target}"
+                    ));
                     return;
                 };
-                // C2/M6 + E7: a registry rather than a `Vec<SocketAddr>`, so a
-                // receiver that sleeps or changes IP stops being sent 375 datagrams a
-                // second, and so "nobody has answered yet" is expressible at all —
-                // which is what the cold-start dead window needs in order to be
-                // reportable. The typed target is pinned and never expires.
-                let dynamic_target_addrs = std::sync::Arc::new(std::sync::RwLock::new(
-                    hifi_core::receivers::ReceiverRegistry::with_pinned(target_addr),
-                ));
+                let initial_registry = if explicit_user_target {
+                    hifi_core::receivers::ReceiverRegistry::with_pinned(target_addr)
+                } else if target_ip != loopback_target {
+                    let mut reg = hifi_core::receivers::ReceiverRegistry::new();
+                    reg.sync_discovered(&[target_addr]);
+                    reg
+                } else {
+                    hifi_core::receivers::ReceiverRegistry::new()
+                };
+                let active_receiver_count = std::sync::Arc::new(
+                    std::sync::atomic::AtomicUsize::new(initial_registry.len()),
+                );
+                let active_receiver_count_beacon = active_receiver_count.clone();
+                let active_receiver_count_poller = active_receiver_count.clone();
+                let active_receiver_count_capture = active_receiver_count.clone();
+                let rf_worst_jitter_ms = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(14));
+                let rf_worst_jitter_poller = rf_worst_jitter_ms.clone();
+                let rf_worst_jitter_recv = rf_worst_jitter_ms.clone();
+                let rf_worst_jitter_capture = rf_worst_jitter_ms.clone();
+                let rf_nack_rate_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let rf_nack_rate_poller = rf_nack_rate_tenths.clone();
+                let rf_nack_rate_capture = rf_nack_rate_tenths.clone();
+
+                // Only broadcast HIFI_BROADCASTER from desktop when desktop itself owns port 41234
+                // (standalone mode without hifi-server), backing off to 5s once receivers connect.
+                if owns_audio_port {
+                    let is_running_beacon = loop_run_flag.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(beacon_socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                            let _ = beacon_socket.set_broadcast(true);
+                            let port = hifi_core::ports::DEFAULT_AUDIO;
+                            let universal_dest = format!("255.255.255.255:{port}");
+                            while is_running_beacon.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = beacon_socket.send_to(b"HIFI_BROADCASTER", &universal_dest);
+
+                                if let Ok(ifaces) = if_addrs::get_if_addrs() {
+                                    for iface in ifaces {
+                                        if iface.is_loopback() {
+                                            continue;
+                                        }
+                                        if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                                            let ip_u32 = u32::from(v4.ip);
+                                            let mask_u32 = u32::from(v4.netmask);
+                                            let bcast = std::net::Ipv4Addr::from(
+                                                (ip_u32 & mask_u32) | !mask_u32,
+                                            );
+                                            let _ = beacon_socket.send_to(
+                                                b"HIFI_BROADCASTER",
+                                                std::net::SocketAddrV4::new(bcast, port),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                let _ = beacon_socket
+                                    .send_to(b"HIFI_BROADCASTER", format!("192.168.43.1:{port}"));
+                                let _ = beacon_socket
+                                    .send_to(b"HIFI_BROADCASTER", format!("192.168.137.1:{port}"));
+
+                                let has_rx =
+                                    active_receiver_count_beacon.load(Ordering::Relaxed) > 0;
+                                let sleep_ms = if has_rx { 5000 } else { 1000 };
+                                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                            }
+                        }
+                    });
+                }
+                let dynamic_target_addrs =
+                    std::sync::Arc::new(std::sync::RwLock::new(initial_registry));
                 // The last state pushed to the UI, so the event fires on transitions
                 // rather than 375 times a second.
-                let link_state = std::sync::Arc::new(std::sync::Mutex::new(
+                let link_state = std::sync::Arc::new(std::sync::Mutex::new((
                     hifi_core::receivers::LinkState::Connecting,
-                ));
+                    0usize,
+                )));
                 let emit_link_state = {
                     let window = window.clone();
                     let link_state = link_state.clone();
                     move |registry: &hifi_core::receivers::ReceiverRegistry| {
                         let next = registry.state();
+                        let heard = registry.heard_count();
                         let mut guard = match link_state.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        if *guard != next {
-                            *guard = next;
+                        if *guard != (next, heard) {
+                            *guard = (next, heard);
                             let _ = window.emit(
                                 "stream-link-state",
                                 serde_json::json!({
                                     "state": next.as_str(),
-                                    "receivers": registry.heard_count(),
+                                    "receivers": heard,
                                     "targets": registry.len(),
                                 }),
                             );
@@ -832,7 +1195,9 @@ async fn start_native_audio(
                 let udp_recv = udp_socket.as_ref().and_then(|s| s.try_clone().ok());
                 let stop_recv = stop.clone();
                 let dynamic_target_recv = dynamic_target_addrs.clone();
-                let emit_link_recv = emit_link_state;
+                let active_receiver_count_recv = active_receiver_count.clone();
+                let server_relay_ntp = server_relay_active.clone();
+                let emit_link_recv = emit_link_state.clone();
                 if let Some(sock) = udp_recv {
                     std::thread::spawn(move || {
                         if let Err(e) =
@@ -848,13 +1213,17 @@ async fn start_native_audio(
                         while stop_recv.load(std::sync::atomic::Ordering::Relaxed) {
                             if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
                                 last_sweep = std::time::Instant::now();
-                                if let Ok(mut g) = dynamic_target_recv.write() {
-                                    for gone in g.expire(hifi_core::receivers::DEFAULT_TTL) {
-                                        log::info!(
-                                            "Receiver {gone} stopped answering; no longer sending it audio"
-                                        );
+                                let relay_mode =
+                                    !owns_audio_port && server_relay_ntp.load(Ordering::Relaxed);
+                                if !relay_mode {
+                                    if let Ok(mut g) = dynamic_target_recv.write() {
+                                        for gone in g.expire(hifi_core::receivers::DEFAULT_TTL) {
+                                            log::info!(
+                                                "Receiver {gone} stopped answering; no longer sending it audio"
+                                            );
+                                        }
+                                        emit_link_recv(&g);
                                     }
-                                    emit_link_recv(&g);
                                 }
                             }
                             if let Ok((size, src)) = sock.recv_from(&mut buf) {
@@ -862,16 +1231,36 @@ async fn start_native_audio(
                                     // A ping is the only evidence anything is
                                     // listening, so it is both the discovery and the
                                     // liveness signal.
+                                    let mut worst_jitter: u16 = 14;
+                                    let mut heard_count: usize = 1;
                                     if let Ok(mut addr_guard) = dynamic_target_recv.write() {
                                         if addr_guard.observe(src) {
                                             log::info!("Receiver {src} is listening");
                                         }
+                                        let peer_jitter = u16::from_le_bytes([buf[2], buf[3]]);
+                                        if peer_jitter > 0 {
+                                            addr_guard.update_jitter(src, peer_jitter);
+                                        }
+                                        worst_jitter = addr_guard.max_heard_jitter_ms();
+                                        heard_count = addr_guard.heard_count().max(1);
+                                        active_receiver_count_recv
+                                            .store(addr_guard.len(), Ordering::Relaxed);
                                         emit_link_recv(&addr_guard);
                                     }
 
+                                    let active_count = active_receiver_count_recv
+                                        .load(Ordering::Relaxed)
+                                        .max(heard_count);
+                                    rf_worst_jitter_recv.store(worst_jitter, Ordering::Relaxed);
+                                    let group_delay_ms =
+                                        scaled_desktop_group_delay_ms(heard_count, worst_jitter);
                                     let mut pong = [0u8; 32];
                                     pong[0] = 0xFF;
                                     pong[1] = 1;
+                                    pong[2..4].copy_from_slice(
+                                        &(active_count.min(u16::MAX as usize) as u16).to_le_bytes(),
+                                    );
+                                    pong[4..6].copy_from_slice(&group_delay_ms.to_le_bytes());
                                     pong[8..16].copy_from_slice(&buf[8..16]);
 
                                     let t2 = hifi_core::dsp::get_time_us();
@@ -889,16 +1278,28 @@ async fn start_native_audio(
                 // Background listener poller to pick up newly connected Android receivers
                 let stop_poller = stop.clone();
                 let dynamic_target_poller = dynamic_target_addrs.clone();
+                let server_relay_poller = server_relay_active.clone();
+                let emit_link_poller = emit_link_state;
+                let poller_pin = pin.clone();
+                let poller_explicit = explicit_user_target;
                 std::thread::spawn(move || {
+                    let pin_query =
+                        if poller_explicit || poller_pin.is_empty() || poller_pin == "auto" {
+                            String::new()
+                        } else {
+                            format!("?pin={}", poller_pin.trim())
+                        };
                     while stop_poller.load(Ordering::Relaxed) {
                         for sig_port in hifi_core::ports::CONTROL_HTTP_CANDIDATES {
                             if let Ok(mut stream) =
                                 std::net::TcpStream::connect(format!("127.0.0.1:{}", sig_port))
                             {
                                 use std::io::{Read, Write};
+                                let _ = stream
+                                    .set_read_timeout(Some(std::time::Duration::from_millis(400)));
                                 let req = format!(
-                                    "GET /api/listeners HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-                                    sig_port
+                                    "GET /api/listeners{} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                                    pin_query, sig_port
                                 );
                                 let _ = stream.write_all(req.as_bytes());
                                 let mut resp = String::new();
@@ -908,16 +1309,13 @@ async fn start_native_audio(
                                         if let Ok(json) =
                                             serde_json::from_str::<serde_json::Value>(json_str)
                                         {
+                                            server_relay_poller.store(true, Ordering::Relaxed);
                                             if let Some(listeners) =
                                                 json.get("listeners").and_then(|l| l.as_array())
                                             {
                                                 let mut new_addrs = Vec::new();
                                                 for item in listeners {
                                                     if let Some(s) = item.as_str() {
-                                                        // `contains(':')` is true of
-                                                        // every IPv6 address, so it
-                                                        // cannot mean "already has a
-                                                        // port".
                                                         let (host, port) =
                                                             hifi_core::net::split_host_port(s);
                                                         let cand = hifi_core::net::join_host_port(
@@ -933,27 +1331,46 @@ async fn start_native_audio(
                                                         }
                                                     }
                                                 }
-                                                if !new_addrs.is_empty() {
-                                                    if let Ok(mut guard) =
-                                                        dynamic_target_poller.write()
-                                                    {
-                                                        // `sync_discovered` rather
-                                                        // than `*guard = new_addrs`:
-                                                        // the assignment threw away
-                                                        // the NTP responder's
-                                                        // discoveries every 1.5 s and
-                                                        // reset the liveness clock on
-                                                        // everything it kept.
-                                                        guard.sync_discovered(&new_addrs);
+                                                if let Ok(mut guard) = dynamic_target_poller.write()
+                                                {
+                                                    guard.sync_discovered(&new_addrs);
+                                                    if !owns_audio_port {
+                                                        for addr in &new_addrs {
+                                                            guard.observe(*addr);
+                                                        }
                                                     }
+                                                    active_receiver_count_poller
+                                                        .store(guard.len(), Ordering::Relaxed);
+                                                    emit_link_poller(&guard);
                                                 }
                                             }
+                                            if let Some(gs) = json.get("group_stats") {
+                                                if let Some(wj) = gs
+                                                    .get("worst_jitter_ms")
+                                                    .and_then(|v| v.as_u64())
+                                                {
+                                                    rf_worst_jitter_poller.store(
+                                                        wj.min(u16::MAX as u64) as u16,
+                                                        Ordering::Relaxed,
+                                                    );
+                                                }
+                                                if let Some(nr) = gs
+                                                    .get("nack_rate_per_s")
+                                                    .and_then(|v| v.as_f64())
+                                                {
+                                                    let tenths =
+                                                        (nr.max(0.0) * 10.0).round() as u64;
+                                                    rf_nack_rate_poller
+                                                        .store(tenths, Ordering::Relaxed);
+                                                }
+                                            }
+                                            break;
                                         }
                                     }
                                 }
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        std::thread::sleep(std::time::Duration::from_millis(800));
                     }
                 });
 
@@ -974,7 +1391,7 @@ async fn start_native_audio(
                     let noise2 = (lcg_state >> 9) as f32 * 1.1920929e-7;
                     tpdf_table[i] = noise1 - noise2;
                 }
-                let mut dither_idx = 0usize;
+                let dither_idx = 0usize;
 
                 let stop_net = loop_run_flag.clone();
                 let dynamic_target_send = dynamic_target_addrs.clone();
@@ -1030,7 +1447,9 @@ async fn start_native_audio(
                     );
                     while stop_net.load(Ordering::Relaxed) {
                         if let Some(outcome) = rt.ensure() {
-                            log::info!("RT-02: Broadcaster network send thread promoted: {outcome:?}");
+                            log::info!(
+                                "RT-02: Broadcaster network send thread promoted: {outcome:?}"
+                            );
                         }
                         if let Ok((seq, mut packet)) =
                             rx.recv_timeout(std::time::Duration::from_millis(100))
@@ -1058,34 +1477,26 @@ async fn start_native_audio(
                                 if let Some(ref sock) = udp_socket {
                                     let mut sent_any = false;
                                     if let Ok(targets) = dynamic_target_send.read() {
-                                        let local_relay: std::net::SocketAddr =
-                                            (std::net::Ipv4Addr::LOCALHOST, hifi_core::ports::DEFAULT_AUDIO).into();
-                                        if !targets.iter_addrs().any(|a| a == local_relay) {
+                                        let local_relay: std::net::SocketAddr = (
+                                            std::net::Ipv4Addr::LOCALHOST,
+                                            hifi_core::ports::DEFAULT_AUDIO,
+                                        )
+                                            .into();
+                                        let use_local_relay = !explicit_user_target
+                                            && (!owns_audio_port
+                                                || (!server_relay_active.load(Ordering::Relaxed)
+                                                    && targets.is_empty()));
+                                        if use_local_relay {
                                             let _ = sock.send_to(&packet, local_relay);
-                                        }
-                                        let target_count = targets.len();
-                                        for (idx, current_target) in targets.iter_addrs().enumerate() {
-                                            let _ = sock.send_to(&packet, current_target);
                                             sent_any = true;
-                                            // 50-100µs micro-pacing across multiple Wi-Fi clients prevents AP TX-queue burst collapse
-                                            // High-resolution CPU spin-loop avoids Windows timer granularity (~15ms) which would stall sender
-                                            if target_count > 1 && idx + 1 < target_count {
-                                                let pace_start = std::time::Instant::now();
-                                                while pace_start.elapsed().as_micros() < 60 {
-                                                    std::hint::spin_loop();
-                                                }
+                                        } else {
+                                            for current_target in targets.iter_addrs() {
+                                                let _ = sock.send_to(&packet, current_target);
+                                                sent_any = true;
                                             }
                                         }
                                     }
-                                    if !sent_any {
-                                        let _ = sock.send_to(
-                                            &packet,
-                                            (
-                                                std::net::Ipv4Addr::BROADCAST,
-                                                hifi_core::ports::DEFAULT_AUDIO,
-                                            ),
-                                        );
-                                    }
+                                    let _ = sent_any;
                                 } else {
                                     log::warn!("UDP socket missing while trying to send");
                                 }
@@ -1112,87 +1523,129 @@ async fn start_native_audio(
                     }
                 });
 
-                let stream = device.build_input_stream(
-                    &config,
-                {
-                    // RT-02: the capture thread is cpal's, not ours, and this closure
-                    // is the only code that ever runs on it. One `bool` test per
-                    // buffer buys the promotion the supervisor thread used to take
-                    // for itself.
+                let build_capture_stream = |cfg: &cpal::StreamConfig| {
                     let mut rt = hifi_core::rt_priority::RtPromoter::new(
                         hifi_core::rt_priority::ThreadRole::Audio,
                     );
+                    let mut asrc = hifi_core::asrc::AsrcPllEngine::new(48000.0);
+                    asrc.set_ratio(sample_rate as f32, 48000.0);
+                    let mut opus_accumulator = Vec::<f32>::with_capacity(4096 * 4);
+                    let mut opus_encoder = if format_str == "auto" || format_str.starts_with("opus")
+                    {
+                        hifi_core::codec::OpusEncoderWrapper::new(
+                            48000,
+                            base_opus_bitrate,
+                            opus_is_low_latency,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let mut last_opus_bitrate = base_opus_bitrate;
+                    let mut flac_encoder = if format_str == "flac" {
+                        hifi_core::codec::FlacEncoderWrapper::new(sample_rate, 24).ok()
+                    } else {
+                        None
+                    };
 
-                    // RT-06: every buffer this callback needs, allocated once and
-                    // reused. The versions below used to be built fresh on each
-                    // pass: `vec![0u8; payload_bytes]` and a `to_vec()` of it per
-                    // chunk (about 840 chunks a second at 48 kHz over UDP), plus
-                    // four more per Opus frame. `malloc` is not real-time safe —
-                    // it can block on an allocator lock held by any other thread
-                    // in the process, including one that has been preempted — so
-                    // the cost is not the microseconds, it is the tail.
+                    let stop = loop_run_flag.clone();
+                    let stream_error_clone = stream_error_clone.clone();
+                    let format_str = format_str.clone();
+                    let active_receiver_count_capture = active_receiver_count_capture.clone();
+                    let rf_worst_jitter_capture = rf_worst_jitter_capture.clone();
+                    let rf_nack_rate_capture = rf_nack_rate_capture.clone();
+                    let seq_clone = seq_clone.clone();
+                    let pool_rx = pool_rx.clone();
+                    let tx_clone = tx_clone.clone();
+                    let meter_cb = meter_tx.clone();
+                    let cipher = cipher.clone();
+                    let tpdf_table = tpdf_table.clone();
+                    let mut dither_idx = dither_idx;
+
                     let mut input_chunk = Vec::<(f32, f32)>::with_capacity(4096);
                     let mut resampled = Vec::<(f32, f32)>::with_capacity(4096);
                     let mut frame_data = Vec::<f32>::with_capacity(8192);
                     let mut encoded = Vec::<u8>::with_capacity(7680);
+                    let mut auto_tuner = AutoTuneController::new();
+                    let mut prev_format_flag: u8 = 255;
+                    let mut opus_head_us: u64 = 0;
+                    let mut last_meter_us: u64 = 0;
 
-                    move |data: &[f32], _| {
+                    device.build_input_stream(
+                        cfg,
+                        move |data: &[f32], _| {
                     if let Some(outcome) = rt.ensure() {
                         log::info!("RT-02: WASAPI capture callback thread promoted: {outcome:?}");
                     }
                     if !stop.load(Ordering::Relaxed) { return; }
 
-                    // S1-1: the instant this buffer of samples entered the process,
-                    // taken once per callback rather than once per packet.
-                    //
-                    // This is also what goes on the wire as the header's `time_us`,
-                    // which used to be sampled separately at each `build_rtp_packet`
-                    // — i.e. *after* encoding and packing. Two things were wrong with
-                    // that. `trace::Stage::Capture` is defined as "samples handed
-                    // over by WASAPI/CPAL … this is the wire header's `time_us`", so
-                    // the receiver reconstructing a trace from the header was
-                    // labelling the sender's build instant as the capture instant and
-                    // silently dropping the encoder from the measured pipeline. And
-                    // `record_network_delay` on the receiver was differencing against
-                    // a stamp that moved with encoder load, so per-chunk build jitter
-                    // showed up as network jitter and padded the buffer target.
-                    //
-                    // Every packet derived from this callback shares the timestamp,
-                    // which is correct: their samples all arrived together. (Opus and
-                    // FLAC accumulate across callbacks, so a frame containing
-                    // leftovers from the previous buffer is dated slightly late — by
-                    // at most one callback period, and in the safe direction, since it
-                    // under-states rather than over-states the audio's age.)
                     let capture_us = hifi_core::dsp::get_time_us();
                     let tracer = hifi_core::trace::global();
                     let tracing = tracer.is_armed();
 
-                    // Only the wire tag now. This used to be a `(bytes_per_sample,
-                    // format_flag)` pair, and the int24 row of it read `(6, 4u8)`
-                    // — 6 is bytes per *frame*, not per sample. Every size below
-                    // was then computed from a doubled figure, so an int24 packet
-                    // carried `frames * 12` bytes of which only the first
-                    // `frames * 6` were ever written: the receiver decoded the
-                    // trailing zeros as a second, equally long block of digital
-                    // silence after every block of audio. At the UDP chunk size
-                    // that is a ~1.25 kHz buzz laid over the music, at twice the
-                    // necessary bitrate, in the one format the app sells as
-                    // hi-res. Sizes now come from `pcm_frame_size()`, which is the
-                    // same table the packer and the decoder use.
-                    let format_flag = match format_str.as_str() {
-                        "float64" => 3u8,
-                        "int24"   => 4u8,
-                        "int16"   => 0u8,
-                        // Both Opus profiles are the same thing on the wire; they
-                        // differ only in encoder configuration, so the receiver needs
-                        // no new tag to decode the low-latency one.
-                        "opus" | "opus_lowlatency" => 5u8,
-                        "flac"    => 6u8,
-                        "int32"   => 2u8,
-                        _         => 1u8, // default float32
-                    };
+                    let n_rx = active_receiver_count_capture.load(Ordering::Relaxed);
+                    let worst_jitter_ms = rf_worst_jitter_capture.load(Ordering::Relaxed);
+                    let nack_rate_per_s = (rf_nack_rate_capture.load(Ordering::Relaxed) as f64) / 10.0;
+                    let decision = auto_tuner.evaluate(
+                        &format_str,
+                        n_rx,
+                        worst_jitter_ms,
+                        nack_rate_per_s,
+                        capture_us / 1000,
+                    );
+                    let format_flag = decision.format_flag;
+                    if capture_us.saturating_sub(last_meter_us) >= 40_000 {
+                        last_meter_us = capture_us;
+                        let total_f = data.len() / channels.max(1);
+                        let mut sum_l = 0.0f32;
+                        let mut sum_r = 0.0f32;
+                        let mut peak_l = 0.0f32;
+                        let mut peak_r = 0.0f32;
+                        let mut wave_l = [0.0f32; 64];
+                        let mut wave_r = [0.0f32; 64];
+                        if total_f > 0 {
+                            for i in 0..total_f {
+                                let l = data[i * channels];
+                                let r = if channels > 1 { data[i * channels + 1] } else { l };
+                                sum_l += l * l;
+                                sum_r += r * r;
+                                peak_l = peak_l.max(l.abs());
+                                peak_r = peak_r.max(r.abs());
+                            }
+                            let inv_n = 1.0 / (total_f as f32);
+                            for k in 0..64 {
+                                let idx = (k * total_f) / 64;
+                                wave_l[k] = data[idx * channels].clamp(-1.0, 1.0);
+                                wave_r[k] = if channels > 1 {
+                                    data[idx * channels + 1].clamp(-1.0, 1.0)
+                                } else {
+                                    wave_l[k]
+                                };
+                            }
+                            let _ = meter_cb.try_send(NativeMeterFrame {
+                                rms_l: (sum_l * inv_n).sqrt(),
+                                rms_r: (sum_r * inv_n).sqrt(),
+                                peak_l,
+                                peak_r,
+                                wave_l,
+                                wave_r,
+                                format_flag,
+                                opus_chunk_frames: decision.opus_chunk_frames,
+                                opus_bitrate: decision.opus_bitrate,
+                                active_rx: n_rx,
+                            });
+                        }
+                    }
+                    if format_flag != prev_format_flag {
+                        prev_format_flag = format_flag;
+                        opus_accumulator.clear();
+                        opus_head_us = 0;
+                    }
 
                     if format_flag == 5 || format_flag == 6 {
+                        if opus_accumulator.is_empty() {
+                            opus_head_us = capture_us;
+                        }
                         let frames_in = data.len() / channels.max(1);
                         input_chunk.clear();
                         for i in 0..frames_in {
@@ -1202,12 +1655,20 @@ async fn start_native_audio(
                         }
 
                         if format_flag == 5 {
-                            // Opus requires 48kHz resampled
-                            resampled.clear();
-                            asrc.process_chunk_into(&input_chunk, &mut resampled);
-                            for &(l, r) in &resampled {
-                                opus_accumulator.push(l);
-                                opus_accumulator.push(r);
+                            // Opus strictly requires 48 kHz: copy directly when capture is
+                            // already 48 kHz to eliminate chunked rubato alignment jitter.
+                            if (sample_rate as f32 - 48_000.0).abs() < 0.5 {
+                                for &(l, r) in &input_chunk {
+                                    opus_accumulator.push(l);
+                                    opus_accumulator.push(r);
+                                }
+                            } else {
+                                resampled.clear();
+                                asrc.process_chunk_into(&input_chunk, &mut resampled);
+                                for &(l, r) in &resampled {
+                                    opus_accumulator.push(l);
+                                    opus_accumulator.push(r);
+                                }
                             }
                         } else {
                             // FLAC passes native chunk perfectly
@@ -1217,7 +1678,13 @@ async fn start_native_audio(
                             }
                         }
 
-                        let chunk_size = if format_flag == 6 { 4096 } else { 240 }; // 5ms Opus frame
+                        let chunk_size = if format_flag == 6 { 4096 } else { decision.opus_chunk_frames };
+                        if let Some(ref mut enc) = opus_encoder {
+                            if decision.opus_bitrate != last_opus_bitrate {
+                                enc.set_bitrate(decision.opus_bitrate);
+                                last_opus_bitrate = decision.opus_bitrate;
+                            }
+                        }
                         while opus_accumulator.len() >= chunk_size * 2 {
                             frame_data.clear();
                             frame_data.extend(opus_accumulator.drain(..chunk_size * 2));
@@ -1276,9 +1743,11 @@ async fn start_native_audio(
 
                                     let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
                                     let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                    let current_time_us = capture_us;
+                                    let current_time_us = opus_head_us;
+                                    let step_us = ((chunk_size as u64) * 1_000_000) / u64::from(sr.max(1));
+                                    opus_head_us = opus_head_us.saturating_add(step_us);
                                     if tracing {
-                                        tracer.begin(sv, capture_us);
+                                        tracer.begin(sv, current_time_us);
                                         tracer.stamp(sv, hifi_core::trace::Stage::Encode, encode_done_us);
                                     }
 
@@ -1328,9 +1797,11 @@ async fn start_native_audio(
                                     let flags = format_flag;
                                     let sr = if format_flag == 5 { 48000 } else { sample_rate as u32 };
                                     let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                    let current_time_us = capture_us;
+                                    let current_time_us = opus_head_us;
+                                    let step_us = ((chunk_size as u64) * 1_000_000) / u64::from(sr.max(1));
+                                    opus_head_us = opus_head_us.saturating_add(step_us);
                                     if tracing {
-                                        tracer.begin(sv, capture_us);
+                                        tracer.begin(sv, current_time_us);
                                         tracer.stamp(sv, hifi_core::trace::Stage::Encode, encode_done_us);
                                     }
 
@@ -1398,16 +1869,15 @@ async fn start_native_audio(
                     // 480 frames ≈ 10ms at 48kHz. Reduces packet rate over WiFi compared to 128 frames.
                     let mut chunk_size = 480;
                     if use_udp {
-                        // S0-2: this was `456 / frame_size`, sized to fit *three*
-                        // copies of the payload in one MTU because of the XOR
-                        // parities. Those are gone, so one copy is all that has to
-                        // fit:
-                        //   32 (header) + chunk_size * frame_size + 16 (tag) <= 1400
-                        //   => chunk_size <= 1352 / frame_size
-                        // At float64 that is 169 frames instead of 28 — 3.5 ms
-                        // packets rather than 0.58 ms, a 6× cut in packet rate,
-                        // which is the dominant Wi-Fi loss driver.
-                        chunk_size = 1352 / frame_size.max(1);
+                        // Fit inside one Ethernet MTU (<= 1400 bytes). For 1-2 devices cap at
+                        // 128 frames (~2.67 ms at 48 kHz); for 3+ wireless devices pack up to
+                        // 240 frames (<= 5 ms, e.g. 960 B PCM16 / 1350 B PCM24) to cut AP TX bursts ~47%.
+                        let max_udp_frames = if active_receiver_count_capture.load(Ordering::Relaxed) >= 3 {
+                            240
+                        } else {
+                            128
+                        };
+                        chunk_size = (1352 / frame_size.max(1)).min(max_udp_frames);
                     }
 
                     for chunk_idx in 0..total_frames.div_ceil(chunk_size) {
@@ -1420,9 +1890,10 @@ async fn start_native_audio(
                         let flags = format_flag;
                         let sr = sample_rate;
                         let sv = seq_clone.fetch_add(1, Ordering::Relaxed);
-                        let current_time_us = capture_us;
+                        let frame_offset_us = ((start_frame as u64) * 1_000_000) / u64::from(sample_rate.max(1));
+                        let current_time_us = capture_us.saturating_add(frame_offset_us);
                         if tracing {
-                            tracer.begin(sv, capture_us);
+                            tracer.begin(sv, current_time_us);
                             // The PCM path has no encoder; `capture->encode` is the
                             // quantise-and-pack loop above, which is the honest analogue.
                             tracer.stamp(
@@ -1510,14 +1981,28 @@ async fn start_native_audio(
                         }
 
                     } // end chunk loop
-                    } // end closure block
-                },
-                move |e| {
-                    log::error!("OPT-4: WASAPI stream error: {} (device might have changed, triggering restart)", e);
-                    stream_error_clone.store(true, Ordering::Relaxed);
-                },
-                None,
-            );
+                        },
+                        move |e| {
+                            log::error!("OPT-4: WASAPI stream error: {} (device might have changed, triggering restart)", e);
+                            stream_error_clone.store(true, Ordering::Relaxed);
+                        },
+                        None,
+                    )
+                };
+
+                let stream = match build_capture_stream(&config) {
+                    Ok(s) => Ok(s),
+                    Err(e) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+                        log::warn!(
+                            "OPT-4: WASAPI fixed buffer {:?} rejected ({e}); retrying with BufferSize::Default",
+                            config.buffer_size
+                        );
+                        let mut fallback_config = config.clone();
+                        fallback_config.buffer_size = cpal::BufferSize::Default;
+                        build_capture_stream(&fallback_config)
+                    }
+                    Err(e) => Err(e),
+                };
 
                 match stream {
                     Ok(s) => {
@@ -1616,7 +2101,9 @@ mod tests {
         let candidates = build_receiver_tcp_candidates("fe80::1", 41234);
         assert_eq!(candidates.first().unwrap(), "[fe80::1]:41234");
         assert!(
-            !candidates.iter().any(|c| c.contains("fe80:]") || c.ends_with(":1")),
+            !candidates
+                .iter()
+                .any(|c| c.contains("fe80:]") || c.ends_with(":1")),
             "the trailing `1` was read as a port: {:?}",
             &candidates[..candidates.len().min(4)]
         );
@@ -1657,7 +2144,9 @@ mod tests {
             base.display()
         );
 
-        let parent = path.parent().expect("log path must have a parent directory");
+        let parent = path
+            .parent()
+            .expect("log path must have a parent directory");
         assert!(
             parent.is_dir(),
             "{} was not created, so every write silently fails",
@@ -1733,10 +2222,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn auto_tuner_preserves_small_group_lossless_and_scales_frames_without_crushing_bitrate() {
+        let mut tuner = super::AutoTuneController::new();
+        // Solo & small group (1..=4) on clean Wi-Fi keeps int24 lossless (4u8) & 5 ms frames.
+        for n in [1usize, 2, 4] {
+            let d = tuner.evaluate("auto", n, 16, 0.0, 1_000);
+            assert_eq!(
+                d.format_flag, 4,
+                "clean {n}-device group must stay int24 lossless"
+            );
+            assert_eq!(d.opus_chunk_frames, 240);
+            assert_eq!(d.opus_bitrate, 320_000);
+        }
+
+        // 6 receivers steps seamlessly to 10 ms (480 frames) Fullband Opus at 320 kbps (-50% TX pps).
+        let med = tuner.evaluate("auto", 6, 18, 0.2, 2_000);
+        assert_eq!(med.format_flag, 5);
+        assert_eq!(med.opus_chunk_frames, 480);
+        assert_eq!(med.opus_bitrate, 320_000);
+
+        // 10 receivers scales frame aggregation to 20 ms (960 frames) while preserving 320 kbps Fullband.
+        let large = tuner.evaluate("auto", 10, 22, 0.5, 3_000);
+        assert_eq!(large.format_flag, 5);
+        assert_eq!(large.opus_chunk_frames, 960);
+        assert_eq!(large.opus_bitrate, 320_000);
+
+        // Returning to 2 clean devices steps frame size down after >=3s and recovers to int24 after >=10s.
+        let still_held = tuner.evaluate("auto", 2, 14, 0.0, 4_000);
+        assert_eq!(still_held.opus_chunk_frames, 960);
+        let recovered_frames = tuner.evaluate("auto", 2, 14, 0.0, 8_000);
+        assert_eq!(recovered_frames.opus_chunk_frames, 240);
+        let recovered_lossless = tuner.evaluate("auto", 2, 14, 0.0, 15_000);
+        assert_eq!(recovered_lossless.format_flag, 4);
+    }
+
+    #[test]
+    fn auto_tuner_adapts_on_sustained_rf_jitter_for_small_groups_and_recovers() {
+        let mut tuner = super::AutoTuneController::new();
+        // Transient 1-second spike does not prematurely degrade a 3-device group.
+        let transient = tuner.evaluate("auto", 3, 45, 3.0, 1_000);
+        assert_eq!(transient.format_flag, 4);
+
+        // Sustained RF jitter >= 2 s drops safely to 10 ms 320 kbps Opus.
+        let _ = tuner.evaluate("auto", 3, 45, 3.0, 2_000);
+        let adapted = tuner.evaluate("auto", 3, 45, 3.0, 4_100);
+        assert_eq!(adapted.format_flag, 5);
+        assert_eq!(adapted.opus_chunk_frames, 480);
+        assert_eq!(adapted.opus_bitrate, 320_000);
+    }
 }
 
 #[tauri::command]
-async fn stop_native_audio() -> Result<String, String> {
+async fn stop_native_audio(app: tauri::AppHandle) -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let guard = WASAPI_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1745,6 +2284,10 @@ async fn stop_native_audio() -> Result<String, String> {
             log::info!("OPT-4: Stop signal sent to WASAPI loopback thread");
         }
     }
+    if let Ok(mut sg) = NATIVE_AUDIO_SESSION.lock() {
+        *sg = None;
+    }
+    let _ = app.emit("native-audio-state", NativeAudioSession::default());
     Ok("Native audio bypass stopped".to_string())
 }
 
@@ -1859,11 +2402,9 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
                         continue;
                     };
 
-                    let Some(packet_size) = hifi_core::packet::decrypt_packet_if_needed(
-                        &mut buf[..size],
-                        &cipher,
-                        seq,
-                    ) else {
+                    let Some(packet_size) =
+                        hifi_core::packet::decrypt_packet_if_needed(&mut buf[..size], &cipher, seq)
+                    else {
                         continue;
                     };
 
@@ -1931,64 +2472,59 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             let mut current_chunk: Option<(Vec<f64>, usize)> = None;
             let mut plc = hifi_core::plc::BurgConcealer::new();
-            let mut rt = hifi_core::rt_priority::RtPromoter::new(
-                hifi_core::rt_priority::ThreadRole::Audio,
-            );
-            let stream = match device
-                .build_output_stream(
-                    &conf,
-                    move |data: &mut [f32], _| {
-                        if let Some(outcome) = rt.ensure() {
-                            log::info!(
-                                "RT-02: receiver render callback thread promoted: {outcome:?}"
-                            );
+            let mut rt =
+                hifi_core::rt_priority::RtPromoter::new(hifi_core::rt_priority::ThreadRole::Audio);
+            let stream = match device.build_output_stream(
+                &conf,
+                move |data: &mut [f32], _| {
+                    if let Some(outcome) = rt.ensure() {
+                        log::info!("RT-02: receiver render callback thread promoted: {outcome:?}");
+                    }
+                    if let Ok(mut dsp_engine) = dsp_clone.try_lock() {
+                        let new_vol = f32::from_bits(
+                            RECEIVER_VOLUME.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        dsp_engine.set_target_volume(new_vol);
+
+                        let update = params_clone.take_pending_update();
+                        dsp_engine.set_eq_enabled(update.eq_enabled);
+                        if let Some(gains) = &update.gains {
+                            dsp_engine.set_eq_gains(gains);
                         }
-                        if let Ok(mut dsp_engine) = dsp_clone.try_lock() {
-                            let new_vol = f32::from_bits(
-                                RECEIVER_VOLUME.load(std::sync::atomic::Ordering::Relaxed),
-                            );
-                            dsp_engine.set_target_volume(new_vol);
+                        dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
+                        dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
 
-                            let update = params_clone.take_pending_update();
-                            dsp_engine.set_eq_enabled(update.eq_enabled);
-                            if let Some(gains) = &update.gains {
-                                dsp_engine.set_eq_gains(gains);
-                            }
-                            dsp_engine.set_spatializer_enabled(update.spatializer_enabled);
-                            dsp_engine.set_normalizer_enabled(update.normalizer_enabled);
+                        let channels = conf.channels as usize;
+                        let frames = data.len() / channels;
 
-                            let channels = conf.channels as usize;
-                            let frames = data.len() / channels;
+                        for i in 0..frames {
+                            let (l_f64, r_f64) =
+                                ring_clone2.pop_stereo(&mut current_chunk, &mut plc);
+                            let (proc_l, proc_r) =
+                                dsp_engine.process_32bit(l_f64 as f32, r_f64 as f32);
 
-                            for i in 0..frames {
-                                let (l_f64, r_f64) =
-                                    ring_clone2.pop_stereo(&mut current_chunk, &mut plc);
-                                let (proc_l, proc_r) =
-                                    dsp_engine.process_32bit(l_f64 as f32, r_f64 as f32);
-
-                                data[i * channels] = proc_l;
-                                if channels > 1 {
-                                    data[i * channels + 1] = proc_r;
-                                }
-                            }
-                        } else {
-                            let channels = conf.channels as usize;
-                            let frames = data.len() / channels;
-                            for i in 0..frames {
-                                let (l, r) =
-                                    ring_clone2.pop_stereo(&mut current_chunk, &mut plc);
-                                data[i * channels] = l as f32;
-                                if channels > 1 {
-                                    data[i * channels + 1] = r as f32;
-                                }
+                            data[i * channels] = proc_l;
+                            if channels > 1 {
+                                data[i * channels + 1] = proc_r;
                             }
                         }
-                    },
-                    |e| {
-                        log::error!("Stream error: {}", e);
-                    },
-                    None,
-                ) {
+                    } else {
+                        let channels = conf.channels as usize;
+                        let frames = data.len() / channels;
+                        for i in 0..frames {
+                            let (l, r) = ring_clone2.pop_stereo(&mut current_chunk, &mut plc);
+                            data[i * channels] = l as f32;
+                            if channels > 1 {
+                                data[i * channels + 1] = r as f32;
+                            }
+                        }
+                    }
+                },
+                |e| {
+                    log::error!("Stream error: {}", e);
+                },
+                None,
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     log::error!("Native Receiver output stream could not be built: {e}");
@@ -2035,11 +2571,8 @@ async fn set_native_receiver_volume(volume: f32) -> Result<(), String> {
 /// Same shape and same reasoning as the receiver's: process-global because
 /// `trace::global()` is, and the `Mutex` is only ever taken by a command handler —
 /// never by the capture callback or the network thread that do the stamping.
-static LATENCY_REPORT: std::sync::LazyLock<
-    std::sync::Mutex<(hifi_core::trace::Aggregator, u64)>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new((hifi_core::trace::Aggregator::new(), 0))
-});
+static LATENCY_REPORT: std::sync::LazyLock<std::sync::Mutex<(hifi_core::trace::Aggregator, u64)>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new((hifi_core::trace::Aggregator::new(), 0)));
 
 /// Arm or disarm the latency trace, clearing the report on either edge.
 ///
@@ -2053,7 +2586,10 @@ async fn set_latency_trace_enabled(enabled: bool) -> Result<(), String> {
         guard.1 = 0;
     }
     hifi_core::trace::global().arm(enabled);
-    log::info!("[Trace] latency trace {}", if enabled { "armed" } else { "disarmed" });
+    log::info!(
+        "[Trace] latency trace {}",
+        if enabled { "armed" } else { "disarmed" }
+    );
     Ok(())
 }
 
@@ -2208,6 +2744,7 @@ pub fn run() {
             toggle_hud_mode,
             start_native_audio,
             stop_native_audio,
+            get_native_audio_state,
             start_native_receiver,
             stop_native_receiver,
             set_native_receiver_volume,
@@ -2264,11 +2801,11 @@ pub fn run() {
             let cli_pin = std::env::args()
                 .position(|a| a == "--pin")
                 .and_then(|i| std::env::args().nth(i + 1))
-                .unwrap_or_else(|| "524602".to_string());
+                .unwrap_or_else(|| "52460288".to_string());
             let cli_format = std::env::args()
                 .position(|a| a == "--format")
                 .and_then(|i| std::env::args().nth(i + 1))
-                .unwrap_or_else(|| "float32".to_string());
+                .unwrap_or_else(|| "auto".to_string());
             let cli_transport = std::env::args()
                 .position(|a| a == "--transport")
                 .and_then(|i| std::env::args().nth(i + 1))

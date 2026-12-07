@@ -14,6 +14,109 @@ pub enum AsrcMode {
     HighResolution,
 }
 
+/// Streaming 32-tap Blackman-Harris windowed polyphase sinc resampler (256 phases with
+/// linear phase interpolation and 64-bit accumulators).
+/// Zero chunk buffering delay (only 15 samples = 0.31 ms half-tap lookahead at 48 kHz)
+/// and zero heap allocation on every audio callback.
+struct StreamingSinc {
+    ring_l: [f64; 64],
+    ring_r: [f64; 64],
+    write_idx: usize,
+    read_pos: f64,
+    table: Vec<f64>,
+    primed: usize,
+}
+
+impl StreamingSinc {
+    const TAPS: usize = 32;
+    const PHASES: usize = 256;
+    const RING_MASK: usize = 63;
+
+    fn new() -> Self {
+        let mut table = alloc::vec![0.0f64; Self::TAPS * (Self::PHASES + 1)];
+        let half = (Self::TAPS as f64) * 0.5;
+        for p in 0..=Self::PHASES {
+            let frac = (p as f64) / (Self::PHASES as f64);
+            let mut sum = 0.0f64;
+            for t in 0..Self::TAPS {
+                let x = (t as f64) - half + 1.0 - frac;
+                let w = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    let pi_x = core::f64::consts::PI * x;
+                    let sinc = pi_x.sin() / pi_x;
+                    let n = (t as f64) / (Self::TAPS as f64 - 1.0);
+                    let window = 0.35875 - 0.48829 * (2.0 * core::f64::consts::PI * n).cos()
+                        + 0.14128 * (4.0 * core::f64::consts::PI * n).cos()
+                        - 0.01168 * (6.0 * core::f64::consts::PI * n).cos();
+                    sinc * window
+                };
+                table[p * Self::TAPS + t] = w;
+                sum += w;
+            }
+            if sum.abs() > 1e-9 {
+                for t in 0..Self::TAPS {
+                    table[p * Self::TAPS + t] /= sum;
+                }
+            }
+        }
+        Self {
+            ring_l: [0.0; 64],
+            ring_r: [0.0; 64],
+            write_idx: 0,
+            read_pos: 0.0,
+            table,
+            primed: 0,
+        }
+    }
+
+    fn process_sample<F>(&mut self, step: f64, mut fetch_input: F) -> (f64, f64)
+    where
+        F: FnMut() -> (f64, f64),
+    {
+        // Prime half-window once so lookahead taps are valid from sample 0.
+        while self.primed < 16 {
+            let (l, r) = fetch_input();
+            self.ring_l[self.write_idx & Self::RING_MASK] = l;
+            self.ring_r[self.write_idx & Self::RING_MASK] = r;
+            self.write_idx += 1;
+            self.primed += 1;
+        }
+
+        // Advance input write pointer to maintain at least 16 frames ahead of read_pos.
+        let need_write = (self.read_pos.floor() as usize) + 17;
+        while self.write_idx < need_write {
+            let (l, r) = fetch_input();
+            self.ring_l[self.write_idx & Self::RING_MASK] = l;
+            self.ring_r[self.write_idx & Self::RING_MASK] = r;
+            self.write_idx += 1;
+        }
+
+        let idx_int = self.read_pos.floor() as usize;
+        let frac = (self.read_pos - idx_int as f64).clamp(0.0, 0.999_999_999);
+        let phase_pos = frac * (Self::PHASES as f64);
+        let p0 = (phase_pos as usize).min(Self::PHASES - 1);
+        let alpha = phase_pos - (p0 as f64);
+        let offset0 = p0 * Self::TAPS;
+        let offset1 = offset0 + Self::TAPS;
+        let base = idx_int.wrapping_sub(15);
+
+        let mut acc_l = 0.0f64;
+        let mut acc_r = 0.0f64;
+        for t in 0..Self::TAPS {
+            let slot = (base.wrapping_add(t)) & Self::RING_MASK;
+            let c0 = self.table[offset0 + t];
+            let c1 = self.table[offset1 + t];
+            let c = c0 + alpha * (c1 - c0);
+            acc_l += self.ring_l[slot] * c;
+            acc_r += self.ring_r[slot] * c;
+        }
+
+        self.read_pos += step;
+        (acc_l, acc_r)
+    }
+}
+
 pub struct AsrcPllEngine {
     /// `None` means "no resampler could be built" — the engine degrades to
     /// pass-through rather than taking the process with it.
@@ -32,19 +135,21 @@ pub struct AsrcPllEngine {
     pending_interleaved: Vec<f32>,
     chunk_scratch: Vec<f32>,
     out_buffer: Vec<[f32; 2]>,
+    out_raw_scratch: Vec<f32>,
     out_idx: usize,
     /// A3: the geometry most recently asked of an [`AsrcHandoff`], so the audio thread
     /// asks once per change rather than once per callback. Cleared when the matching
     /// table is adopted, or when a differing request supersedes it.
     requested: Option<TableGeometry>,
+    streaming_sinc: StreamingSinc,
 }
 
-/// Sinc table geometry for a quality mode.
-const fn mode_params(mode: AsrcMode) -> (usize, usize) {
+/// Sinc table geometry and input chunk size for a quality mode.
+const fn mode_params(mode: AsrcMode) -> (usize, usize, usize) {
     match mode {
-        AsrcMode::FastLinear => (64, 64),
-        AsrcMode::PolyphaseSinc => (256, 256),
-        AsrcMode::HighResolution => (1024, 1024),
+        AsrcMode::FastLinear => (32, 64, 64),
+        AsrcMode::PolyphaseSinc => (96, 128, 64),
+        AsrcMode::HighResolution => (256, 256, 128),
     }
 }
 
@@ -60,7 +165,7 @@ fn checked_ratio(out_rate: f32, in_rate: f32) -> Option<f64> {
 
 /// Build a sinc resampler, or `None` if rubato refuses the parameters.
 fn build_sinc(ratio: f64, mode: AsrcMode) -> Option<Async<f32>> {
-    let (sinc_len, oversampling_factor) = mode_params(mode);
+    let (sinc_len, oversampling_factor, chunk_size) = mode_params(mode);
     let params = SincInterpolationParameters {
         sinc_len,
         f_cutoff: Some(0.95),
@@ -68,7 +173,7 @@ fn build_sinc(ratio: f64, mode: AsrcMode) -> Option<Async<f32>> {
         oversampling_factor,
         window: WindowFunction::BlackmanHarris2,
     };
-    Async::<f32>::new_sinc(ratio, 2.0, &params, 256, 2, FixedAsync::Input).ok()
+    Async::<f32>::new_sinc(ratio, 2.0, &params, chunk_size, 2, FixedAsync::Input).ok()
 }
 
 /// Everything a sinc table is determined by.
@@ -263,8 +368,10 @@ impl AsrcPllEngine {
             pending_interleaved: Vec::with_capacity(4096 * 2),
             chunk_scratch: Vec::with_capacity(4096 * 2),
             out_buffer: Vec::with_capacity(4096),
+            out_raw_scratch: Vec::with_capacity(4096 * 2),
             out_idx: 0,
             requested: None,
+            streaming_sinc: StreamingSinc::new(),
         }
     }
 
@@ -312,14 +419,16 @@ impl AsrcPllEngine {
         self.in_rate = prepared.geometry.in_rate;
         self.sample_rate = prepared.geometry.out_rate;
         self.mode = prepared.geometry.mode;
-        if self.requested.is_some_and(|r| r.is_same_as(&prepared.geometry)) {
+        if self
+            .requested
+            .is_some_and(|r| r.is_same_as(&prepared.geometry))
+        {
             self.requested = None;
         }
 
         let mut resampler = prepared.resampler;
-        // Carry the current drift correction across, or the PLL restarts from zero on
-        // every rate change and the ring depth steps by however much ppm it had earned.
-        let relative = 1.0 + f64::from(self.ppm_offset) * 1e-6;
+        // Positive ppm asks to consume input faster -> fewer outputs per input -> divide by (1 + ppm).
+        let relative = 1.0 / (1.0 + f64::from(self.ppm_offset) * 1e-6);
         let _ = resampler.set_resample_ratio_relative(relative, false);
 
         if let Some(displaced) = self.resampler.replace(resampler) {
@@ -352,7 +461,7 @@ impl AsrcPllEngine {
         if let Some(built) = build_sinc(ratio, mode) {
             self.mode = mode;
             self.resampler = Some(built);
-            let relative = 1.0 + f64::from(self.ppm_offset) * 1e-6;
+            let relative = 1.0 / (1.0 + f64::from(self.ppm_offset) * 1e-6);
             if let Some(r) = self.resampler.as_mut() {
                 let _ = r.set_resample_ratio_relative(relative, false);
             }
@@ -363,7 +472,9 @@ impl AsrcPllEngine {
 
     pub fn set_ppm_offset(&mut self, ppm: f32) {
         self.ppm_offset = ppm.clamp(-5000.0, 5000.0);
-        let ratio = 1.0 + f64::from(self.ppm_offset) * 1e-6;
+        // `rubato` ratio is `out_rate / in_rate`: consuming input faster (+ppm) means
+        // fewer output frames per input frame -> reciprocal relative ratio.
+        let ratio = 1.0 / (1.0 + f64::from(self.ppm_offset) * 1e-6);
         if let Some(r) = self.resampler.as_mut() {
             let _ = r.set_resample_ratio_relative(ratio, true);
         }
@@ -404,7 +515,7 @@ impl AsrcPllEngine {
         self.in_rate = input_rate;
         self.sample_rate = output_rate;
         self.resampler = Some(built);
-        let relative = 1.0 + f64::from(self.ppm_offset) * 1e-6;
+        let relative = 1.0 / (1.0 + f64::from(self.ppm_offset) * 1e-6);
         if let Some(r) = self.resampler.as_mut() {
             let _ = r.set_resample_ratio_relative(relative, false);
         }
@@ -414,6 +525,17 @@ impl AsrcPllEngine {
     where
         F: FnMut() -> (f64, f64),
     {
+        // FastLinear and PolyphaseSinc use the zero-chunk streaming polyphase sinc
+        // interpolator (~0.31 ms group delay vs ~2.33 ms chunked rubato) for live playback.
+        if !matches!(self.mode, AsrcMode::HighResolution)
+            && self.in_rate > 0.0
+            && self.sample_rate > 0.0
+        {
+            let step = (f64::from(self.in_rate) / f64::from(self.sample_rate))
+                * (1.0 + f64::from(self.ppm_offset) * 1e-6);
+            return self.streaming_sinc.process_sample(step, fetch_input);
+        }
+
         if self.out_idx < self.out_buffer.len() {
             let sample = self.out_buffer[self.out_idx];
             self.out_idx += 1;
@@ -442,14 +564,7 @@ impl AsrcPllEngine {
         self.chunk_scratch
             .extend(self.pending_interleaved.drain(..required_input_frames * 2));
 
-        if let Ok(adapter) = InterleavedSlice::new(&self.chunk_scratch, 2, required_input_frames)
-            && let Some(resampler) = self.resampler.as_mut()
-            && let Ok(result) = resampler.process(&adapter, None)
-        {
-            let out_vec = result.take_data();
-            let out_slice: &[[f32; 2]] = bytemuck::cast_slice(&out_vec);
-            self.out_buffer.extend_from_slice(out_slice);
-        }
+        let _ = self.process_chunk_scratch(required_input_frames);
 
         if self.out_idx < self.out_buffer.len() {
             let sample = self.out_buffer[self.out_idx];
@@ -457,6 +572,38 @@ impl AsrcPllEngine {
             (f64::from(sample[0]), f64::from(sample[1]))
         } else {
             (0.0, 0.0)
+        }
+    }
+
+    fn process_chunk_scratch(&mut self, required_input_frames: usize) -> bool {
+        let Some(resampler) = self.resampler.as_mut() else {
+            return false;
+        };
+        let out_max = resampler.output_frames_max();
+        let needed = out_max * 2;
+        if self.out_raw_scratch.len() < needed {
+            self.out_raw_scratch.resize(needed, 0.0);
+        }
+        let Ok(in_adapter) = InterleavedSlice::new(&self.chunk_scratch, 2, required_input_frames)
+        else {
+            return false;
+        };
+        let Ok(mut out_adapter) =
+            InterleavedSlice::new_mut(&mut self.out_raw_scratch[..needed], 2, out_max)
+        else {
+            return false;
+        };
+        if let Ok((_in_used, out_written)) =
+            resampler.process_into_buffer(&in_adapter, &mut out_adapter, None)
+        {
+            let out_slice: &[[f32; 2]] =
+                bytemuck::cast_slice(&self.out_raw_scratch[..out_written * 2]);
+            self.out_buffer.clear();
+            self.out_buffer.extend_from_slice(out_slice);
+            self.out_idx = 0;
+            true
+        } else {
+            false
         }
     }
 
@@ -513,28 +660,11 @@ impl AsrcPllEngine {
             self.chunk_scratch
                 .extend(self.pending_interleaved.drain(..required * 2));
 
-            if let Ok(adapter) = rubato::audioadapter_buffers::direct::InterleavedSlice::new(
-                &self.chunk_scratch,
-                2,
-                required,
-            ) {
-                if let Some(resampler) = self.resampler.as_mut()
-                    && let Ok(result) = resampler.process(&adapter, None)
-                {
-                    let out_vec = result.take_data();
-                    let out_slice: &[[f32; 2]] = bytemuck::cast_slice(&out_vec);
-
-                    self.out_buffer.clear();
-                    self.out_buffer.extend_from_slice(out_slice);
-                    self.out_idx = 0;
-
-                    while self.out_idx < self.out_buffer.len() {
-                        let sample = self.out_buffer[self.out_idx];
-                        self.out_idx += 1;
-                        out.push((sample[0], sample[1]));
-                    }
-                } else {
-                    break;
+            if self.process_chunk_scratch(required) {
+                while self.out_idx < self.out_buffer.len() {
+                    let sample = self.out_buffer[self.out_idx];
+                    self.out_idx += 1;
+                    out.push((sample[0], sample[1]));
                 }
             } else {
                 break;
@@ -592,7 +722,11 @@ mod tests {
         assert!((engine.sample_rate - 48_000.0).abs() < f32::EPSILON);
 
         // The displaced table is queued for the worker, not dropped in the callback.
-        assert_eq!(handoff.reclaim(), 1, "the old table was freed on the wrong thread");
+        assert_eq!(
+            handoff.reclaim(),
+            1,
+            "the old table was freed on the wrong thread"
+        );
         let (built, adopted, refused) = handoff.counters();
         assert_eq!((built, adopted, refused), (1, 1, 0));
     }
@@ -715,7 +849,11 @@ mod tests {
             assert_eq!(owned.len(), into.len(), "block {block}");
             for (i, (o, n)) in owned.iter().zip(&into).enumerate() {
                 assert_eq!(o.0.to_bits(), n.0.to_bits(), "block {block} frame {i} left");
-                assert_eq!(o.1.to_bits(), n.1.to_bits(), "block {block} frame {i} right");
+                assert_eq!(
+                    o.1.to_bits(),
+                    n.1.to_bits(),
+                    "block {block} frame {i} right"
+                );
             }
             total += into.len();
         }
@@ -763,6 +901,95 @@ mod tests {
             out.capacity(),
             settled,
             "capacity still growing after warm-up, so this still allocates per call"
+        );
+    }
+
+    #[test]
+    fn positive_ppm_consumes_more_input_frames_across_streaming_and_rubato() {
+        for mode in [AsrcMode::PolyphaseSinc, AsrcMode::HighResolution] {
+            let mut engine = AsrcPllEngine::new(48_000.0);
+            engine.set_mode(mode);
+            engine.set_ratio(48_000.0, 48_000.0);
+            engine.set_ppm_offset(2_000.0); // +0.2% speedup
+
+            let mut fetched = 0usize;
+            for _ in 0..4_800 {
+                let _ = engine.process_sample(|| {
+                    fetched += 1;
+                    (0.1, -0.1)
+                });
+            }
+            assert!(
+                fetched > 4_804,
+                "mode {mode:?} with +2000 ppm should consume ~4810 inputs for 4800 outputs, got {fetched}"
+            );
+        }
+    }
+
+    #[test]
+    fn interpolated_streaming_sinc_maintains_pure_tone_snr_under_fractional_drift() {
+        let mut engine = AsrcPllEngine::new(48_000.0);
+        engine.set_mode(AsrcMode::PolyphaseSinc);
+        engine.set_ratio(48_000.0, 48_000.0);
+        engine.set_ppm_offset(350.0);
+
+        let mut idx = 0usize;
+        let w = 2.0 * core::f64::consts::PI * 997.0 / 48_000.0;
+        // Settle initial half-window group delay (~15 samples).
+        for _ in 0..64 {
+            let _ = engine.process_sample(|| {
+                let s = (w * idx as f64).sin();
+                idx += 1;
+                (s, s)
+            });
+        }
+
+        // Fit ideal shifted sine energy vs residual quantization error over 512 samples.
+        let step = 1.0 + 350e-6;
+        let mut sig_energy = 0.0f64;
+        let mut err_energy = 0.0f64;
+        // Estimate exact phase offset at sample 0 of the measurement window.
+        let mut outputs = Vec::with_capacity(512);
+        for _ in 0..512 {
+            outputs.push(
+                engine
+                    .process_sample(|| {
+                        let s = (w * idx as f64).sin();
+                        idx += 1;
+                        (s, s)
+                    })
+                    .0,
+            );
+        }
+        // Best linear combination of cos/sin at drifted angular frequency checks distortion + noise.
+        let w_out = w * step;
+        let mut cc = 0.0;
+        let mut ss = 0.0;
+        let mut cs = 0.0;
+        let mut cy = 0.0;
+        let mut sy = 0.0;
+        for (n, &y) in outputs.iter().enumerate() {
+            let c = (w_out * n as f64).cos();
+            let s = (w_out * n as f64).sin();
+            cc += c * c;
+            ss += s * s;
+            cs += c * s;
+            cy += c * y;
+            sy += s * y;
+            sig_energy += y * y;
+        }
+        let det = cc * ss - cs * cs;
+        let a = (ss * cy - cs * sy) / det;
+        let b = (cc * sy - cs * cy) / det;
+        for (n, &y) in outputs.iter().enumerate() {
+            let fit = a * (w_out * n as f64).cos() + b * (w_out * n as f64).sin();
+            let err = y - fit;
+            err_energy += err * err;
+        }
+        let snr_db = 10.0 * (sig_energy / err_energy.max(1e-18)).log10();
+        assert!(
+            snr_db > 75.0,
+            "interpolated StreamingSinc SFDR/SNR too low under drift: {snr_db:.2} dB"
         );
     }
 }

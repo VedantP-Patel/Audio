@@ -14,7 +14,7 @@ name = "hifi-streamer-desktop-bin"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
@@ -30,6 +30,7 @@ rand_core = { version = "0.6", features = ["std", "getrandom"] }
 getrandom = "0.2.10"
 crossbeam-queue = "0.3.11"
 socket2 = { version = "0.5.4", features = ["all"] }
+if-addrs = "0.15.0"
 hifi-core = { path = "../hifi-core" }
 crossbeam-channel = "0.5.16"
 mdns-sd = "0.20.3"

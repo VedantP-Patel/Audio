@@ -44,19 +44,20 @@
             --shadow-inset: inset -4px -4px 8px rgba(255, 255, 255, 0.04), inset 4px 4px 9px rgba(0, 0, 0, 0.65);
             --shadow-inset-sm: inset -2px -2px 5px rgba(255, 255, 255, 0.035), inset 2px 2px 6px rgba(0, 0, 0, 0.6);
 
-            --indigo: #6366f1;
+            --indigo: #4f46e5;
+            --indigo-text: #818cf8;
             --teal: #22d3ee;
             --coral: #f43f5e;
             --amber: #f59e0b;
             --green: #22c55e;
             --text: #f8fafc;
-            --text2: #94a3b8;
-            --text3: #475569;
+            --text2: #cbd5e1;
+            --text3: #8292aa;
 
-            --sidebar-w: 280px;
-            --right-w: 290px;
-            --bar-h: 72px;
-            --radius: 20px;
+            --sidebar-w: 268px;
+            --right-w: 280px;
+            --bar-h: 64px;
+            --radius: 18px;
             --radius-sm: 12px;
         }
 
@@ -81,7 +82,8 @@
 
             --text: #0f172a;
             --text2: #334155;
-            --text3: #64748b;
+            --text3: #475569;
+            --indigo-text: #4338ca;
         }
 
         .sidebar:not(.open) {
@@ -251,12 +253,12 @@
         .sidebar-inner {
             flex: 1;
             overflow-y: auto;
-            padding: 1.25rem 1.1rem;
+            padding: 0.95rem 0.95rem;
             display: flex;
             flex-direction: column;
-            gap: 1.4rem;
+            gap: 0.95rem;
             scrollbar-width: thin;
-            scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+            scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
         }
 
         .sidebar-inner::-webkit-scrollbar {
@@ -264,29 +266,29 @@
         }
 
         .sidebar-inner::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.12);
             border-radius: 5px;
         }
 
         .sb-section-label {
-            font-size: 0.65rem;
+            font-size: 0.72rem;
             font-weight: 800;
             letter-spacing: 0.12em;
             text-transform: uppercase;
             color: var(--text3);
-            margin-bottom: 0.5rem;
+            margin-bottom: 0.4rem;
         }
 
         /* Preset Cards (Tactile Hardware Selector Pads) */
         .sb-presets {
             display: flex;
             flex-direction: column;
-            gap: 0.65rem;
+            gap: 0.45rem;
         }
 
         .sb-preset-card {
             border-radius: var(--radius-sm);
-            padding: 0.85rem 1rem;
+            padding: 0.62rem 0.85rem;
             cursor: pointer;
             transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
             position: relative;
@@ -294,23 +296,31 @@
             background: var(--surface);
             box-shadow: var(--shadow-raised-sm);
             border: 1px solid var(--border);
-            opacity: 0.8;
+            opacity: 0.85;
         }
 
         .sb-preset-card:nth-child(1) {
-            --pa: #f43f5e;
+            --pa: #10b981;
         }
 
         .sb-preset-card:nth-child(2) {
-            --pa: #a78bfa;
+            --pa: #f43f5e;
         }
 
         .sb-preset-card:nth-child(3) {
-            --pa: #22d3ee;
+            --pa: #a78bfa;
         }
 
         .sb-preset-card:nth-child(4) {
-            --pa: #f59e0b;
+            --pa: #22d3ee;
+        }
+
+        button:focus-visible,
+        select:focus-visible,
+        input:focus-visible,
+        .sb-preset-card:focus-visible {
+            outline: 2px solid var(--teal);
+            outline-offset: 2px;
         }
 
         .sb-preset-card::before {
@@ -345,7 +355,7 @@
         }
 
         .sb-preset-tier {
-            font-size: 0.62rem;
+            font-size: 0.7rem;
             font-weight: 800;
             text-transform: uppercase;
             letter-spacing: 0.08em;
@@ -376,7 +386,7 @@
 
         .form-label {
             display: block;
-            font-size: 0.64rem;
+            font-size: 0.72rem;
             font-weight: 700;
             color: var(--text3);
             text-transform: uppercase;
@@ -484,9 +494,9 @@
             grid-column: 2;
             grid-row: 1;
             overflow-y: auto;
-            padding: 1.75rem;
+            padding: 1.15rem 1.4rem;
             scrollbar-width: thin;
-            scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+            scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
         }
 
         .main-content::-webkit-scrollbar {
@@ -494,7 +504,7 @@
         }
 
         .main-content::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.12);
             border-radius: 6px;
         }
 
@@ -502,22 +512,22 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 1.1rem;
+            margin-bottom: 0.75rem;
             flex-wrap: wrap;
             gap: 0.5rem;
         }
 
         .section-hdr-title {
             font-family: 'Space Grotesk', sans-serif;
-            font-size: 1.12rem;
+            font-size: 1.05rem;
             font-weight: 700;
             display: flex;
             align-items: center;
-            gap: 0.55rem;
+            gap: 0.5rem;
         }
 
         .section-hdr-sub {
-            font-size: 0.78rem;
+            font-size: 0.76rem;
             color: var(--text3);
         }
 
@@ -534,8 +544,8 @@
 
         /* Oscilloscope (Deep Recessed Monitor Bezel) */
         .osc-card {
-            padding: 1.5rem;
-            margin-bottom: 1.5rem;
+            padding: 1rem 1.15rem;
+            margin-bottom: 1rem;
         }
 
         .canvas-wrap {
@@ -545,8 +555,9 @@
             border-radius: 14px;
             overflow: hidden;
             position: relative;
-            height: 220px;
-            margin-bottom: 1.25rem;
+            padding: 0.4rem;
+            height: clamp(138px, 21vh, 185px);
+            margin-bottom: 0.85rem;
         }
 
         [data-theme="light"] .canvas-wrap {
@@ -568,7 +579,7 @@
             display: flex;
             gap: 1.2rem;
             align-items: center;
-            font-size: 0.68rem;
+            font-size: 0.72rem;
             font-weight: 600;
             color: var(--text3);
             text-transform: uppercase;
@@ -646,9 +657,15 @@
         /* Telemetry Stat Tiles */
         .stats-row {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 1rem;
-            margin-bottom: 1.5rem;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 0.75rem;
+            margin-bottom: 1.05rem;
+        }
+
+        @media (max-width: 1020px) {
+            .stats-row {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
         }
 
         .stat-tile {
@@ -656,32 +673,43 @@
             box-shadow: var(--shadow-raised-sm);
             border: 1px solid var(--border);
             border-radius: var(--radius-sm);
-            padding: 1.1rem;
+            padding: 0.78rem 0.65rem;
             text-align: center;
             transition: all 0.25s;
+            min-width: 0;
         }
 
         .stat-tile:hover {
             box-shadow: var(--shadow-raised);
-            transform: translateY(-3px);
+            transform: translateY(-2px);
             border-color: var(--border-a);
         }
 
         .stat-num {
             font-family: 'Space Grotesk', sans-serif;
-            font-size: 1.5rem;
+            font-size: 1.25rem;
             font-weight: 700;
             color: var(--text);
-            line-height: 1.1;
-            margin-bottom: 0.25rem;
+            line-height: 1.15;
+            margin-bottom: 0.2rem;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .stat-lbl {
-            font-size: 0.68rem;
+            font-size: 0.72rem;
             font-weight: 600;
             color: var(--text3);
             text-transform: uppercase;
             letter-spacing: 0.06em;
+        }
+
+        .bar-metric-val,
+        #vuTextLeft,
+        #vuTextRight {
+            font-variant-numeric: tabular-nums;
         }
 
         /* Listener Grid */
@@ -729,7 +757,7 @@
         }
 
         .rp-section-label {
-            font-size: 0.65rem;
+            font-size: 0.72rem;
             font-weight: 800;
             letter-spacing: 0.12em;
             text-transform: uppercase;
@@ -770,7 +798,7 @@
         }
 
         .hub-card-name {
-            font-size: 0.68rem;
+            font-size: 0.72rem;
             color: var(--text3);
             text-transform: uppercase;
             margin-bottom: 0.55rem;
@@ -826,7 +854,7 @@
             background: var(--surface);
             box-shadow: var(--shadow-raised-sm);
             border: 1px solid var(--border);
-            color: var(--indigo);
+            color: var(--indigo-text);
             padding: 0.6rem;
             border-radius: 8px;
             font-size: 0.78rem;
@@ -895,7 +923,7 @@
         }
 
         .tip-sub {
-            font-size: 0.68rem;
+            font-size: 0.72rem;
             font-weight: 700;
             text-transform: uppercase;
             letter-spacing: 0.05em;
@@ -1049,7 +1077,7 @@
         }
 
         .bar-metric-lbl {
-            font-size: 0.62rem;
+            font-size: 0.7rem;
             font-weight: 600;
             color: var(--text3);
             text-transform: uppercase;
@@ -1404,7 +1432,10 @@
                     </svg>
                     Portal
                 </a>
-                <span class="sidebar-title"> Studio</span>
+                <span class="sidebar-title" style="display:inline-flex;align-items:center;gap:0.45rem;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2.2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+                    Studio
+                </span>
             </div>
 
             <div class="sidebar-inner">
@@ -1412,17 +1443,22 @@
                 <div>
                     <div class="sb-section-label">Configuration Presets</div>
                     <div class="sb-presets">
-                        <div class="sb-preset-card active" role="radio" tabindex="0" aria-checked="true" onclick="applyPreset('float32','native',this)">
-                            <div class="sb-preset-tier"> Native Bit-Perfect</div>
+                        <div class="sb-preset-card active" role="radio" tabindex="0" aria-checked="true" onclick="applyPreset('auto','native',this)">
+                            <div class="sb-preset-tier">Studio Adaptive</div>
+                            <div class="sb-preset-name">Auto (24-Bit PCM / Dynamic Opus)</div>
+                        </div>
+
+                        <div class="sb-preset-card" role="radio" tabindex="0" aria-checked="false" onclick="applyPreset('float32','native',this)">
+                            <div class="sb-preset-tier">Native Bit-Perfect</div>
                             <div class="sb-preset-name">32-Bit Float (Zero Quantization Loss)</div>
                         </div>
 
                         <div class="sb-preset-card" role="radio" tabindex="0" aria-checked="false" onclick="applyPreset('int24','192000',this)">
-                            <div class="sb-preset-tier"> Studio Master</div>
+                            <div class="sb-preset-tier">Studio Master</div>
                             <div class="sb-preset-name">24-Bit Studio PCM</div>
                         </div>
                         <div class="sb-preset-card" role="radio" tabindex="0" aria-checked="false" onclick="applyPreset('int16','48000',this)">
-                            <div class="sb-preset-tier"> Lowest Latency</div>
+                            <div class="sb-preset-tier">Lowest Latency</div>
                             <div class="sb-preset-name">16-Bit Fast Broadcast</div>
                         </div>
                     </div>
@@ -1453,7 +1489,7 @@
                                 </label>
                                 <input type="checkbox" id="nativeDesktopBypass" style="width:1.15rem; height:1.15rem; accent-color:#f59e0b; cursor:pointer;" checked onchange="updateBypassHelperText(this.checked)">
                             </div>
-                            <div id="bypassHelperText" style="font-size:0.7rem; color:var(--text2); line-height:1.45;">
+                            <div id="bypassHelperText" style="font-size:0.75rem; color:var(--text2); line-height:1.45;">
                                 <strong>Active:</strong> Direct UDP Multicast to Desktop &amp; Native Android Receiver. <em>(Uncheck to stream to mobile web browsers).</em>
                             </div>
                         </div>
@@ -1467,12 +1503,12 @@
                             <div class="form-group">
                                 <label class="form-label" for="audioFormat">Bit-Depth / Format</label>
                                 <select id="audioFormat" class="sb-select">
-                                    <option value="float32" selected> 32-Bit Float (Native Bit-Perfect &amp; Zero Loss)</option>
-
-                                    <option value="int24"> 24-Bit Studio PCM</option>
-                                    <option value="int16"> 16-Bit PCM</option>
-                                    <option value="opus"> Opus 256 kbps (Quality)</option>
-                                    <option value="opus_lowlatency"> Opus 96 kbps (Low Delay)</option>
+                                    <option value="auto" selected>Auto (24-Bit Lossless &rarr; Dynamic Opus)</option>
+                                    <option value="float32">32-Bit Float (Native Bit-Perfect &amp; Zero Loss)</option>
+                                    <option value="int24">24-Bit Studio PCM</option>
+                                    <option value="int16">16-Bit PCM</option>
+                                    <option value="opus">Opus 320 kbps (Fullband Quality)</option>
+                                    <option value="opus_lowlatency">Opus 256 kbps (Low Delay)</option>
                                 </select>
                             </div>
                             <div class="form-group">
@@ -1501,16 +1537,14 @@
                             <span id="volumeValueLabel" style="font-size:0.8rem; font-weight:700; color:var(--text); font-variant-numeric: tabular-nums;">100%</span>
                         </div>
                         <input type="range" id="masterVolumeSlider" min="0" max="100" value="100" style="width:100%; accent-color:#6366f1; cursor:pointer;" oninput="updateMasterVolume(this.value)">
-                        <div style="font-size:0.65rem; color:var(--text2); margin-top:0.4rem; text-align:center;">Real-time sync to all Receivers</div>
+                        <div style="font-size:0.72rem; color:var(--text2); margin-top:0.4rem; text-align:center;">Real-time sync to all Receivers</div>
                     </div>
                 </div>
 
                 <!-- Info -->
                 <div class="sb-info">
-                    <div class="sb-info-title"> Native 32-Bit Float Pipeline</div>
-                    <p>Web Audio natively processes in 32-bit float end-to-end. 32-Bit Float mode delivers exact
-                        bit-perfect precision with zero conversion loss. Echo cancellation, noise suppression &amp; AGC
-                        are bypassed.</p>
+                    <div class="sb-info-title" id="activePipelineTitle">Hardware WASAPI Direct Pipeline</div>
+                    <p id="activePipelineDesc">Direct 24-bit loopback capture for 1&ndash;4 clean receivers, scaling automatically to Fullband Opus packet aggregation for larger wireless groups.</p>
                 </div>
 
 
@@ -1527,7 +1561,9 @@
 
         <!-- Mobile header -->
         <div class="mob-hdr" id="mobHdr">
-            <button class="mob-menu" onclick="openSidebar()" aria-label="Open Settings Sidebar"></button>
+            <button class="mob-menu" onclick="openSidebar()" aria-label="Open Settings Sidebar" style="display:inline-flex;align-items:center;justify-content:center;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+            </button>
             <div class="mob-tabs"
                 style="display:flex;align-items:center;gap:0.4rem;margin-left:0.3rem;background:rgba(0,0,0,0.35);padding:0.25rem;border-radius:8px;border:1px solid var(--border);">
                 <button class="mob-tab-btn" id="mobTabStudio" onclick="switchMobView('studio', this)"
@@ -1541,40 +1577,39 @@
 
         <!--  Main Content  -->
         <main class="main-content" style="display:flex;flex-direction:column;">
-            <div class="main-inner-pad" style="padding:1.5rem;flex:1;">
+            <div class="main-inner-pad" style="flex:1;">
 
                 <!-- Oscilloscope -->
                 <div class="section-hdr">
-                    <div class="section-hdr-title"> Live Studio Monitor</div>
+                    <div class="section-hdr-title">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+                        Live Studio Monitor
+                    </div>
                     <div class="section-hdr-sub">Dual L/R stereo oscilloscope &amp; diagnostics</div>
                 </div>
                 <div class="glass-card osc-card">
                     <div class="canvas-wrap">
                         <div class="canvas-legend">
                             <span>Stereo Waveform</span>
-                            <span class="leg"><span class="leg-dot" style="background:var(--indigo);"></span>Left
-                                CH</span>
-                            <span class="leg"><span class="leg-dot" style="background:var(--teal);"></span>Right
-                                CH</span>
+                            <span class="leg"><span class="leg-dot" style="background:var(--indigo);"></span>Left CH</span>
+                            <span class="leg"><span class="leg-dot" style="background:var(--teal);"></span>Right CH</span>
                             <button onclick="toggleBroadcasterVizMode(this)"
-                                style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.68rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; margin-left:8px; transition:all 0.2s;">
+                                style="background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:var(--text2); font-size:0.72rem; font-weight:700; padding:0.25rem 0.55rem; cursor:pointer; margin-left:8px; transition:all 0.2s;">
                                 Mode: Spectrum</button>
                         </div>
-                        <canvas id="visualizerCanvas" width="800" height="220"></canvas>
+                        <canvas id="visualizerCanvas" width="800" height="185"></canvas>
                     </div>
                     <div class="vu-row">
                         <div class="vu-box">
                             <div class="vu-hdr"><span>Left Channel (0) <span id="vuClipLeft"
-                                        style="display:none;color:#ef4444;font-weight:800;font-size:0.75rem;">™
-                                        CLIP</span></span><span id="vuTextLeft">- dB</span></div>
+                                        style="display:none;color:#ef4444;font-weight:800;font-size:0.75rem;">CLIP</span></span><span id="vuTextLeft">- dB</span></div>
                             <div class="vu-track">
                                 <div id="vuBarLeft" class="vu-fill vu-l"></div>
                             </div>
                         </div>
                         <div class="vu-box">
                             <div class="vu-hdr"><span>Right Channel (1) <span id="vuClipRight"
-                                        style="display:none;color:#ef4444;font-weight:800;font-size:0.75rem;">™
-                                        CLIP</span></span><span id="vuTextRight">- dB</span></div>
+                                        style="display:none;color:#ef4444;font-weight:800;font-size:0.75rem;">CLIP</span></span><span id="vuTextRight">- dB</span></div>
                             <div class="vu-track">
                                 <div id="vuBarRight" class="vu-fill vu-r"></div>
                             </div>
@@ -1593,15 +1628,15 @@
                         <div class="stat-lbl">UDP Throughput</div>
                     </div>
                     <div class="stat-tile">
-                        <div id="metricFormat" class="stat-num" style="font-size:1rem;">32-Bit Float</div>
+                        <div id="metricFormat" class="stat-num" style="font-size:0.95rem;">Auto Ready</div>
                         <div class="stat-lbl">Active Format</div>
                     </div>
                     <div class="stat-tile">
-                        <div id="metricPeak" class="stat-num" style="font-size:1rem;color:#10b981;">- dBFS</div>
+                        <div id="metricPeak" class="stat-num" style="font-size:1.1rem;color:#10b981;">- dBFS</div>
                         <div class="stat-lbl">Peak Level</div>
                     </div>
                     <div class="stat-tile">
-                        <div id="metricLufs" class="stat-num" style="font-size:1rem;color:#3b82f6;">- LUFS</div>
+                        <div id="metricLufs" class="stat-num" style="font-size:1.1rem;color:#3b82f6;">- LUFS</div>
                         <div class="stat-lbl">Short-Term LUFS</div>
                     </div>
                 </div>
@@ -1609,9 +1644,10 @@
                 <!-- Listeners -->
                 <div class="section-hdr">
                     <div class="section-hdr-title">
-                         Connected Listeners
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--indigo)" stroke-width="2.2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+                        Connected Listeners
                         <span id="listenerCountBadge"
-                            style="font-size:0.7rem;font-weight:700;background:rgba(100,116,139,0.15);border:1px solid rgba(100,116,139,0.25);color:#94a3b8;padding:0.15rem 0.6rem;border-radius:20px;margin-left:0.25rem;">0</span>
+                            style="font-size:0.7rem;font-weight:700;background:rgba(100,116,139,0.15);border:1px solid rgba(100,116,139,0.25);color:#94a3b8;padding:0.15rem 0.6rem;border-radius:20px;margin-left:0.25rem;font-variant-numeric:tabular-nums;">0</span>
                     </div>
                     <button id="disconnectAllBtn" onclick="disconnectAllListeners()"
                         style="display:none;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.3);color:#f87171;padding:0.35rem 0.85rem;border-radius:7px;font-size:0.75rem;font-weight:700;cursor:pointer;font-family:'Inter',sans-serif;">
@@ -1632,35 +1668,40 @@
 
             <!-- Network Hub -->
             <div>
-                <div class="rp-section-label"> Network Hub <span></span></div>
-                <p style="font-size:0.74rem;color:var(--text2);line-height:1.5;margin-bottom:0.5rem;">Open on your
-                    mobile device to connect as listener.</p>
-                <button class="hub-copy-all-btn" id="copyAllBtn" onclick="copyAllUrls()"> Copy All URLs</button>
+                <div class="rp-section-label">Network Hub <span></span></div>
+                <p style="font-size:0.74rem;color:var(--text2);line-height:1.45;margin-bottom:0.5rem;">Open on your mobile device to connect as listener.</p>
+                <button class="hub-copy-all-btn" id="copyAllBtn" onclick="copyAllUrls()">Copy All URLs</button>
                 <div id="networkHubGrid">
-                    <div style="color:var(--text3);font-size:0.78rem;">Scanning adapters...</div>
+                    <div style="color:var(--text2);font-size:0.78rem;">Scanning adapters...</div>
                 </div>
             </div>
 
             <!-- Setup Tips -->
             <div>
-                <div class="rp-section-label"> Setup Tips <span></span></div>
+                <div class="rp-section-label">Setup Tips <span></span></div>
 
                 <div class="tip-card" style="border-color:rgba(245,158,11,0.2);">
-                    <div class="tip-title"> USB Tethering</div>
+                    <div class="tip-title">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2.2"><rect x="7" y="2" width="10" height="20" rx="2"></rect><line x1="12" y1="18" x2="12" y2="18.01"></line></svg>
+                        USB Tethering
+                    </div>
                     <div class="tip-sub" style="color:var(--amber);">Lowest Latency</div>
                     <ol>
                         <li>Plug phone via USB</li>
-                        <li>Settings ™ USB Tethering ON</li>
+                        <li>Settings &rarr; USB Tethering ON</li>
                         <li>Copy <code>USB</code> URL from hub</li>
                         <li>Open on phone &amp; Connect</li>
                     </ol>
                 </div>
                 <div class="tip-card" style="border-color:rgba(34,211,238,0.2);">
-                    <div class="tip-title"> Audio Quality</div>
+                    <div class="tip-title">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2.2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+                        Audio Quality
+                    </div>
                     <div class="tip-sub" style="color:var(--teal);">Best Setup</div>
                     <ul>
-                        <li>Use <code>32-Bit Float</code> for Dolby/Nahimic</li>
-                        <li>Set rate to <code>Native</code></li>
+                        <li><code>Auto</code> holds 24-bit PCM for 1&ndash;4 devices</li>
+                        <li>Set clock to <code>Auto-Match OS Rate</code></li>
                         <li>USB Tethering = lowest latency</li>
                         <li>Add to Home Screen for PWA</li>
                     </ul>
@@ -1692,13 +1733,13 @@
                 <span id="statusText">Studio Offline</span>
                 <span id="qosBadge" style="display:none;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--teal);font-weight:700;">AUTO-QOS</span>
                 <span id="hitlessBadge" style="display:none;background:rgba(59,130,246,0.15);border:1px solid rgba(59,130,246,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--cyan);font-weight:700;">HITLESS 2022-7</span>
-                <span id="e2eeBadge" style="display:none;background:rgba(217,70,239,0.15);border:1px solid rgba(217,70,239,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--fuchsia);font-weight:700;">™ E2EE SECURED</span>
+                <span id="e2eeBadge" style="display:none;background:rgba(217,70,239,0.15);border:1px solid rgba(217,70,239,0.4);padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;color:var(--fuchsia);font-weight:700;">E2EE SECURED</span>
             </div>
 
             <div id="pinBadgeWrap"
-                style="display:none;align-items:center;gap:0.4rem;background:rgba(34,211,238,0.15);border:1px solid rgba(34,211,238,0.4);padding:0.35rem 0.8rem;border-radius:20px;font-family:monospace;color:var(--teal);font-weight:700;font-size:0.95rem;cursor:pointer;"
+                style="display:none;align-items:center;gap:0.4rem;background:rgba(34,211,238,0.15);border:1px solid rgba(34,211,238,0.4);padding:0.3rem 0.75rem;border-radius:20px;font-family:monospace;color:var(--teal);font-weight:700;font-size:0.9rem;cursor:pointer;"
                 onclick="copyPin(this)" title="Click to copy PIN">
-                <span> PIN:</span>
+                <span>PIN:</span>
                 <span id="activePinText">-----</span>
             </div>
 

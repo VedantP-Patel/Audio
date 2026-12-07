@@ -91,15 +91,7 @@ fn a_packet_carries_stamps_from_capture_to_render() {
         &None,
     );
 
-    hifi_core::packet::parse_audio_packet(
-        &packet,
-        &ring,
-        None,
-        None,
-        seq,
-        &mut last_seq,
-        recv_us,
-    );
+    hifi_core::packet::parse_audio_packet(&packet, &ring, None, None, seq, &mut last_seq, recv_us);
 
     // Open the pre-buffer gate by hand. One packet is 5 ms of audio against a default
     // target of 12 ms — A1 made `record_network_delay` leave the target alone until it
@@ -109,7 +101,8 @@ fn a_packet_carries_stamps_from_capture_to_render() {
     // would work too, but the gate is not what this test is about, and the trim loop
     // inside it *discards* chunks — which would silently be why no `Dequeue` stamp
     // appeared.
-    ring.playback_started.store(true, std::sync::atomic::Ordering::Relaxed);
+    ring.playback_started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 
     // Drain the ring the way the Oboe callback does, then stamp `Render` as that
     // callback would. There is no Oboe here, so this is the one stamp the test
@@ -159,7 +152,9 @@ fn a_packet_carries_stamps_from_capture_to_render() {
         .collect();
     assert_eq!(
         stamped,
-        vec!["capture", "receive", "decode", "enqueue", "dequeue", "render"],
+        vec![
+            "capture", "receive", "decode", "enqueue", "dequeue", "render"
+        ],
         "the receive-side chain is not what the stamp sites should produce"
     );
 
@@ -168,7 +163,8 @@ fn a_packet_carries_stamps_from_capture_to_render() {
     // `transmit->receive` is the leg that would normally carry this, and it cannot
     // be computed at all on the receive side — see the stage set asserted above.
     assert_eq!(
-        t.at_us[Stage::Receive.index()].and_then(|r| t.at_us[Stage::Capture.index()].map(|c| r - c)),
+        t.at_us[Stage::Receive.index()]
+            .and_then(|r| t.at_us[Stage::Capture.index()].map(|c| r - c)),
         Some(4_000),
         "the planted network interval was not recovered"
     );

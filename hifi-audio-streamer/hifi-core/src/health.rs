@@ -138,6 +138,9 @@ pub struct StreamHealth {
     /// `getStreamStatsNative`'s "drops" figure was misleading as a loss readout.
     pub dropped_frames: u64,
     pub underruns: u64,
+    pub output_latency_ms: f64,
+    pub sync_error_us: i64,
+    pub group_delay_ms: u64,
     /// Loss since the previous snapshot, per second. `None` on the first snapshot,
     /// because one sample is not a rate — and reporting 0 there would claim a clean
     /// link before anything had been measured, which is the C3 defect class exactly.
@@ -185,6 +188,9 @@ impl StreamHealth {
             max_dwell_ms: link.max_dwell_us.load(Ordering::Relaxed) as f64 / 1000.0,
             dropped_frames: ring.dropped_frames.load(Ordering::Relaxed) as u64,
             underruns: ring.underruns.load(Ordering::Relaxed) as u64,
+            output_latency_ms: ring.output_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            sync_error_us: ring.sync_error_us.load(Ordering::Relaxed),
+            group_delay_ms: ring.group_playout_delay_us.load(Ordering::Relaxed) / 1000,
             loss_per_sec,
         }
     }
@@ -236,7 +242,8 @@ impl StreamHealth {
             "{{\"state\":\"{}\",\"playing\":{},\"sampleRate\":{},\"format\":\"{}\",\
              \"bufferedMs\":{:.2},\"targetMs\":{:.1},\"stddevMs\":{:.2},\"driftPpm\":{},\
              \"packets\":{},\"lostPackets\":{},\"gapSkips\":{},\"resyncs\":{},\
-             \"maxDwellMs\":{:.2},\"droppedFrames\":{},\"underruns\":{},\"lossPerSec\":",
+             \"maxDwellMs\":{:.2},\"droppedFrames\":{},\"underruns\":{},\
+             \"outputLatencyMs\":{:.2},\"syncErrorUs\":{},\"groupDelayMs\":{},\"lossPerSec\":",
             self.state.label(),
             self.playing,
             self.sample_rate,
@@ -252,6 +259,9 @@ impl StreamHealth {
             self.max_dwell_ms,
             self.dropped_frames,
             self.underruns,
+            self.output_latency_ms,
+            self.sync_error_us,
+            self.group_delay_ms,
         );
         match self.loss_per_sec {
             Some(r) => {

@@ -822,13 +822,7 @@ impl Aggregator {
                     }
                 }
                 None => {
-                    let _ = writeln!(
-                        s,
-                        "{:<20} {:<34} {:>7}",
-                        label,
-                        leg.describes(),
-                        "no data"
-                    );
+                    let _ = writeln!(s, "{:<20} {:<34} {:>7}", label, leg.describes(), "no data");
                 }
             }
         }
@@ -1043,13 +1037,21 @@ mod tests {
         t.stamp(1, Stage::Render, r(28_400));
 
         let p = t.snapshot().pop().unwrap();
-        assert_eq!(p.leg_us(Leg::ALL[1]), Some(1_000), "sender-side leg unaffected");
+        assert_eq!(
+            p.leg_us(Leg::ALL[1]),
+            Some(1_000),
+            "sender-side leg unaffected"
+        );
         assert_eq!(
             p.leg_us(Leg::ALL[2]),
             Some(1_000),
             "the cross-host leg is the one the skew applies to"
         );
-        assert_eq!(p.leg_us(Leg::ALL[5]), Some(20_000), "receive-side leg unaffected");
+        assert_eq!(
+            p.leg_us(Leg::ALL[5]),
+            Some(20_000),
+            "receive-side leg unaffected"
+        );
         assert_eq!(p.total_us(), Some(28_400));
     }
 
@@ -1073,7 +1075,10 @@ mod tests {
             t.begin(s, 2_000_000 + u64::from(s as u32) * 1000);
         }
         let snap = t.snapshot();
-        assert!(!snap.iter().any(|p| p.seq == 1), "the evicted record is gone");
+        assert!(
+            !snap.iter().any(|p| p.seq == 1),
+            "the evicted record is gone"
+        );
         let p = snap.iter().find(|p| p.seq == 65).unwrap();
         // Neither of packet 1's stamps leaked into packet 65.
         assert_eq!(p.at_us[Stage::Render.index()], None);
@@ -1169,7 +1174,9 @@ mod tests {
         // the mapping must never go backwards — a non-monotonic bucketing makes
         // percentiles quietly wrong rather than obviously wrong.
         let mut prev = 0usize;
-        for v in [0u64, 1, 63, 64, 65, 127, 128, 1_000, 48_000, 1_000_000, 60_000_000] {
+        for v in [
+            0u64, 1, 63, 64, 65, 127, 128, 1_000, 48_000, 1_000_000, 60_000_000,
+        ] {
             let b = Histogram::bucket_of(v);
             assert!(b >= prev, "bucket_of({v}) went backwards");
             prev = b;
@@ -1216,14 +1223,23 @@ mod tests {
         let t = LatencyTrace::new(128);
         t.arm(true);
         for seq in 1..=50 {
-            run_packet(&t, seq, 1_000_000 + seq * 2670, [10_000, 2_000, 1_000, 500, 100, 18_000, 400]);
+            run_packet(
+                &t,
+                seq,
+                1_000_000 + seq * 2670,
+                [10_000, 2_000, 1_000, 500, 100, 18_000, 400],
+            );
         }
         let mut agg = Aggregator::new();
         agg.extend(&t.snapshot());
 
         let total = agg.total().unwrap();
         assert_eq!(total.count, 50);
-        assert!((total.mean_ms - 32.0).abs() < 0.1, "mean was {}", total.mean_ms);
+        assert!(
+            (total.mean_ms - 32.0).abs() < 0.1,
+            "mean was {}",
+            total.mean_ms
+        );
 
         let json = agg.to_json();
         assert!(json.contains("\"enqueue->dequeue\""));
@@ -1305,7 +1321,10 @@ mod tests {
 
         let before = t.snapshot();
         let csv = stamps_csv(&before);
-        assert!(csv.starts_with("seq,stage,us\n"), "the header row is the probe's");
+        assert!(
+            csv.starts_with("seq,stage,us\n"),
+            "the header row is the probe's"
+        );
 
         let replay = LatencyTrace::new(64);
         replay.arm(true);
@@ -1359,7 +1378,13 @@ mod tests {
         let csv = stamps_csv(&t.snapshot());
         let rows: Vec<&str> = csv.lines().filter(|l| l.starts_with("3,")).collect();
         assert_eq!(rows, vec!["3,capture,1000000", "3,encode,1001000"]);
-        assert!(!csv.contains("render"), "a stage nothing stamped was written anyway");
-        assert!(!csv.contains(",0\n"), "an unstamped cell was written as zero");
+        assert!(
+            !csv.contains("render"),
+            "a stage nothing stamped was written anyway"
+        );
+        assert!(
+            !csv.contains(",0\n"),
+            "an unstamped cell was written as zero"
+        );
     }
 }

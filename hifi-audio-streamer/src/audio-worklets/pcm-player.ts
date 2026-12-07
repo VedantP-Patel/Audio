@@ -13,6 +13,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     // `audioworklet.d.ts` for the three globals the suppression was actually
     // hiding.
     sampleRateVal: number;
+    streamSampleRate: number;
     scale: number;
     BUFFER_SIZE: number;
 
@@ -86,6 +87,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
     constructor() {
         super();
         this.sampleRateVal = typeof sampleRate !== 'undefined' ? sampleRate : 48000;
+        this.streamSampleRate = 48000;
         this.scale = Math.max(1, Math.round(this.sampleRateVal / 48000));
         this.BUFFER_SIZE = Math.max(65536, Math.pow(2, Math.ceil(Math.log2(this.sampleRateVal * 1.5))));
         
@@ -165,9 +167,27 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
         return true;
     }
 
+    _updateStreamRate(packet: Uint8Array) {
+        if (packet.byteLength >= 32 && packet[0] === 0x90 && packet[1] === 0x60) {
+            const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+            const rate = view.getUint32(28, true);
+            if (rate >= 8000 && rate <= 384000 && rate !== this.streamSampleRate) {
+                this.streamSampleRate = rate;
+            }
+        }
+    }
+
     handleMessage(e) {
         const data = e.data;
         if (!data) return;
+        if (data instanceof ArrayBuffer) {
+            if (this.useWasm && this.fatKernel) {
+                const u8 = new Uint8Array(data);
+                this._updateStreamRate(u8);
+                this.fatKernel.push_packet(u8);
+            }
+            return;
+        }
 
         if (data.type === 'init-dsp-kernel' || data.command === 'init-dsp-kernel') {
             if (data.wasmBytes || data.command === 'init-dsp-kernel') {
@@ -263,6 +283,7 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             const packet = data.ab || data.buffer;
             if (this.useWasm && this.fatKernel && packet) {
                 const u8 = new Uint8Array(packet);
+                this._updateStreamRate(u8);
                 this.fatKernel.push_packet(u8);
             }
         } else if (data.type === 'set-room-sync-offset' || data.command === 'set-room-sync-offset') {
@@ -343,6 +364,9 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
 
             readTail += len + 4;
             Atomics.store(this.sharedPointers, this.idxReadTail, readTail);
+
+            // Update stream sample rate from 32-byte RTP header if present
+            this._updateStreamRate(dest);
 
             // Push directly to Wasm Fat Kernel!
             this.fatKernel.push_packet(dest);
@@ -468,25 +492,23 @@ class HighFidelityPCMPlayer extends AudioWorkletProcessor {
             // packet-arrival ripple went straight into the PLL ratio.
             let alpha = (this.profile === 'audiophile' || this.profile === 'studio' || this.profile === 'low_latency') ? 0.05 : 0.012;
             this.smoothedCount = (1.0 - alpha) * this.smoothedCount + alpha * buffered;
-            
-            let ratio = 1.0; // Pll ratio
+
+            const baseRatio = this.streamSampleRate > 0 && this.sampleRateVal > 0
+                ? (this.streamSampleRate / this.sampleRateVal)
+                : 1.0;
+            const syncTrimFrames = (this.roomSyncOffsetMs * this.streamSampleRate) / 1000.0;
+            const effectiveTarget = Math.max(128, this.TARGET_HEADROOM + syncTrimFrames);
             const isStudio = this.profile === 'studio' || this.profile === 'audiophile';
 
             // Execute DSP + ASRC + Playback Pull
-            //
-            // C3/U2: the return value is the ratio the PLL actually applied, and it used
-            // to be discarded. It is the only drift measurement the browser path has —
-            // without it `driftPpm` in the telemetry payload was `undefined`, which the
-            // page rendered as "undefined PPM" and used, via `data.driftPpm === 0`, to
-            // decide whether to claim "Quartz Locked".
             const t0 = this.hasPerfClock ? performance.now() : 0;
-            const appliedRatio = this.fatKernel.read_audio_block(frameCount, this.smoothedCount, this.TARGET_HEADROOM, ratio, isStudio);
+            const appliedRatio = this.fatKernel.read_audio_block(frameCount, this.smoothedCount, effectiveTarget, baseRatio, isStudio);
             if (this.hasPerfClock) {
                 // EWMA over callbacks, so one scheduling hiccup does not read as load.
                 this.execMsEwma = this.execMsEwma * 0.95 + (performance.now() - t0) * 0.05;
             }
-            if (Number.isFinite(appliedRatio) && appliedRatio > 0) {
-                this.appliedPpm = (appliedRatio - 1.0) * 1e6;
+            if (Number.isFinite(appliedRatio) && appliedRatio > 0 && baseRatio > 0) {
+                this.appliedPpm = ((appliedRatio / baseRatio) - 1.0) * 1e6;
             }
             
             // Direct register index copy eliminates 3,000 Float32Array view allocations per second

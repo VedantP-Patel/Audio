@@ -71,9 +71,7 @@ fn read_wav(path: &str) -> Result<(Vec<f32>, u16, f64), Box<dyn Error>> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?,
         hound::SampleFormat::Int => {
             let full = 2f64.powi(i32::from(spec.bits_per_sample) - 1) as f32;
             reader
@@ -129,7 +127,9 @@ fn cmd_gen(args: &[String]) -> Fallible {
     if amp > 0.85 {
         // 0.88 is the soft limiter's knee. Above it the stimulus is reshaped by the
         // thing under measurement, and the recovered delay is of a different signal.
-        return Err(format!("--amp {amp} would engage the soft limiter; keep it under 0.85").into());
+        return Err(
+            format!("--amp {amp} would engage the soft limiter; keep it under 0.85").into(),
+        );
     }
     let chirp = linear_chirp(rate, dur, f0, f1, amp);
 
@@ -155,7 +155,10 @@ fn cmd_gen(args: &[String]) -> Fallible {
     );
     write_wav(&refpath, &chirp, 1, rate)?;
 
-    println!("wrote {out}  ({:.2} s, {channels} ch, {rate:.0} Hz, f32)", mono.len() as f64 / rate);
+    println!(
+        "wrote {out}  ({:.2} s, {channels} ch, {rate:.0} Hz, f32)",
+        mono.len() as f64 / rate
+    );
     println!("wrote {refpath}  (mono reference — correlate against this, not the padded file)");
     if reps > 1 {
         println!(
@@ -198,17 +201,32 @@ fn cmd_delay(args: &[String]) -> Fallible {
         .find_delay(&reference, &recorded, rrate)
         .ok_or("inputs too long for one transform; trim the recording")?;
 
-    let peak_dbfs = 20.0 * recorded.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-9).log10();
-    println!("reference  {refpath}  {:.3} s", reference.len() as f64 / rrate);
+    let peak_dbfs = 20.0
+        * recorded
+            .iter()
+            .fold(0.0f32, |m, s| m.max(s.abs()))
+            .max(1e-9)
+            .log10();
+    println!(
+        "reference  {refpath}  {:.3} s",
+        reference.len() as f64 / rrate
+    );
     println!(
         "recording  {recpath}  {:.3} s, {cch} ch, peak {peak_dbfs:.1} dBFS, {}",
         recorded.len() as f64 / rrate,
         want_channel.map_or_else(|| "downmixed".to_string(), |c| format!("channel {c}")),
     );
     println!();
-    println!("delay        {:.3} ms  ({:.1} samples)", est.ms - offset_ms, est.samples);
+    println!(
+        "delay        {:.3} ms  ({:.1} samples)",
+        est.ms - offset_ms,
+        est.samples
+    );
     if offset_ms != 0.0 {
-        println!("             raw {:.3} ms, less {offset_ms:.3} ms of known loopback", est.ms);
+        println!(
+            "             raw {:.3} ms, less {offset_ms:.3} ms of known loopback",
+            est.ms
+        );
     }
     println!("confidence   {:.1}x peak/rms", est.peak_to_rms);
     if est.peak_to_rms < CONFIDENCE_FLOOR {
@@ -226,7 +244,9 @@ fn cmd_delay(args: &[String]) -> Fallible {
         );
     }
     if peak_dbfs < -40.0 {
-        println!("  note: recording peaks at {peak_dbfs:.0} dBFS — very quiet, expect a soft peak.");
+        println!(
+            "  note: recording peaks at {peak_dbfs:.0} dBFS — very quiet, expect a soft peak."
+        );
     }
     Ok(())
 }
@@ -352,7 +372,9 @@ fn cmd_selftest(args: &[String]) -> Fallible {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     let mut rec = vec![0.0f32; total];
     for (i, s) in rec.iter_mut().enumerate() {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         *s = (((state >> 33) as f32 / (1u64 << 31) as f32) - 1.0) * noise;
         if i >= delay && i - delay < chirp.len() {
             // 0.3 gain and a first-order lowpass: a phone speaker into a laptop mic
@@ -364,8 +386,14 @@ fn cmd_selftest(args: &[String]) -> Fallible {
     match corr.find_delay(&chirp, &rec, rate) {
         Some(est) => {
             let err_ms = est.ms - truth_ms;
-            println!("  injected {truth_ms:.3} ms, recovered {:.3} ms (error {err_ms:+.3} ms)", est.ms);
-            println!("  confidence {:.1}x, ambiguous {}", est.peak_to_rms, est.ambiguous);
+            println!(
+                "  injected {truth_ms:.3} ms, recovered {:.3} ms (error {err_ms:+.3} ms)",
+                est.ms
+            );
+            println!(
+                "  confidence {:.1}x, ambiguous {}",
+                est.peak_to_rms, est.ambiguous
+            );
             if err_ms.abs() > 0.05 {
                 println!("  FAIL: error exceeds 50 us");
                 failures += 1;
@@ -408,7 +436,10 @@ fn cmd_selftest(args: &[String]) -> Fallible {
     match agg.total() {
         Some(tot) => {
             let expected_ms = (legs_us.iter().sum::<u64>() as f64 + 8.0 * 300.0) / 1000.0;
-            println!("  total p50 {:.3} ms, p99 {:.3} ms (injected mean ~{expected_ms:.3} ms)", tot.p50_ms, tot.p99_ms);
+            println!(
+                "  total p50 {:.3} ms, p99 {:.3} ms (injected mean ~{expected_ms:.3} ms)",
+                tot.p50_ms, tot.p99_ms
+            );
             if (tot.mean_ms - expected_ms).abs() > 1.0 {
                 println!("  FAIL: aggregate mean does not match the injected budget");
                 failures += 1;
@@ -426,7 +457,10 @@ fn cmd_selftest(args: &[String]) -> Fallible {
         println!("PASS: both mechanisms recover what was injected.");
         Ok(())
     } else {
-        Err(format!("{failures} self-test failure(s) — do not trust measurements from this build").into())
+        Err(
+            format!("{failures} self-test failure(s) — do not trust measurements from this build")
+                .into(),
+        )
     }
 }
 
@@ -443,7 +477,10 @@ fn cmd_reconcile(args: &[String]) -> Fallible {
     let remainder = electrical_ms - instrumented_ms;
     let mut out = String::new();
     let _ = writeln!(out, "electrical (glass-to-ear)   {electrical_ms:8.3} ms");
-    let _ = writeln!(out, "instrumented (capture->render) {instrumented_ms:5.3} ms");
+    let _ = writeln!(
+        out,
+        "instrumented (capture->render) {instrumented_ms:5.3} ms"
+    );
     let _ = writeln!(out, "un-instrumented remainder   {remainder:8.3} ms");
     let _ = writeln!(out);
     if remainder < -0.5 {
@@ -560,7 +597,10 @@ fn cmd_bench(args: &[String]) -> Fallible {
     // the spatializer and the normalizer all off, most of `process_32bit` is a branch
     // that skips itself, and the resulting number would be quoted as "the DSP is free".
     // The engaged configuration is the one that has to fit in the period.
-    for (label, engage) in [("all stages neutral", false), ("EQ + spatializer engaged", true)] {
+    for (label, engage) in [
+        ("all stages neutral", false),
+        ("EQ + spatializer engaged", true),
+    ] {
         if engage {
             dsp.set_eq_gains(&[6.0, -3.0, 4.0, -2.0, 5.0, -4.0, 3.0, -1.0, 2.0, -5.0]);
             dsp.set_eq_enabled(true);
@@ -593,8 +633,14 @@ fn cmd_bench(args: &[String]) -> Fallible {
         let mean_us = started.elapsed().as_micros() as f64 / callbacks as f64;
 
         println!("{label}:");
-        println!("  mean   {mean_us:8.1} us   ({:5.1}% of the period)", 100.0 * mean_us / period_us);
-        println!("  worst  {worst:8} us   ({:5.1}% of the period)", 100.0 * worst as f64 / period_us);
+        println!(
+            "  mean   {mean_us:8.1} us   ({:5.1}% of the period)",
+            100.0 * mean_us / period_us
+        );
+        println!(
+            "  worst  {worst:8} us   ({:5.1}% of the period)",
+            100.0 * worst as f64 / period_us
+        );
         println!("  {:.3} us per output frame", mean_us / frames as f64);
         if mean_us > period_us * 0.5 {
             println!(
@@ -646,12 +692,20 @@ fn cmd_bench(args: &[String]) -> Fallible {
         let mean_us = started.elapsed().as_micros() as f64 / callbacks as f64;
 
         println!("\n+ ASRC (PolyphaseSinc, ratio 1.0001) — the shipping callback in full:");
-        println!("  mean   {mean_us:8.1} us   ({:5.1}% of the period)", 100.0 * mean_us / period_us);
-        println!("  worst  {worst:8} us   ({:5.1}% of the period)", 100.0 * worst as f64 / period_us);
+        println!(
+            "  mean   {mean_us:8.1} us   ({:5.1}% of the period)",
+            100.0 * mean_us / period_us
+        );
+        println!(
+            "  worst  {worst:8} us   ({:5.1}% of the period)",
+            100.0 * worst as f64 / period_us
+        );
         println!("  {:.3} us per output frame", mean_us / frames as f64);
         println!("  checksum {sink:.3}");
         if mean_us > period_us * 0.5 {
-            println!("  OVER BUDGET: no room for a scheduling spike; the Oboe buffer cannot shrink.");
+            println!(
+                "  OVER BUDGET: no room for a scheduling spike; the Oboe buffer cannot shrink."
+            );
         }
     }
 
@@ -846,7 +900,10 @@ mod tests {
 
     #[test]
     fn flag_parsing_defaults_and_overrides() {
-        let a: Vec<String> = ["--rate", "44100", "--mono"].iter().map(|s| (*s).to_string()).collect();
+        let a: Vec<String> = ["--rate", "44100", "--mono"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         assert_eq!(parse::<f64>(&a, "--rate", 48_000.0), Ok(44_100.0));
         assert_eq!(parse::<f64>(&a, "--dur", 1.0), Ok(1.0));
         assert!(flag(&a, "--mono"));
@@ -941,8 +998,13 @@ mod tests {
         std::fs::write(&path, &csv).expect("write csv");
         // Through the real command first, so the parse this test then re-implements is
         // known to be the one `report` accepts.
-        cmd_report(&["--stamps".to_string(), p, "--capacity".to_string(), "64".to_string()])
-            .expect("report must render a joined log");
+        cmd_report(&[
+            "--stamps".to_string(),
+            p,
+            "--capacity".to_string(),
+            "64".to_string(),
+        ])
+        .expect("report must render a joined log");
 
         // Replayed through the same path `report` uses, then asserted on directly:
         // `cmd_report` only prints, and "it printed" is not the property under test.
@@ -966,7 +1028,11 @@ mod tests {
         let mut agg = Aggregator::new();
         agg.extend(&trace.snapshot());
         assert_eq!(agg.packets(), 40);
-        assert_eq!(agg.incomplete(), 0, "the sender's half was cleared by the receiver's");
+        assert_eq!(
+            agg.incomplete(),
+            0,
+            "the sender's half was cleared by the receiver's"
+        );
         let total = agg.total().expect("a joined log has a total");
         assert!(
             (total.mean_ms - 30.590).abs() < 0.001,

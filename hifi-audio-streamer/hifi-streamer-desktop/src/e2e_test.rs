@@ -62,15 +62,11 @@ mod tests {
     ///     resolution is `f32`'s 24 bits and not the 31 the format implies.
     fn expected_sample(format: AudioFormat, x: f32) -> f64 {
         match format {
-            AudioFormat::Pcm16 => {
-                (f64::from(x.clamp(-1.0, 1.0)) * 32_767.0).round() / 32_768.0
-            }
+            AudioFormat::Pcm16 => (f64::from(x.clamp(-1.0, 1.0)) * 32_767.0).round() / 32_768.0,
             // FLAC's encoder quantises to 24 bits with the same expression, and
             // symphonia hands back `code / 2^23`, so its reference is int24's.
             AudioFormat::Pcm24 | AudioFormat::Flac => {
-                let code = (x * 8_388_607.0)
-                    .clamp(-8_388_608.0, 8_388_607.0)
-                    .round() as i32;
+                let code = (x * 8_388_607.0).clamp(-8_388_608.0, 8_388_607.0).round() as i32;
                 f64::from(code) / 8_388_608.0
             }
             AudioFormat::Pcm32 => {
@@ -189,7 +185,8 @@ mod tests {
 
     /// Synthesise, pack, send and verify one (rate, format, amplitude) cell.
     fn run_pipeline(sample_rate: u32, format_tag: u8, amplitude: f32) {
-        let format = AudioFormat::from_tag(format_tag).expect("every tag in the matrix is a format");
+        let format =
+            AudioFormat::from_tag(format_tag).expect("every tag in the matrix is a format");
         let is_opus = format == AudioFormat::Opus;
         let is_flac = format == AudioFormat::Flac;
 
@@ -474,7 +471,9 @@ mod tests {
                     f64::from(i16::from_le_bytes([buf[0], buf[1]]))
                 } else {
                     f64::from(
-                        i32::from(buf[0]) | (i32::from(buf[1]) << 8) | (i32::from(buf[2] as i8) << 16),
+                        i32::from(buf[0])
+                            | (i32::from(buf[1]) << 8)
+                            | (i32::from(buf[2] as i8) << 16),
                     )
                 };
                 // Same sign as the sample, and never past the rail.

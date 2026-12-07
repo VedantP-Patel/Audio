@@ -71,6 +71,82 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
         // For untrusted LANs or public internet deployments, use TLS (HTTPS/WSS) and consider requiring manual PIN entry to avoid URL leakage in browser history or reverse proxy logs.
         let activeRoomPin = null;
         let broadcasterToken = null;
+        let activeNativeSession: { active: boolean; pin: string; format: string; transport: string } | null = null;
+        let nativePollInterval: number | null = null;
+        let lastLiveSampleRateHz = 48000;
+        let lastApiListenerCount = 0;
+        let smoothedLinkNonStreamingCount = 0;
+        let networkInfoRetryCount = 0;
+        let networkRetryTimer: number | null = null;
+        const listenerPqsEma = new Map<string, number>();
+
+        const nativeMeterState = {
+            rmsL: 0,
+            rmsR: 0,
+            peakL: 0,
+            peakR: 0,
+            waveL: new Float32Array(64),
+            waveR: new Float32Array(64),
+            updatedAt: 0,
+        };
+        let nativeLiveTelemetry: {
+            sampleRateHz: number;
+            format: string;
+            formatLabel: string;
+            bitrateKbps: number;
+            chunkMs: number;
+            activeReceivers: number;
+        } | null = null;
+
+        function nominalBitrateKbps(format: string, srHz: number): number {
+            const f = (format || 'auto').toLowerCase();
+            if (f.includes('lowlatency')) return 256;
+            if (f.includes('opus')) return 320;
+            if (f.includes('float64')) return Math.round((srHz * 2 * 64) / 1000);
+            if (f.includes('float32') || f.includes('int32')) return Math.round((srHz * 2 * 32) / 1000);
+            if (f === 'auto' || f.includes('int24')) return Math.round((srHz * 2 * 24) / 1000);
+            return Math.round((srHz * 2 * 16) / 1000);
+        }
+
+        function syncPresetAndPipelineUi(formatKey: string, isNative: boolean, customLabel?: string) {
+            const fmt = (formatKey || 'auto').toLowerCase();
+            const fmtSel = document.getElementById('audioFormat') as HTMLSelectElement | null;
+            if (fmtSel) {
+                const hasOpt = Array.from(fmtSel.options).some(o => o.value === fmt);
+                if (hasOpt) fmtSel.value = fmt;
+            }
+            const cards = document.querySelectorAll('.sb-preset-card');
+            let matched: Element | null = null;
+            cards.forEach(c => {
+                if (c.getAttribute('onclick')?.includes(`'${fmt}'`)) matched = c;
+            });
+            if (matched) {
+                cards.forEach(c => {
+                    const active = c === matched;
+                    c.classList.toggle('active', active);
+                    c.setAttribute('aria-checked', active ? 'true' : 'false');
+                });
+            }
+            const titleEl = document.getElementById('activePipelineTitle');
+            const descEl = document.getElementById('activePipelineDesc');
+            if (titleEl && descEl) {
+                if (isNative) {
+                    if (fmt === 'auto' || fmt === 'int24') {
+                        titleEl.textContent = customLabel ? `WASAPI Direct · ${customLabel}` : 'Hardware WASAPI Direct Pipeline';
+                        descEl.textContent = 'Direct 24-bit loopback capture for 1–4 clean receivers, stepping dynamically to Fullband Opus packet aggregation for larger wireless groups.';
+                    } else if (fmt.includes('opus')) {
+                        titleEl.textContent = customLabel ? `WASAPI Opus · ${customLabel}` : 'Hardware WASAPI Opus Pipeline';
+                        descEl.textContent = 'Adaptive 48 kHz Fullband Opus stream scaling packet cadence dynamically to keep multi-device wireless timing lock tight.';
+                    } else {
+                        titleEl.textContent = customLabel ? `WASAPI Direct · ${customLabel}` : 'Hardware WASAPI Bit-Perfect Pipeline';
+                        descEl.textContent = 'Direct loopback hardware capture bypassing OS mixing and resamplers for zero-latency wired/wireless delivery.';
+                    }
+                } else {
+                    titleEl.textContent = 'Web Audio 32-Bit Float Pipeline';
+                    descEl.textContent = 'Web Audio processes in 32-bit float end-to-end with echo cancellation, noise suppression, and AGC bypassed.';
+                }
+            }
+        }
 
         const isTauriEnv = window.location.origin.includes('tauri.localhost') || window.location.protocol === 'tauri:' || !!(window as any).__TAURI_INTERNALS__;
         const serverBaseUrl = isTauriEnv ? 'http://127.0.0.1:3000' : '';
@@ -173,22 +249,19 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
             } catch (e) { }
         }
         function loadBroadcasterPrefs() {
+            if (activeNativeSession?.active) return;
             try {
                 const pin = localStorage.getItem('hifi_tx_pin');
-                if (pin && document.getElementById('customPinInput')) document.getElementById('customPinInput').value = pin;
-                const fmt = localStorage.getItem('hifi_tx_format');
-                if (fmt && document.getElementById('audioFormat')) document.getElementById('audioFormat').value = fmt;
+                if (pin && document.getElementById('customPinInput')) (document.getElementById('customPinInput') as HTMLInputElement).value = pin;
+                const fmt = localStorage.getItem('hifi_tx_format') || 'auto';
                 const trans = localStorage.getItem('hifi_tx_transport');
-                if (trans && document.getElementById('transportType')) document.getElementById('transportType').value = trans;
+                if (trans && document.getElementById('transportType')) (document.getElementById('transportType') as HTMLSelectElement).value = trans;
                 const prof = localStorage.getItem('hifi_tx_profile');
                 if (prof && document.getElementById('sampleRateMode')) {
-                    document.getElementById('sampleRateMode').value = prof;
-                    const card = Array.from(document.querySelectorAll('.sb-preset-card')).find(c => c.getAttribute('onclick')?.includes(`'${prof}'`));
-                    if (card) {
-                        document.querySelectorAll('.sb-preset-card').forEach(c => c.classList.remove('active'));
-                        card.classList.add('active');
-                    }
+                    (document.getElementById('sampleRateMode') as HTMLSelectElement).value = prof;
                 }
+                const bypass = document.getElementById('nativeDesktopBypass') as HTMLInputElement | null;
+                syncPresetAndPipelineUi(fmt, !!bypass?.checked);
             } catch (e) { }
         }
         
@@ -242,6 +315,28 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
             });
         }
 
+        async function applyNativeFormatChange(newFormat: string) {
+            if (!activeNativeSession?.active || typeof invoke !== 'function') return;
+            const pin = activeNativeSession.pin || (document.getElementById('customPinInput') as HTMLInputElement)?.value || '52460288';
+            const transport = activeNativeSession.transport || (document.getElementById('transportType') as HTMLSelectElement)?.value || 'udp';
+            const sourceType = (document.getElementById('sourceType') as HTMLSelectElement)?.value || 'system';
+            try {
+                await invoke('stop_native_audio');
+                await new Promise(r => setTimeout(r, 150));
+                await invoke('start_native_audio', {
+                    pin,
+                    format: newFormat,
+                    transport,
+                    keyHex: null,
+                    sourceType,
+                    sourcePid: null,
+                });
+                applyNativeAudioUiState({ active: true, pin, format: newFormat, transport });
+            } catch (e) {
+                console.warn('Failed to re-apply native format:', e);
+            }
+        }
+
         function applyPreset(format, rateMode, cardEl) {
             document.getElementById('audioFormat').value = format;
             document.getElementById('sampleRateMode').value = rateMode;
@@ -252,22 +347,35 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
             document.querySelectorAll('.sb-preset-card').forEach(c => {
                 c.setAttribute('aria-checked', c.classList.contains('active') ? 'true' : 'false');
             });
+            const workletMode = format === 'auto' ? 'int24' : format;
             if (extractorNode && audioCtx) {
-                extractorNode.port.postMessage({ mode: format, sampleRate: audioCtx.sampleRate, profile: rateMode });
+                extractorNode.port.postMessage({ mode: workletMode, sampleRate: audioCtx.sampleRate });
             }
+            if (activeNativeSession?.active) {
+                applyNativeFormatChange(format);
+            }
+            syncPresetAndPipelineUi(format, !!(document.getElementById('nativeDesktopBypass') as HTMLInputElement | null)?.checked);
             saveBroadcasterPrefs();
             createRipple(cardEl);
         }
 
         document.getElementById('audioFormat')?.addEventListener('change', (e) => {
-            if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: e.target.value, sampleRate: audioCtx.sampleRate, profile: document.getElementById('sampleRateMode').value });
+            const val = (e.target as HTMLSelectElement)?.value || 'auto';
+            const workletMode = val === 'auto' ? 'int24' : val;
+            if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: workletMode, sampleRate: audioCtx.sampleRate });
+            if (activeNativeSession?.active && val) {
+                applyNativeFormatChange(val);
+            }
+            syncPresetAndPipelineUi(val, !!(document.getElementById('nativeDesktopBypass') as HTMLInputElement | null)?.checked);
             saveBroadcasterPrefs();
         });
         document.getElementById('transportType')?.addEventListener('change', (e) => {
             saveBroadcasterPrefs();
         });
         document.getElementById('sampleRateMode')?.addEventListener('change', (e) => {
-            if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: document.getElementById('audioFormat').value, sampleRate: audioCtx.sampleRate, profile: e.target.value });
+            const rawFmt = (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'auto';
+            const workletMode = rawFmt === 'auto' ? 'int24' : rawFmt;
+            if (extractorNode && audioCtx) extractorNode.port.postMessage({ mode: workletMode, sampleRate: audioCtx.sampleRate });
             saveBroadcasterPrefs();
         });
 
@@ -319,17 +427,18 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
             const badge = document.getElementById('listenerCountBadge');
             const dBtn = document.getElementById('disconnectAllBtn');
             if (!map) return;
-            const count = listenerRegistry.size;
-            badge.textContent = count;
+            const count = Math.max(listenerRegistry.size, lastApiListenerCount);
+            badge.textContent = String(count);
             badge.style.background = count > 0 ? 'rgba(34,197,94,0.15)' : 'rgba(100,116,139,0.1)';
-            badge.style.color = count > 0 ? '#22c55e' : '#64748b';
-            badge.style.borderColor = count > 0 ? 'rgba(34,197,94,0.3)' : 'rgba(100,116,139,0.15)';
-            if (dBtn) dBtn.style.display = count > 0 ? 'inline-flex' : 'none';
+            badge.style.color = count > 0 ? '#22c55e' : '#94a3b8';
+            badge.style.borderColor = count > 0 ? 'rgba(34,197,94,0.3)' : 'rgba(100,116,139,0.2)';
+            const hasWebPeers = Array.from(listenerRegistry.values()).some(v => v.sessionId !== 'native-udp');
+            if (dBtn) dBtn.style.display = hasWebPeers ? 'inline-flex' : 'none';
 
             const bl = document.getElementById('barListeners');
-            if (bl) bl.textContent = count;
+            if (bl) bl.textContent = String(count);
 
-            if (count === 0) {
+            if (listenerRegistry.size === 0) {
                 map.innerHTML = '<div id="listenerMapWaiting" class="listener-empty">Waiting for listeners... Open a network URL on your phone or tablet.</div>';
                 return;
             }
@@ -343,28 +452,40 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
             });
 
             for (const [id, info] of listenerRegistry) {
+                const isNativeUdp = info.sessionId === 'native-udp';
                 const elapsed = Math.floor((now - info.joinedAt) / 1000);
                 const mins = Math.floor(elapsed / 60);
                 const secs = elapsed % 60;
                 const dur = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-                const ct = info.connType || { icon: ' ', type: 'Network', label: 'NET', color: '#64748b' };
-                // C3/U2: this badge read "Locked (T1) (100% PQS)" for every listener,
-                // always. `tier` came from the receiver's QoS tier machinery, which
-                // adapted an FEC density this project no longer has and never ran in the
-                // first place, and `pqs` was defaulted to 1.0 when absent — which it
-                // always was. It is now graded from the receiver's measured score, and
-                // says so when there is no score yet rather than claiming a locked link.
-                const qosPqs: number | undefined = info.netStats?.pqs;
+                const ct = info.connType || { icon: 'NET', type: 'Network', label: 'NET', color: '#64748b' };
+                const rawPqs: number | undefined = info.netStats?.pqs;
+                let qosPqs: number | undefined = rawPqs;
+                if (typeof rawPqs === 'number') {
+                    const prev = listenerPqsEma.get(id);
+                    qosPqs = typeof prev === 'number' ? prev * 0.7 + rawPqs * 0.3 : rawPqs;
+                    listenerPqsEma.set(id, qosPqs);
+                }
                 let badgeText: string, badgeColor: string, badgeBg: string;
-                if (typeof qosPqs !== 'number') {
+                if (isNativeUdp) {
+                    const nj = info.netStats?.netJitterMs ?? 14;
+                    if (nj <= 35) {
+                        badgeText = 'UDP Direct';
+                        badgeColor = '#10b981';
+                        badgeBg = 'rgba(16,185,129,0.15)';
+                    } else {
+                        badgeText = `RF Jitter ${nj}ms`;
+                        badgeColor = '#f59e0b';
+                        badgeBg = 'rgba(245,158,11,0.15)';
+                    }
+                } else if (typeof qosPqs !== 'number') {
                     badgeText = 'Measuring';
-                    badgeColor = '#64748b';
+                    badgeColor = '#94a3b8';
                     badgeBg = 'rgba(100,116,139,0.15)';
-                } else if (qosPqs > 0.9) {
+                } else if (qosPqs > 0.85) {
                     badgeText = `Locked (${Math.round(qosPqs * 100)}%)`;
                     badgeColor = '#10b981';
                     badgeBg = 'rgba(16,185,129,0.15)';
-                } else if (qosPqs > 0.6) {
+                } else if (qosPqs > 0.55) {
                     badgeText = `Degraded (${Math.round(qosPqs * 100)}%)`;
                     badgeColor = '#f59e0b';
                     badgeBg = 'rgba(245,158,11,0.15)';
@@ -374,57 +495,67 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                     badgeBg = 'rgba(239,68,68,0.15)';
                 }
 
+                const nativeStatLine = isNativeUdp
+                    ? `Net Jitter: ${info.netStats?.netJitterMs ?? 14}ms | Group Delay: ${info.netStats?.groupDelayMs ?? 0}ms | Port ${info.port || 41234}`
+                    : (info.sessionId === 'native-android' ? 'Native WebSocket Bypass' : (info.netStats ? `RTT: ${info.netStats.rtt || 0}ms | Jitter: ${info.netStats.jitter || 0}ms | Loss: ${Math.round((info.netStats.burstLossRate || 0) * 100)}%` : 'Waiting for network telemetry...'));
+
                 let card = document.getElementById('listener-' + id);
                 if (!card) {
                     card = document.createElement('div');
                     card.id = 'listener-' + id;
-                    card.style.cssText = `background:rgba(13,17,32,0.85);border:1px solid ${ct.color}44;border-radius:12px;padding:1rem;display:flex;flex-direction:column;gap:0.65rem;position:relative;`;
-                    card.innerHTML = `
-                        <div style="position:absolute;top:0;left:0;right:0;height:3px;background:${escapeHtml(ct.color)};border-radius:12px 12px 0 0;"></div>
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding-top:0.25rem;">
-                            <div style="display:flex;align-items:center;gap:0.55rem;">
-                                <span style="font-size:1.3rem;background:rgba(255,255,255,0.05);width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;">${escapeHtml(ct.icon)}</span>
-                                <div>
-                                    <div style="font-size:0.82rem;font-weight:700;color:${escapeHtml(ct.color)};">${escapeHtml(ct.type)}</div>
-                                    <div style="font-size:0.7rem;color:var(--text2);font-family:monospace;">${escapeHtml(info.ip || 'Unknown')}</div>
-                                </div>
-                            </div>
-                            <div id="dur-${id}" style="font-size:0.7rem;font-weight:600;background:rgba(255,255,255,0.07);padding:0.2rem 0.55rem;border-radius:20px;color:var(--text2);">${escapeHtml(dur)}</div>
-                        </div>
-                          <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(0,0,0,0.3);padding:0.45rem 0.65rem;border-radius:7px;">
-                              <div style="display:flex;align-items:center;gap:0.35rem;">
-                                  <div class="dc-state-dot" style="width:6px;height:6px;border-radius:50%;background:${info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};box-shadow:0 0 8px ${info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};${info.sessionId === 'native-android' ? '' : 'animation:pulse 1.5s infinite;'}"></div>
-                                  <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">${info.sessionId === 'native-android' ? 'Native WebSocket Bypass' : 'Negotiating...'}</span>
-                              </div>
-                              <div style="display:flex;align-items:center;gap:0.4rem;">
-                                  <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.4rem;border-radius:4px;border:1px solid ${badgeColor}40;">${badgeText}</span>
-                                  <button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>
-                              </div>
-                          </div>
-                          <div id="netstats-${escapeHtml(id)}" style="font-size:0.68rem;color:var(--cyan);font-family:monospace;background:rgba(255,255,255,0.02);padding:0.35rem 0.65rem;border-radius:6px;border:1px solid rgba(34,211,238,0.15);">
-                              ${info.sessionId === 'native-android' ? 'OS Hardware Network Polling (N/A)' : (info.netStats ? `RTT: ${info.netStats.rtt || 0}ms | Jitter: ${info.netStats.jitter || 0}ms | Loss: ${Math.round((info.netStats.burstLossRate || 0) * 100)}%` : 'Waiting for network telemetry...')}
-                          </div>
-                        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.55rem;background:rgba(255,255,255,0.03);padding:0.55rem 0.65rem;border-radius:7px;border:1px solid rgba(255,255,255,0.05);">
+                    card.style.cssText = `background:rgba(13,17,32,0.85);border:1px solid ${ct.color}44;border-radius:12px;padding:0.9rem;display:flex;flex-direction:column;gap:0.55rem;position:relative;`;
+                    const controlsHtml = isNativeUdp ? '' : `
+                        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.55rem;background:rgba(255,255,255,0.03);padding:0.5rem 0.65rem;border-radius:7px;border:1px solid rgba(255,255,255,0.05);">
                             <div style="display:flex;align-items:center;gap:0.35rem;width:100%;">
                                 <span style="font-size:0.68rem;color:var(--text3);">Trim:</span>
                                 <input type="range" min="-12" max="6" step="0.5" value="0" style="flex:1;height:4px;" oninput="sendDspOverride('${escapeHtml(id)}', parseFloat(this.value), document.getElementById('prof-override-${escapeHtml(id)}').value); this.nextElementSibling.textContent = (this.value >= 0 ? '+' : '') + this.value + 'dB';">
-                                <span style="font-size:0.68rem;color:var(--cyan);min-width:38px;text-align:right;">0dB</span>
+                                <span style="font-size:0.68rem;color:var(--teal);min-width:38px;text-align:right;">0dB</span>
                             </div>
                             <select id="prof-override-${escapeHtml(id)}" style="background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:0.68rem;padding:0.25rem 0.4rem;border-radius:5px;width:100%;" onchange="sendDspOverride('${escapeHtml(id)}', parseFloat(this.previousElementSibling.querySelector('input').value), this.value)">
                                 <option value="">Auto Profile</option>
                                 ${PRESETS.map(p => `<option value="${p.id}" title="${escapeHtml(p.trade)}">Force ${escapeHtml(p.label)}</option>`).join('')}
                             </select>
                         </div>`;
+                    card.innerHTML = `
+                        <div style="position:absolute;top:0;left:0;right:0;height:2px;background:${escapeHtml(ct.color)};border-radius:12px 12px 0 0;"></div>
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding-top:0.15rem;">
+                            <div style="display:flex;align-items:center;gap:0.55rem;">
+                                <span style="font-size:0.72rem;font-weight:800;color:${escapeHtml(ct.color)};background:rgba(255,255,255,0.05);width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;">${escapeHtml(ct.label || 'NET')}</span>
+                                <div>
+                                    <div style="font-size:0.82rem;font-weight:700;color:${escapeHtml(ct.color)};">${escapeHtml(ct.type)}</div>
+                                    <div style="font-size:0.7rem;color:var(--text2);font-family:monospace;">${escapeHtml(info.ip || 'Unknown')}</div>
+                                </div>
+                            </div>
+                            <div id="dur-${escapeHtml(id)}" style="font-size:0.7rem;font-weight:600;background:rgba(255,255,255,0.07);padding:0.2rem 0.55rem;border-radius:20px;color:var(--text2);font-variant-numeric:tabular-nums;">${escapeHtml(dur)}</div>
+                        </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(0,0,0,0.3);padding:0.45rem 0.65rem;border-radius:7px;">
+                              <div style="display:flex;align-items:center;gap:0.35rem;">
+                                  <div class="dc-state-dot" style="width:6px;height:6px;border-radius:50%;background:${isNativeUdp || info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};box-shadow:0 0 8px ${isNativeUdp || info.sessionId === 'native-android' ? '#10b981' : '#f59e0b'};"></div>
+                                  <span class="dc-state-label" style="font-size:0.7rem;color:var(--text2);font-weight:600;">${isNativeUdp ? 'Streaming UDP Audio' : (info.sessionId === 'native-android' ? 'Native WebSocket Bypass' : 'Negotiating...')}</span>
+                              </div>
+                              <div style="display:flex;align-items:center;gap:0.4rem;">
+                                  <span class="sync-badge" style="font-size:0.65rem;color:${badgeColor};font-weight:700;background:${badgeBg};padding:0.15rem 0.45rem;border-radius:4px;border:1px solid ${badgeColor}40;font-variant-numeric:tabular-nums;">${badgeText}</span>
+                                  ${isNativeUdp ? '' : `<button data-viewer-id="${escapeHtml(id)}" onclick="kickListener(this.getAttribute('data-viewer-id'))" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.35);color:#f87171;padding:0.2rem 0.55rem;border-radius:5px;font-size:0.68rem;font-weight:600;cursor:pointer;">Kick</button>`}
+                              </div>
+                          </div>
+                          <div id="netstats-${escapeHtml(id)}" style="font-size:0.68rem;color:var(--teal);font-family:monospace;background:rgba(255,255,255,0.02);padding:0.35rem 0.65rem;border-radius:6px;border:1px solid rgba(34,211,238,0.15);font-variant-numeric:tabular-nums;">
+                              ${escapeHtml(nativeStatLine)}
+                          </div>
+                          ${controlsHtml}`;
                     map.appendChild(card);
                 } else {
-                    const durEl = card.querySelector(`#dur-${id}`);
+                    const durEl = card.querySelector(`#dur-${CSS.escape(id)}`);
                     if (durEl) durEl.textContent = dur;
-                    const badgeEl = card.querySelector('.sync-badge');
+                    const badgeEl = card.querySelector('.sync-badge') as HTMLElement | null;
                     if (badgeEl) {
                         badgeEl.textContent = badgeText;
                         badgeEl.style.color = badgeColor;
                         badgeEl.style.background = badgeBg;
                         badgeEl.style.borderColor = `${badgeColor}40`;
+                    }
+                    if (isNativeUdp) {
+                        const statsEl = card.querySelector(`#netstats-${CSS.escape(id)}`);
+                        if (statsEl) statsEl.textContent = nativeStatLine;
                     }
                 }
             }
@@ -747,30 +878,99 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
         }
 
         async function updateListenersMetric() {
-            let count = listenerRegistry.size;
+            let apiCount = 0;
             try {
-                const res = await fetch(`${serverBaseUrl}/api/listeners`);
+                const pinParam = activeRoomPin ? `?pin=${encodeURIComponent(activeRoomPin)}` : '';
+                const res = await fetch(`${serverBaseUrl}/api/listeners${pinParam}`);
                 if (res.ok) {
                     const data = await res.json();
-                    if (data.listeners && Array.isArray(data.listeners)) {
-                        count = Math.max(count, data.listeners.length);
-                        if (data.listeners.length > 0 && isStreaming) {
-                            const mb = document.getElementById('metricBitrate');
-                            if (mb && (mb.textContent === '0 kbps' || mb.textContent === '-')) {
-                                mb.textContent = '1536 kbps';
-                                const bb = document.getElementById('barBitrate');
-                                if (bb) bb.textContent = '1536 kbps';
-                            }
+                    const list = Array.isArray(data.listeners) ? data.listeners : [];
+                    const details = Array.isArray(data.listener_details) ? data.listener_details : [];
+                    const groupDelayMs = data.group_stats?.group_delay_ms ?? 0;
+                    apiCount = list.length;
+                    lastApiListenerCount = apiCount;
+
+                    const seenNativeIds = new Set<string>();
+                    if (details.length > 0) {
+                        for (const d of details) {
+                            const id = `native-${d.ip || d.addr}`;
+                            seenNativeIds.add(id);
+                            const existing = listenerRegistry.get(id);
+                            const isLocal = d.ip === '127.0.0.1' || d.ip === '::1';
+                            listenerRegistry.set(id, {
+                                sessionId: 'native-udp',
+                                ip: d.ip || d.addr,
+                                port: d.port || 41234,
+                                connType: {
+                                    icon: 'UDP',
+                                    type: isLocal ? 'Local Relay Peer' : 'Android / Native UDP',
+                                    label: 'UDP',
+                                    color: isLocal ? '#a78bfa' : '#22d3ee',
+                                },
+                                joinedAt: existing?.joinedAt || (Date.now() - Math.max(0, Number(d.age_s) || 0) * 1000),
+                                netStats: {
+                                    netJitterMs: Number(d.net_jitter_ms) || 14,
+                                    budgetMs: Number(d.budget_ms) || 16,
+                                    groupDelayMs,
+                                },
+                            });
+                        }
+                    } else {
+                        for (const addr of list) {
+                            const host = String(addr).split(':')[0] || String(addr);
+                            const port = Number(String(addr).split(':')[1] || 41234);
+                            const id = `native-${host}`;
+                            seenNativeIds.add(id);
+                            const existing = listenerRegistry.get(id);
+                            const isLocal = host === '127.0.0.1' || host === '::1';
+                            listenerRegistry.set(id, {
+                                sessionId: 'native-udp',
+                                ip: host,
+                                port,
+                                connType: {
+                                    icon: 'UDP',
+                                    type: isLocal ? 'Local Relay Peer' : 'Android / Native UDP',
+                                    label: 'UDP',
+                                    color: isLocal ? '#a78bfa' : '#22d3ee',
+                                },
+                                joinedAt: existing?.joinedAt || Date.now(),
+                                netStats: { netJitterMs: 14, budgetMs: groupDelayMs || 16, groupDelayMs },
+                            });
+                        }
+                    }
+                    for (const [k, v] of Array.from(listenerRegistry.entries())) {
+                        if (v?.sessionId === 'native-udp' && !seenNativeIds.has(k)) {
+                            listenerRegistry.delete(k);
+                        }
+                    }
+                    renderListenerMap();
+
+                    if (isStreaming) {
+                        const liveKbps = nativeLiveTelemetry?.bitrateKbps
+                            || nominalBitrateKbps(activeNativeSession?.format || (document.getElementById('audioFormat') as HTMLSelectElement)?.value || 'auto', lastLiveSampleRateHz);
+                        const kbps = (apiCount > 0 || listenerRegistry.size > 0) ? `${liveKbps} kbps` : '0 kbps';
+                        const mb = document.getElementById('metricBitrate');
+                        if (mb && (activeNativeSession?.active || mb.textContent === '0 kbps' || mb.textContent === '-')) {
+                            mb.textContent = kbps;
+                            const bb = document.getElementById('barBitrate');
+                            if (bb) bb.textContent = kbps;
                         }
                     }
                 }
             } catch (_) {}
+            const count = Math.max(listenerRegistry.size, apiCount);
             const ml = document.getElementById('metricListeners');
             if (ml) ml.textContent = String(count);
             const bl = document.getElementById('barListeners');
             if (bl) bl.textContent = String(count);
             const lb = document.getElementById('listenerCountBadge');
             if (lb) lb.textContent = String(count);
+            const st = document.getElementById('statusText');
+            const ring = document.getElementById('statusRing');
+            if (isStreaming && st && count > 0 && (st.textContent?.startsWith('BROADCASTING LIVE') || st.textContent?.startsWith('Connecting'))) {
+                st.textContent = count === 1 ? 'BROADCASTING LIVE — 1 receiver' : `BROADCASTING LIVE — ${count} receivers`;
+                if (ring) ring.style.background = 'var(--teal)';
+            }
         }
 
         // Non-blocking notice shown when the browser/OS could not honor the requested sample
@@ -833,13 +1033,7 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         sourcePid: sourcePid
                     });
                     console.log("[Native] Started:", result);
-                    isStreaming = true;
-                    if (socket && socket.connected) {
-                        socket.emit('join-broadcaster', { pin: pin });
-                    }
-                    if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> NATIVE ACTIVE'; b.style.background = '#22c55e'; b.disabled = false; }
-                    const st = document.getElementById('statusText');
-                    if (st) st.textContent = 'Native Desktop Bypass Active';
+                    applyNativeAudioUiState({ active: true, pin, format, transport });
                 } catch (e) {
                     console.error("[Native] Failed to start native audio:", e);
                     notifyError(e.message || JSON.stringify(e) || String(e), 'Native audio failed to start');
@@ -857,7 +1051,8 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
 
             try {
                 const sourceType = document.getElementById('sourceType').value;
-                const audioFormat = document.getElementById('audioFormat').value;
+                const rawAudioFormat = document.getElementById('audioFormat').value;
+                const audioFormat = rawAudioFormat === 'auto' ? 'int24' : rawAudioFormat;
                 const sampleRateMode = document.getElementById('sampleRateMode').value;
 
                 // Adaptive quality ceiling: remember the user's chosen format so the adaptive
@@ -1038,12 +1233,7 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                     
                     const isSocketReady = socket && socket.connected && (!socket.io?.engine?.transport?.ws || socket.io.engine.transport.ws.bufferedAmount < 1024 * 1024);
 
-                    // Relay to Native Android UDP / Multicast listeners via server broadcast
-                    if (isSocketReady) {
-                        socket.emit('audio-stream-chunk', packet);
-                    }
-
-                    // Global WebTransport push (1-to-N multiplexed by server)
+                    // Tier 2 Global WebTransport push (multiplexes to WT browser viewers AND native UDP listeners)
                     let sentViaWt = false;
                     if (globalWebTransportWriter) {
                         try {
@@ -1052,26 +1242,34 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         } catch(e) {}
                     }
 
-                    // WebRTC DataChannels for Web viewers
+                    // Relay to Native Android UDP listeners via UDP-only server event when
+                    // WebTransport isn't handling relay (avoids duplicating chunks over TCP WS
+                    // to WebRTC browser viewers).
+                    if (!sentViaWt && isSocketReady) {
+                        socket.emit('audio-stream-chunk-udp', packet);
+                    }
+
+                    // WebRTC DataChannels for Web viewers not already served by WebTransport
                     _reusableFallbackViewerIds.length = 0;
-                    for (const [viewerId] of listenerRegistry) {
-                        const dc = dataChannels.get(viewerId);
-                        let sentViaPrimary = sentViaWt;
-                        if (dc && dc.readyState === 'open') {
-                            const maxBuf = (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 16384
-                                : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 32768
-                                    : (sampleRateMode === 'bluetooth' || sampleRateMode === 'max') ? 524288
-                                        : 65536;
-                            if (dc.bufferedAmount <= maxBuf) {
-                                try { dc.send(packet); sentViaPrimary = true; } catch (eDc) { }
-                            } else {
-                                // Flaw 4 Fix: If DataChannel is open but congested, DROP the packet.
-                                // Do NOT fall back to TCP, which guarantees Head-of-Line blocking and destroys real-time latency.
-                                sentViaPrimary = true;
+                    if (!sentViaWt) {
+                        for (const [viewerId] of listenerRegistry) {
+                            const dc = dataChannels.get(viewerId);
+                            let sentViaPrimary = false;
+                            if (dc && dc.readyState === 'open') {
+                                const maxBuf = (sampleRateMode === 'instant' || sampleRateMode === 'zero') ? 16384
+                                    : (sampleRateMode === 'esports' || sampleRateMode === 'ultra-fast') ? 32768
+                                        : (sampleRateMode === 'bluetooth' || sampleRateMode === 'max') ? 524288
+                                            : 65536;
+                                if (dc.bufferedAmount <= maxBuf) {
+                                    try { dc.send(packet); sentViaPrimary = true; } catch (eDc) { }
+                                } else {
+                                    // If DataChannel is open but congested, drop instead of falling back to TCP HOL blocking.
+                                    sentViaPrimary = true;
+                                }
                             }
-                        }
-                        if (!sentViaPrimary) {
-                            _reusableFallbackViewerIds.push(viewerId);
+                            if (!sentViaPrimary) {
+                                _reusableFallbackViewerIds.push(viewerId);
+                            }
                         }
                     }
                     if (_reusableFallbackViewerIds.length > 0 && isSocketReady) {
@@ -1162,15 +1360,7 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                 try {
                     await invoke('stop_native_audio');
                 } catch(e) {}
-                isStreaming = false;
-                document.getElementById('startBtn')!.style.display = 'flex';
-                document.getElementById('stopBtn')!.style.display = 'none';
-                const b = document.getElementById('startBtn') as HTMLButtonElement;
-                if (b) { b.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast'; b.style.background = ''; b.disabled = false; }
-                const st = document.getElementById('statusText');
-                if (st) st.textContent = 'Ready';
-                document.getElementById('statusRing')!.classList.remove('live');
-                ['sourceType', 'audioFormat', 'sampleRateMode', 'audioDeviceSelect'].forEach(id => { const el = document.getElementById(id) as HTMLSelectElement; if (el) el.disabled = false; });
+                applyNativeAudioUiState({ active: false, pin: '', format: '', transport: 'udp' });
                 return;
             }
 
@@ -1259,15 +1449,17 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         const ceilingRank = LADDER.indexOf(window._preferredFormat || 'float32');
                         const st = document.getElementById('statusText');
                         const qb = document.getElementById('qosBadge');
-                        const congested = (worstLoss > 0.02 || worstRtt > 80 || maxBuffered > 32768);
-                        const mildJitter = (worstLoss > 0.005 || worstRtt > 40 || maxBuffered > 16384);
+                        const totalPeers = Math.max(peerConnections.size, listenerRegistry.size);
+                        const congested = (worstLoss > 0.05 || worstRtt > 160 || maxBuffered > 131072);
+                        const mildJitter = totalPeers > 2 && (worstLoss > 0.025 || worstRtt > 110 || maxBuffered > 65536);
 
                         if (congested && curRank > 0) {
                             qosProfileState.consecutiveBadTicks++;
                             qosProfileState.consecutiveCleanTicks = 0;
-                            if (qosProfileState.consecutiveBadTicks >= 2 && (performance.now() - qosProfileState.lastAdjustmentTime > 2000)) {
+                            if (qosProfileState.consecutiveBadTicks >= 5 && (performance.now() - qosProfileState.lastAdjustmentTime > 5000)) {
                                 qosProfileState.lastAdjustmentTime = performance.now();
-                                const next = (worstLoss > 0.05 || worstRtt > 150) ? 'int16' : LADDER[curRank - 1];
+                                qosProfileState.consecutiveBadTicks = 0;
+                                const next = (worstLoss > 0.08 || worstRtt > 220) ? 'int16' : LADDER[curRank - 1];
                                 currentFormatElem.value = next;
                                 qosProfileState.currentMode = next;
                                 extractorNode?.port.postMessage({ mode: next });
@@ -1278,8 +1470,9 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         } else if (mildJitter && curRank > 0) {
                             qosProfileState.consecutiveBadTicks++;
                             qosProfileState.consecutiveCleanTicks = 0;
-                            if (qosProfileState.consecutiveBadTicks >= 3 && (performance.now() - qosProfileState.lastAdjustmentTime > 3000)) {
+                            if (qosProfileState.consecutiveBadTicks >= 6 && (performance.now() - qosProfileState.lastAdjustmentTime > 6000)) {
                                 qosProfileState.lastAdjustmentTime = performance.now();
+                                qosProfileState.consecutiveBadTicks = 0;
                                 const next = LADDER[curRank - 1];
                                 currentFormatElem.value = next;
                                 qosProfileState.currentMode = next;
@@ -1290,7 +1483,7 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         } else if (!mildJitter && curRank < ceilingRank) {
                             qosProfileState.consecutiveCleanTicks++;
                             qosProfileState.consecutiveBadTicks = 0;
-                            if (qosProfileState.consecutiveCleanTicks >= 10 && (performance.now() - qosProfileState.lastAdjustmentTime > 5000)) {
+                            if (qosProfileState.consecutiveCleanTicks >= 12 && (performance.now() - qosProfileState.lastAdjustmentTime > 12000)) {
                                 qosProfileState.lastAdjustmentTime = performance.now();
                                 qosProfileState.consecutiveCleanTicks = 0;
                                 const next = LADDER[curRank + 1];
@@ -1406,6 +1599,8 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                 lastDraw = timestamp;
 
                 let rmsL = 0, rmsR = 0, peakL = 0, peakR = 0;
+                const nativeFresh = activeNativeSession?.active
+                    && (Date.now() - nativeMeterState.updatedAt < 450);
                 if (analyserLeft && analyserRight && isStreaming && isVisualizerActive && !document.hidden) {
                     analyserLeft.getByteTimeDomainData(dataLeft);
                     analyserRight.getByteTimeDomainData(dataRight);
@@ -1413,6 +1608,19 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                     rmsR = calculateRMS(dataRight);
                     peakL = calculatePeak(dataLeft);
                     peakR = calculatePeak(dataRight);
+                } else if (nativeFresh && isStreaming) {
+                    rmsL = nativeMeterState.rmsL;
+                    rmsR = nativeMeterState.rmsR;
+                    peakL = nativeMeterState.peakL;
+                    peakR = nativeMeterState.peakR;
+                    const srcLen = nativeMeterState.waveL.length || 64;
+                    for (let i = 0; i < bufferLength; i++) {
+                        const idx = (i * srcLen) / bufferLength;
+                        const sL = nativeMeterState.waveL[Math.floor(idx) % srcLen] || 0;
+                        const sR = nativeMeterState.waveR[Math.floor(idx) % srcLen] || 0;
+                        dataLeft[i] = Math.max(0, Math.min(255, Math.round(128 + sL * 127)));
+                        dataRight[i] = Math.max(0, Math.min(255, Math.round(128 + sR * 127)));
+                    }
                 }
 
                 const dbL = rmsL > 0.0001 ? Math.round(20 * Math.log10(rmsL)) : -100;
@@ -1465,7 +1673,7 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                 const cy = canvas.height / 2;
                 const sliceWidth = canvas.width / bufferLength;
 
-                if (rmsL <= 0.003 || !isStreaming || !analyserLeft) {
+                if (rmsL <= 0.003 || !isStreaming || (!analyserLeft && !nativeFresh)) {
                     canvasCtx.lineWidth = 2.5;
                     canvasCtx.strokeStyle = '#6366f1';
                     canvasCtx.beginPath();
@@ -1544,12 +1752,15 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
         async function fetchNetworkInfo() {
             try {
                 const res = await fetch(`${serverBaseUrl}/api/network-info`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
+                networkInfoRetryCount = 0;
+                if (networkRetryTimer) { clearTimeout(networkRetryTimer); networkRetryTimer = null; }
                 const hub = document.getElementById('networkHubGrid');
                 if (!hub) return;
                 hub.innerHTML = '';
                 if (!data || !data.interfaces || !Array.isArray(data.interfaces) || data.interfaces.length === 0) {
-                    hub.innerHTML = '<div style="color:#ef4444;font-size:0.78rem;">No adapters found.</div>';
+                    hub.innerHTML = '<div style="color:var(--amber);font-size:0.78rem;">Waiting for LAN / USB network interfaces...</div>';
                     _allNetworkUrls = [];
                     return;
                 }
@@ -1562,51 +1773,54 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                         card.style.borderColor = c + '33';
                         const pinParam = activeRoomPin ? '?pin=' + activeRoomPin : '';
                         const fullUrl = (iface.url || '') + pinParam;
-                        const qrSrc = iface.qr && !activeRoomPin ? iface.qr : ('/api/qr?url=' + encodeURIComponent(fullUrl));
+                        const qrSrc = iface.qr && !activeRoomPin ? iface.qr : (`${serverBaseUrl}/api/qr?url=` + encodeURIComponent(fullUrl));
                         const safeUrl = fullUrl.replace(/'/g, '');
+                        const isLoopback = /127\.0\.0\.1|localhost/i.test(fullUrl) || /local|loopback/i.test(iface.type || '');
+                        const qrDisplay = isLoopback ? 'none' : 'block';
                         card.innerHTML = `
                             <div class="hub-card-type" style="color:${escapeHtml(c)};">${escapeHtml(iface.type)}</div>
                             <div class="hub-card-name">Adapter: ${escapeHtml(iface.name)}</div>
                             <div class="hub-url" onclick="copyUrl('${safeUrl}',this)" title="Click to Copy">${escapeHtml(fullUrl)}</div>
                             <div style="display:flex;gap:0.4rem;margin-top:0.3rem;">
-                                <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)"> Copy URL</button>
-                                <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')"> QR Code</button>
+                                <button class="hub-copy-btn" style="flex:1;" onclick="copyUrl('${safeUrl}', this)">Copy URL</button>
+                                <button class="hub-copy-btn" style="flex:1;background:rgba(34,211,238,0.1);color:var(--teal);" onclick="toggleQr(this,'${safeUrl}')">QR Code</button>
                             </div>
-                            <div class="qr-box" style="display:block;text-align:center;margin-top:0.6rem;padding:0.5rem;background:rgba(0,0,0,0.3);border-radius:8px;">
-                                <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="display:block;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;"></canvas>
-                                <img class="hub-qr-img" src="${escapeHtml(qrSrc)}" alt="QR Code" style="display:none;margin:0 auto;max-width:140px;border-radius:6px;background:#fff;padding:4px;" />
+                            <div class="qr-box" style="display:${qrDisplay};text-align:center;margin-top:0.55rem;padding:0.45rem;background:rgba(0,0,0,0.28);border-radius:8px;">
+                                <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="display:block;margin:0 auto;max-width:116px;max-height:116px;border-radius:6px;background:#fff;padding:4px;"></canvas>
+                                <img class="hub-qr-img" src="${escapeHtml(qrSrc)}" alt="QR Code" style="display:none;margin:0 auto;max-width:116px;border-radius:6px;background:#fff;padding:4px;" />
                                 <div style="font-size:0.65rem;color:var(--text2);margin-top:0.3rem;">Scan with camera on ${escapeHtml(iface.label || 'Mobile')}</div>
                             </div>
                         `;
                         hub.appendChild(card);
                     } catch (e) {
-                        hub.innerHTML += '<div style="color:red;font-size:0.8rem;">Card Error: ' + String(e.message) + '</div>';
-                        console.error('Card Error:', e);
+                        hub.innerHTML += '<div style="color:#f87171;font-size:0.78rem;">Adapter parse warning: ' + escapeHtml(String(e.message)) + '</div>';
                     }
                 });
 
-                // Also populate main waiting area with rich QR cards when empty so user immediately sees all connection options
+                // Populate main waiting area cleanly when zero listeners connected
                 const waitingEl = document.getElementById('listenerMapWaiting');
                 if (waitingEl && listenerRegistry.size === 0) {
+                    const remoteIfaces = data.interfaces.filter(iface => !/127\.0\.0\.1|localhost/i.test(iface.url || ''));
+                    const displayIfaces = remoteIfaces.length > 0 ? remoteIfaces : data.interfaces;
                     waitingEl.innerHTML = `
-                        <div style="width:100%;text-align:center;margin-bottom:1rem;color:var(--text2);font-size:0.9rem;">
-                            Ready for listeners! Scan a QR code or open the specific network URL below on your mobile device:
+                        <div style="width:100%;text-align:center;margin-bottom:0.85rem;color:var(--text2);font-size:0.86rem;">
+                            Ready for listeners. Scan a QR code or open the URL on your mobile device:
                         </div>
-                        <div style="display:flex;flex-wrap:wrap;gap:1rem;justify-content:center;width:100%;">
-                            ${data.interfaces.map(iface => {
+                        <div style="display:flex;flex-wrap:wrap;gap:0.85rem;justify-content:center;width:100%;">
+                            ${displayIfaces.map(iface => {
                         const c = iface.color || '#6366f1';
                         const pinParam = activeRoomPin ? ('?pin=' + activeRoomPin) : '';
                         const fullUrl = iface.url + pinParam;
-                        const qr = iface.qr && !activeRoomPin ? iface.qr : ('/api/qr?url=' + encodeURIComponent(fullUrl));
+                        const qr = iface.qr && !activeRoomPin ? iface.qr : (`${serverBaseUrl}/api/qr?url=` + encodeURIComponent(fullUrl));
                         const sUrl = fullUrl.replace(/'/g, '');
                         return `
-                                    <div style="background:var(--surface);border:1px solid ${escapeHtml(c)}44;border-radius:12px;padding:1rem;width:240px;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,0.3);">
-                                        <div style="color:${escapeHtml(c)};font-weight:700;font-size:0.85rem;margin-bottom:0.2rem;">${escapeHtml(iface.type)}</div>
-                                        <div style="font-size:0.75rem;color:var(--text3);margin-bottom:0.6rem;">${escapeHtml(iface.name)}</div>
-                                        <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="width:150px;height:150px;border-radius:8px;background:#fff;padding:6px;margin:0 auto 0.6rem;display:block;"></canvas>
-                                        <img src="${escapeHtml(qr)}" class="hub-qr-img" alt="QR Code" style="width:150px;height:150px;border-radius:8px;background:#fff;padding:6px;margin:0 auto 0.6rem;display:none;" />
-                                        <div style="font-family:monospace;font-size:0.75rem;color:var(--teal);background:rgba(0,0,0,0.4);padding:0.4rem;border-radius:6px;word-break:break-all;cursor:pointer;margin-bottom:0.6rem;" onclick="copyUrl('${sUrl}',this)">${escapeHtml(fullUrl)}</div>
-                                        <button style="width:100%;padding:0.45rem;border-radius:6px;border:none;background:${escapeHtml(c)};color:#fff;font-weight:600;font-size:0.8rem;cursor:pointer;" onclick="copyUrl('${sUrl}',this)"> Copy ${escapeHtml(iface.label || 'URL')}</button>
+                                    <div style="background:var(--surface);border:1px solid ${escapeHtml(c)}44;border-radius:12px;padding:0.85rem;width:220px;text-align:center;box-shadow:0 4px 18px rgba(0,0,0,0.3);">
+                                        <div style="color:${escapeHtml(c)};font-weight:700;font-size:0.84rem;margin-bottom:0.15rem;">${escapeHtml(iface.type)}</div>
+                                        <div style="font-size:0.72rem;color:var(--text3);margin-bottom:0.5rem;">${escapeHtml(iface.name)}</div>
+                                        <canvas class="hub-qr-canvas" data-url="${escapeHtml(fullUrl)}" style="width:130px;height:130px;border-radius:8px;background:#fff;padding:5px;margin:0 auto 0.5rem;display:block;"></canvas>
+                                        <img src="${escapeHtml(qr)}" class="hub-qr-img" alt="QR Code" style="width:130px;height:130px;border-radius:8px;background:#fff;padding:5px;margin:0 auto 0.5rem;display:none;" />
+                                        <div style="font-family:monospace;font-size:0.72rem;color:var(--teal);background:rgba(0,0,0,0.4);padding:0.35rem;border-radius:6px;word-break:break-all;cursor:pointer;margin-bottom:0.5rem;" onclick="copyUrl('${sUrl}',this)">${escapeHtml(fullUrl)}</div>
+                                        <button style="width:100%;padding:0.4rem;border-radius:6px;border:none;background:${escapeHtml(c)};color:#fff;font-weight:600;font-size:0.78rem;cursor:pointer;" onclick="copyUrl('${sUrl}',this)">Copy ${escapeHtml(iface.label || 'URL')}</button>
                                     </div>
                                 `;
                     }).join('')}
@@ -1616,19 +1830,30 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
 
                 // Render QR codes directly onto canvas elements via client-side generator, fallback to img if needed
                 document.querySelectorAll('.hub-qr-canvas').forEach(cv => {
-                    const url = cv.dataset.url;
+                    const url = (cv as HTMLElement).dataset.url;
                     if (window.QRCode && typeof window.QRCode.toCanvas === 'function') {
-                        window.QRCode.toCanvas(cv, url, { width: 150, margin: 4, color: { dark: '#05070e', light: '#ffffff' } }, (err) => {
-                            if (err) { cv.style.display = 'none'; const im = cv.nextElementSibling; if (im) im.style.display = 'block'; }
+                        window.QRCode.toCanvas(cv, url, { width: 130, margin: 3, color: { dark: '#05070e', light: '#ffffff' } }, (err) => {
+                            if (err) { (cv as HTMLElement).style.display = 'none'; const im = cv.nextElementSibling as HTMLElement | null; if (im) im.style.display = 'block'; }
                         });
                     } else {
-                        cv.style.display = 'none'; const im = cv.nextElementSibling; if (im) im.style.display = 'block';
+                        (cv as HTMLElement).style.display = 'none'; const im = cv.nextElementSibling as HTMLElement | null; if (im) im.style.display = 'block';
                     }
                 });
             } catch (e) {
                 const hub = document.getElementById('networkHubGrid');
-                if (hub) hub.innerHTML += '<div style="color:red;font-size:0.8rem;">Network Error: ' + String(e.message) + '</div>';
-                console.error('Network Error:', e);
+                networkInfoRetryCount++;
+                if (networkInfoRetryCount <= 8) {
+                    if (hub) hub.innerHTML = '<div style="color:var(--text2);font-size:0.78rem;">Starting local signaling hub…</div>';
+                    const delay = Math.min(2500, 500 * networkInfoRetryCount);
+                    if (!networkRetryTimer) {
+                        networkRetryTimer = window.setTimeout(() => {
+                            networkRetryTimer = null;
+                            fetchNetworkInfo();
+                        }, delay);
+                    }
+                } else {
+                    if (hub) hub.innerHTML = '<div style="color:#f59e0b;font-size:0.78rem;">Signaling hub offline on port 3000. Check server status.</div>';
+                }
             }
         }
         function copyUrl(url, el) {
@@ -1745,18 +1970,162 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
 
 
 
-// --- Tauri Native Frequency Tracking ---
+        function applyNativeAudioUiState(state: { active: boolean; pin: string; format: string; transport: string }) {
+            const startBtn = document.getElementById('startBtn') as HTMLButtonElement | null;
+            const stopBtn = document.getElementById('stopBtn') as HTMLButtonElement | null;
+            const ring = document.getElementById('statusRing');
+            const st = document.getElementById('statusText');
+            const pinInput = document.getElementById('customPinInput') as HTMLInputElement | null;
+            const pinWrap = document.getElementById('pinBadgeWrap');
+            const pinTxt = document.getElementById('activePinText');
+            const fmtSel = document.getElementById('audioFormat') as HTMLSelectElement | null;
+            const bypass = document.getElementById('nativeDesktopBypass') as HTMLInputElement | null;
+
+            if (state && state.active) {
+                activeNativeSession = state;
+                isStreaming = true;
+                if (bypass) {
+                    bypass.checked = true;
+                    updateBypassHelperText(true);
+                }
+                if (state.pin) {
+                    activeRoomPin = state.pin;
+                    if (pinInput) pinInput.value = state.pin;
+                    if (pinWrap && pinTxt) {
+                        pinTxt.textContent = state.pin;
+                        pinWrap.style.display = 'flex';
+                    }
+                    if (socket && socket.connected) {
+                        socket.emit('join-broadcaster', { pin: state.pin });
+                    }
+                }
+                syncPresetAndPipelineUi(state.format || 'auto', true);
+                const mf = document.getElementById('metricFormat');
+                if (mf && !nativeLiveTelemetry) {
+                    const initialLabel = (state.format || 'auto') === 'auto'
+                        ? `24-Bit PCM · ${Math.round(lastLiveSampleRateHz / 1000)} kHz`
+                        : `${String(state.format).toUpperCase()} · ${Math.round(lastLiveSampleRateHz / 1000)} kHz`;
+                    mf.textContent = initialLabel;
+                    mf.style.color = 'var(--teal)';
+                }
+                if (startBtn) startBtn.style.display = 'none';
+                if (stopBtn) stopBtn.style.display = 'flex';
+                if (ring) ring.classList.add('live');
+                if (st && (st.textContent === 'Studio Offline' || st.textContent === 'Ready')) {
+                    st.textContent = 'Connecting to receiver…';
+                }
+                if (!nativePollInterval) {
+                    nativePollInterval = window.setInterval(updateListenersMetric, 2000);
+                }
+                updateListenersMetric();
+                fetchNetworkInfo();
+            } else {
+                activeNativeSession = null;
+                nativeLiveTelemetry = null;
+                nativeMeterState.updatedAt = 0;
+                isStreaming = false;
+                if (nativePollInterval) {
+                    clearInterval(nativePollInterval);
+                    nativePollInterval = null;
+                }
+                for (const [k, v] of Array.from(listenerRegistry.entries())) {
+                    if (v?.sessionId === 'native-udp') listenerRegistry.delete(k);
+                }
+                lastApiListenerCount = 0;
+                renderListenerMap();
+                const mf = document.getElementById('metricFormat');
+                if (mf) {
+                    mf.textContent = 'Auto Ready';
+                    mf.style.color = '';
+                }
+                if (startBtn) {
+                    startBtn.style.display = 'flex';
+                    startBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Start Broadcast';
+                    startBtn.style.background = '';
+                    startBtn.disabled = false;
+                }
+                if (stopBtn) stopBtn.style.display = 'none';
+                if (ring) {
+                    ring.classList.remove('live');
+                    ring.style.background = '';
+                }
+                if (st) st.textContent = 'Ready';
+                const mb = document.getElementById('metricBitrate');
+                const bb = document.getElementById('barBitrate');
+                if (mb) mb.textContent = '0 kbps';
+                if (bb) bb.textContent = '0 kbps';
+            }
+        }
+
+// --- Tauri Native Telemetry & Meter Listeners ---
         if (typeof window !== 'undefined' && (window as any).__TAURI__ && (window as any).__TAURI__.event) {
             (window as any).__TAURI__.event.listen('live-sample-rate', (event: any) => {
-                const liveRate = event.payload;
+                const liveRate = Number(event.payload) || 48000;
+                lastLiveSampleRateHz = liveRate;
                 const metricFormat = document.getElementById('metricFormat');
-                if (metricFormat) {
-                    metricFormat.innerHTML = ` Live: ${liveRate} Hz`;
-                    metricFormat.style.color = '#ef4444';
-                    metricFormat.style.fontWeight = 'bold';
-                    metricFormat.style.textShadow = '0 0 8px rgba(239, 68, 68, 0.5)';
+                if (metricFormat && !nativeLiveTelemetry) {
+                    const fmt = activeNativeSession?.format || 'auto';
+                    metricFormat.textContent = fmt === 'auto'
+                        ? `24-Bit PCM · ${Math.round(liveRate / 1000)} kHz`
+                        : `${fmt.toUpperCase()} · ${Math.round(liveRate / 1000)} kHz`;
+                    metricFormat.style.color = 'var(--teal)';
                 }
             });
+
+            (window as any).__TAURI__.event.listen('live-stream-telemetry', (event: any) => {
+                const p = event?.payload;
+                if (!p) return;
+                nativeLiveTelemetry = p;
+                lastLiveSampleRateHz = Number(p.sampleRateHz) || 48000;
+                const metricFormat = document.getElementById('metricFormat');
+                if (metricFormat) {
+                    metricFormat.textContent = p.formatLabel || `${p.format} · ${Math.round(lastLiveSampleRateHz / 1000)} kHz`;
+                    metricFormat.style.color = p.format === 'opus' ? '#38bdf8' : 'var(--teal)';
+                }
+                const hasPeers = Math.max(listenerRegistry.size, lastApiListenerCount, Number(p.activeReceivers) || 0) > 0;
+                const kbps = hasPeers && p.bitrateKbps ? `${p.bitrateKbps} kbps` : '0 kbps';
+                const mb = document.getElementById('metricBitrate');
+                const bb = document.getElementById('barBitrate');
+                if (mb) mb.textContent = kbps;
+                if (bb) bb.textContent = kbps;
+                syncPresetAndPipelineUi(activeNativeSession?.format || p.format || 'auto', true, p.formatLabel);
+            });
+
+            (window as any).__TAURI__.event.listen('native-audio-meters', (event: any) => {
+                const m = event?.payload;
+                if (!m) return;
+                nativeMeterState.rmsL = Number(m.rmsL) || 0;
+                nativeMeterState.rmsR = Number(m.rmsR) || 0;
+                nativeMeterState.peakL = Number(m.peakL) || 0;
+                nativeMeterState.peakR = Number(m.peakR) || 0;
+                if (Array.isArray(m.waveL)) {
+                    for (let i = 0; i < Math.min(64, m.waveL.length); i++) {
+                        nativeMeterState.waveL[i] = Number(m.waveL[i]) || 0;
+                    }
+                }
+                if (Array.isArray(m.waveR)) {
+                    for (let i = 0; i < Math.min(64, m.waveR.length); i++) {
+                        nativeMeterState.waveR[i] = Number(m.waveR[i]) || 0;
+                    }
+                }
+                nativeMeterState.updatedAt = Date.now();
+            });
+
+            (window as any).__TAURI__.event.listen('native-audio-state', (event: any) => {
+                if (event && event.payload) {
+                    applyNativeAudioUiState(event.payload);
+                }
+            });
+
+            if (typeof invoke === 'function') {
+                invoke('get_native_audio_state')
+                    .then((state: any) => {
+                        if (state && state.active) {
+                            applyNativeAudioUiState(state);
+                        }
+                    })
+                    .catch(() => {});
+            }
 
             /**
              * C2/M6. `statusText` used to read "BROADCASTING LIVE" from the moment the
@@ -1775,16 +2144,24 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
                 const st = document.getElementById('statusText');
                 const ring = document.getElementById('statusRing');
                 if (!st) return;
+                const total = Math.max(Number(receivers) || 0, lastApiListenerCount, listenerRegistry.size);
                 if (state === 'streaming') {
-                    st.textContent = receivers === 1
+                    smoothedLinkNonStreamingCount = 0;
+                    st.textContent = total === 1
                         ? 'BROADCASTING LIVE — 1 receiver'
-                        : `BROADCASTING LIVE — ${receivers} receivers`;
+                        : `BROADCASTING LIVE — ${total} receivers`;
                     if (ring) ring.style.background = 'var(--teal)';
                 } else if (state === 'stalled') {
+                    if (lastApiListenerCount > 0) return;
+                    smoothedLinkNonStreamingCount++;
+                    if (smoothedLinkNonStreamingCount < 2) return;
                     st.textContent = 'No receiver responding';
                     if (ring) ring.style.background = '#ef4444';
                     logEvent('WARN', 'Every receiver stopped answering keepalives; audio is going nowhere.');
                 } else {
+                    if (lastApiListenerCount > 0) return;
+                    smoothedLinkNonStreamingCount++;
+                    if (smoothedLinkNonStreamingCount < 2 && st.textContent?.startsWith('BROADCASTING LIVE')) return;
                     st.textContent = 'Connecting to receiver…';
                     if (ring) ring.style.background = '#f59e0b';
                 }

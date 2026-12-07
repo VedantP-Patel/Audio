@@ -338,11 +338,9 @@ impl FatKernel {
         // path means this receiver can actually decode them.
         #[cfg(feature = "e2ee")]
         let size = {
-            let Some(plain_size) = hifi_core::packet::decrypt_packet_if_needed(
-                &mut self.recv_buf,
-                &self.crypto,
-                seq,
-            ) else {
+            let Some(plain_size) =
+                hifi_core::packet::decrypt_packet_if_needed(&mut self.recv_buf, &self.crypto, seq)
+            else {
                 self.dropped_packets += 1;
                 return;
             };
@@ -577,10 +575,8 @@ impl FatKernel {
                 let mut rb = [0u8; 8];
                 lb.copy_from_slice(&payload[i * 16..i * 16 + 8]);
                 rb.copy_from_slice(&payload[i * 16 + 8..i * 16 + 16]);
-                self.dsp.push_stereo(
-                    f64::from_le_bytes(lb) as f32,
-                    f64::from_le_bytes(rb) as f32,
-                );
+                self.dsp
+                    .push_stereo(f64::from_le_bytes(lb) as f32, f64::from_le_bytes(rb) as f32);
             }
         } else if mode == 0 {
             let frames = payload.len() / 4;
@@ -681,8 +677,11 @@ impl FatKernel {
 
         if !self.playback_started {
             if available < prebuffer {
-                self.plc
-                    .conceal_block(&mut self.output_l[..frames], &mut self.output_r[..frames], self.sample_rate);
+                self.plc.conceal_block(
+                    &mut self.output_l[..frames],
+                    &mut self.output_r[..frames],
+                    self.sample_rate,
+                );
                 return 1.0;
             }
             self.playback_started = true;
@@ -694,8 +693,11 @@ impl FatKernel {
             // than the number of outages.
             self.underrun_count = self.underrun_count.saturating_add(1);
             self.playback_started = false;
-            self.plc
-                .conceal_block(&mut self.output_l[..frames], &mut self.output_r[..frames], self.sample_rate);
+            self.plc.conceal_block(
+                &mut self.output_l[..frames],
+                &mut self.output_r[..frames],
+                self.sample_rate,
+            );
             return 1.0;
         }
 
@@ -1003,7 +1005,14 @@ mod tests {
         }
         let mut buf = Vec::new();
         hifi_core::packet::build_rtp_packet(
-            &mut buf, 1 | 0x20, 48_000, seq, 0, 0x1234_abcd, &payload, &None,
+            &mut buf,
+            1 | 0x20,
+            48_000,
+            seq,
+            0,
+            0x1234_abcd,
+            &payload,
+            &None,
         );
         buf
     }
@@ -1029,26 +1038,38 @@ mod tests {
         kernel.push_packet(&tone_packet(128, 0, 0));
         kernel.read_audio_block(128, TARGET, TARGET, 1.0, false);
         assert_eq!(kernel.get_underruns(), 0, "a cold start is not an outage");
-        assert!(kernel.get_concealed_frames() > 0, "the gate conceals rather than idling");
+        assert!(
+            kernel.get_concealed_frames() > 0,
+            "the gate conceals rather than idling"
+        );
 
         // Over target: playback starts and stays started while the ring holds up.
         kernel.push_packet(&tone_packet(240, 1, 128));
         let before = kernel.get_concealed_frames();
         kernel.read_audio_block(128, TARGET, TARGET, 1.0, false);
         assert_eq!(kernel.get_underruns(), 0);
-        assert_eq!(before, kernel.get_concealed_frames(), "a served block conceals nothing");
+        assert_eq!(
+            before,
+            kernel.get_concealed_frames(),
+            "a served block conceals nothing"
+        );
 
         // Drain it. 368 frames pushed, 128 consumed; two more blocks empty it.
         kernel.read_audio_block(128, TARGET, TARGET, 1.0, false);
         kernel.read_audio_block(128, TARGET, TARGET, 1.0, false);
-        assert_eq!(kernel.get_underruns(), 1, "one outage, counted on the transition");
+        assert_eq!(
+            kernel.get_underruns(),
+            1,
+            "one outage, counted on the transition"
+        );
 
         // The gate is what this test exists for: a single frame arriving does not
         // restart playback, and the wait is not counted as further outages.
         kernel.push_packet(&tone_packet(8, 2, 368));
         kernel.read_audio_block(128, TARGET, TARGET, 1.0, false);
         assert_eq!(
-            kernel.get_underruns(), 1,
+            kernel.get_underruns(),
+            1,
             "the gate held, so the outage was not re-counted 112 times"
         );
 
@@ -1091,13 +1112,17 @@ mod tests {
             peak = peak.max(l.abs());
             sum += l;
         }
-        assert!(peak > 0.05, "the fill continued the tone rather than zeroing: peak {peak}");
+        assert!(
+            peak > 0.05,
+            "the fill continued the tone rather than zeroing: peak {peak}"
+        );
         assert!(peak < 2.0, "and stayed bounded: peak {peak}");
         // No DC step: the old native concealer decayed towards a constant offset and
         // the old browser one stepped straight to zero. Either shows up as a mean.
         assert!(
             (sum / 128.0).abs() < 0.3 * peak,
-            "mean {} against peak {peak}", sum / 128.0
+            "mean {} against peak {peak}",
+            sum / 128.0
         );
     }
 }

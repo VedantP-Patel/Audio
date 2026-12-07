@@ -30,7 +30,11 @@ impl OpusEncoderWrapper {
     /// Now: low latency means `RestrictedLowdelay` and no FEC. FEC is enabled only
     /// when the bitrate is low enough for SILK to actually emit it — see
     /// [`Self::in_band_fec`], which callers should consult rather than assuming.
-    pub fn new(sample_rate: u32, bitrate: u32, is_low_latency: bool) -> Result<Self, HifiCoreError> {
+    pub fn new(
+        sample_rate: u32,
+        bitrate: u32,
+        is_low_latency: bool,
+    ) -> Result<Self, HifiCoreError> {
         let app = if is_low_latency {
             // `opus::Application::LowDelay` is the crate's name for
             // OPUS_APPLICATION_RESTRICTED_LOWDELAY.
@@ -73,6 +77,14 @@ impl OpusEncoderWrapper {
     #[must_use]
     pub fn in_band_fec(&self) -> bool {
         self.in_band_fec
+    }
+
+    /// Update the target bitrate in bits per second without recreating the encoder.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        let clamped = bitrate.clamp(24_000, 510_000);
+        let _ = self
+            .encoder
+            .set_bitrate(opus::Bitrate::Bits(clamped as i32));
     }
 
     pub fn encode_vec_float(

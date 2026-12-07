@@ -373,12 +373,24 @@ impl ExtractorKernel {
                 // The rounding, the clamp and the noise-shaping loop now live in
                 // one place so the two integer branches cannot drift apart.
                 let int_l = Self::quantise(
-                    y_l, tpdf_l, 8_388_607.0, -8_388_608.0, 8_388_607.0, shaping,
-                    &mut ns_e1_l, &mut ns_e2_l,
+                    y_l,
+                    tpdf_l,
+                    8_388_607.0,
+                    -8_388_608.0,
+                    8_388_607.0,
+                    shaping,
+                    &mut ns_e1_l,
+                    &mut ns_e2_l,
                 );
                 let int_r = Self::quantise(
-                    y_r, tpdf_r, 8_388_607.0, -8_388_608.0, 8_388_607.0, shaping,
-                    &mut ns_e1_r, &mut ns_e2_r,
+                    y_r,
+                    tpdf_r,
+                    8_388_607.0,
+                    -8_388_608.0,
+                    8_388_607.0,
+                    shaping,
+                    &mut ns_e1_r,
+                    &mut ns_e2_r,
                 );
 
                 let off = i * 6;
@@ -413,12 +425,24 @@ impl ExtractorKernel {
                 // See the note in the int24 branch: truncation would leave a
                 // two-LSB deadband at zero and make the dither inaudible-by-design.
                 let int_l = Self::quantise(
-                    y_l, tpdf_l, 32_767.0, -32_768.0, 32_767.0, shaping,
-                    &mut ns_e1_l, &mut ns_e2_l,
+                    y_l,
+                    tpdf_l,
+                    32_767.0,
+                    -32_768.0,
+                    32_767.0,
+                    shaping,
+                    &mut ns_e1_l,
+                    &mut ns_e2_l,
                 );
                 let int_r = Self::quantise(
-                    y_r, tpdf_r, 32_767.0, -32_768.0, 32_767.0, shaping,
-                    &mut ns_e1_r, &mut ns_e2_r,
+                    y_r,
+                    tpdf_r,
+                    32_767.0,
+                    -32_768.0,
+                    32_767.0,
+                    shaping,
+                    &mut ns_e1_r,
+                    &mut ns_e2_r,
                 );
 
                 let off = i * 4;
@@ -765,7 +789,12 @@ mod tests {
 
         kernel.set_noise_shaping(false);
         assert!(!kernel.is_noise_shaping());
-        for e in [kernel.ns_e1_l, kernel.ns_e2_l, kernel.ns_e1_r, kernel.ns_e2_r] {
+        for e in [
+            kernel.ns_e1_l,
+            kernel.ns_e2_l,
+            kernel.ns_e1_r,
+            kernel.ns_e2_r,
+        ] {
             assert_bits_eq(e, 0.0, "set_noise_shaping did not clear the history");
         }
 
@@ -776,7 +805,12 @@ mod tests {
         assert!(kernel.ns_e1_l.abs() > 0.0);
 
         kernel.set_mode(4); // int16 -> int24
-        for e in [kernel.ns_e1_l, kernel.ns_e2_l, kernel.ns_e1_r, kernel.ns_e2_r] {
+        for e in [
+            kernel.ns_e1_l,
+            kernel.ns_e2_l,
+            kernel.ns_e1_r,
+            kernel.ns_e2_r,
+        ] {
             assert_bits_eq(e, 0.0, "set_mode did not clear the history");
         }
         // A no-op set_mode must not disturb a running loop.

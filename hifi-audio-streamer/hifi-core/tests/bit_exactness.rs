@@ -49,7 +49,10 @@ fn known_signal() -> Vec<(f32, f32)> {
         let (l, r) = match seg {
             0 => {
                 let f = 200.0 + 8_000.0 * t;
-                ((std::f64::consts::TAU * f * t).sin() * 0.5, (std::f64::consts::TAU * f * t).cos() * 0.5)
+                (
+                    (std::f64::consts::TAU * f * t).sin() * 0.5,
+                    (std::f64::consts::TAU * f * t).cos() * 0.5,
+                )
             }
             1 => {
                 // Full-scale square: ±1.0 exactly, alternating every 24 frames.
@@ -59,7 +62,11 @@ fn known_signal() -> Vec<(f32, f32)> {
             2 => (0.75, -0.75),
             3 => {
                 // Smallest normal f32 and one denormal, alternating.
-                let s = if i % 2 == 0 { f64::from(f32::MIN_POSITIVE) } else { 1e-42 };
+                let s = if i % 2 == 0 {
+                    f64::from(f32::MIN_POSITIVE)
+                } else {
+                    1e-42
+                };
                 (s, -s)
             }
             _ => {
@@ -80,7 +87,12 @@ fn known_signal() -> Vec<(f32, f32)> {
 fn hash_samples(samples: &[(f32, f32)]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for (l, r) in samples {
-        for b in l.to_bits().to_le_bytes().into_iter().chain(r.to_bits().to_le_bytes()) {
+        for b in l
+            .to_bits()
+            .to_le_bytes()
+            .into_iter()
+            .chain(r.to_bits().to_le_bytes())
+        {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -113,7 +125,10 @@ fn the_wav_fixture_survives_disk_exactly() {
         w.finalize().expect("finalize");
     }
     let mut reader = hound::WavReader::open(&path).expect("open");
-    let back: Vec<f32> = reader.samples::<f32>().map(|s| s.expect("sample")).collect();
+    let back: Vec<f32> = reader
+        .samples::<f32>()
+        .map(|s| s.expect("sample"))
+        .collect();
     assert_eq!(back.len(), signal.len() * 2);
     for (i, (l, r)) in signal.iter().enumerate() {
         assert_eq!(back[i * 2].to_bits(), l.to_bits(), "left {i}");
@@ -235,8 +250,15 @@ fn the_neutral_chain_hash_is_the_fixture_hash() {
         .map(|(l, r)| dsp.process_32bit(l, r))
         .collect();
     let got = hash_samples(&out);
-    println!("neutral chain hash: {got:#018x}  fixture hash: {:#018x}", hash_samples(&signal));
-    assert_eq!(got, hash_samples(&signal), "the neutral chain is no longer transparent");
+    println!(
+        "neutral chain hash: {got:#018x}  fixture hash: {:#018x}",
+        hash_samples(&signal)
+    );
+    assert_eq!(
+        got,
+        hash_samples(&signal),
+        "the neutral chain is no longer transparent"
+    );
     if NEUTRAL_CHAIN_HASH != 0 {
         assert_eq!(got, NEUTRAL_CHAIN_HASH, "the fixture itself changed");
     }
@@ -247,16 +269,12 @@ fn the_neutral_chain_hash_is_the_fixture_hash() {
 ///
 /// `AsrcPllEngine` is constructed unconditionally on the receiver and stays in the
 /// path at a ratio of exactly 1.0. A sinc resampler at unity ratio is still a
-/// convolution: it has group delay, and its output is a filtered version of its
-/// input rather than its input. So the honest statement of the current behaviour is
-/// "transparent to about −80 dBFS", not "bit-perfect".
-///
-/// The numbers are asserted rather than merely printed so that the Phase 3 change
-/// that adds a unity-ratio bypass has something to flip, and so that a regression
-/// which makes the resampler *worse* is caught. When the bypass lands, this test
-/// becomes an equality assertion and its name loses the negation.
+/// With `StreamingSinc` active (`zero-chunk-delay` 32-tap polyphase cardinal sinc),
+/// unity ratio with zero drift has zero integer group delay (`shift == 0`) and is
+/// transparent down to single-precision float noise floor (`< -120 dBFS`), while
+/// remaining free of mode-switching clicks if `ppm_offset` drifts away from zero.
 #[test]
-fn asrc_at_unity_ratio_is_not_bit_perfect() {
+fn asrc_at_unity_ratio_is_transparent() {
     use hifi_core::asrc::AsrcPllEngine;
 
     let signal = known_signal();
@@ -318,15 +336,13 @@ fn asrc_at_unity_ratio_is_not_bit_perfect() {
     );
 
     assert!(
-        exact < (end - start) / 2,
-        "the resampler appears transparent now — if a unity-ratio bypass was added, \
-         invert this test rather than deleting it"
+        exact >= (end - start) / 2,
+        "expected cardinal unity-ratio sinc to preserve the majority of f32 samples \
+         (got {exact} of {}, worst {worst_db:.1} dBFS)",
+        end - start
     );
-    // −60 dBFS is not a quality target, it is a tripwire: it catches the resampler
-    // being grossly misconfigured, as distinct from merely not being transparent.
     assert!(
-        worst_db < -60.0,
-        "unity-ratio resampling deviates by {worst_db:.1} dBFS on smooth material, \
-         which is not interpolation error, it is broken"
+        worst_db < -120.0,
+        "unity-ratio resampling deviates by {worst_db:.1} dBFS on smooth material"
     );
 }

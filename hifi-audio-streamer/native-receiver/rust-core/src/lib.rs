@@ -8,19 +8,22 @@
 // failed socket clone fails session start, and a JNI string failure returns null.
 #![deny(clippy::unwrap_used)]
 
-use jni::JNIEnv;
-use jni::objects::{JClass, JFloatArray, JString};
-use jni::sys::{jlong, jint, jfloat, jboolean};
-use oboe::{AudioStream, AudioStreamBuilder, PerformanceMode, SharingMode, AudioOutputCallback, DataCallbackResult, Stereo, AudioStreamBase, AudioStreamSafe};
 use hifi_core::codec::{FlacDecoderWrapper, OpusDecoderWrapper};
-use hifi_core::dsp::{AudioRingBuffer, PendingDspParams, DspEngine};
+use hifi_core::dsp::{AudioRingBuffer, DspEngine, PendingDspParams};
 use hifi_core::net::{host_of, join_host_port};
 use hifi_core::packet::DuplicateFilter;
+use jni::JNIEnv;
+use jni::objects::{JClass, JFloatArray, JString};
+use jni::sys::{jboolean, jfloat, jint, jlong};
+use oboe::{
+    AudioOutputCallback, AudioStream, AudioStreamBase, AudioStreamBuilder, AudioStreamSafe,
+    DataCallbackResult, PerformanceMode, SharingMode, Stereo,
+};
 
-use std::sync::{Arc, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicI32, Ordering};
-use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::io::Read;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -108,6 +111,14 @@ struct MyAudioCallback {
     /// loss concealment. It is now the AR model's per-consumer state, owned here for the
     /// same reason: concealment belongs to whoever is playing out, not to the shared ring.
     plc: hifi_core::plc::BurgConcealer,
+    /// Keeps ASRC active once drift/sync engages so `ppm` crossing 0 <-> ±1 never
+    /// clicks by jumping in/out of the resampler filter buffer.
+    asrc_engaged: bool,
+    was_bitperfect: bool,
+    crossfade_rem: usize,
+    fade_tail: (f32, f32),
+    latency_sample_div: u16,
+    latency_ema_us: i64,
 }
 
 /// Shared publication slot for [`MyAudioCallback::spectrum_bands`].
@@ -122,7 +133,31 @@ impl AudioOutputCallback for MyAudioCallback {
         audio_data: &mut [(f32, f32)],
     ) -> DataCallbackResult {
         if self.audio_thread_id.load(Ordering::Relaxed) == 0 {
-            self.audio_thread_id.store(unsafe { libc::gettid() } as i32, Ordering::Relaxed);
+            self.audio_thread_id
+                .store(unsafe { libc::gettid() } as i32, Ordering::Relaxed);
+        }
+
+        self.latency_sample_div = self.latency_sample_div.wrapping_add(1);
+        if self.latency_sample_div == 3 || self.latency_sample_div % 250 == 1 {
+            if let Ok(lat_ms) = stream.calculate_latency_millis() {
+                if lat_ms.is_finite() && (0.5..=250.0).contains(&lat_ms) {
+                    let raw_us = (lat_ms * 1000.0).round() as i64;
+                    let smoothed_us = if self.latency_ema_us <= 0
+                        || (raw_us - self.latency_ema_us).abs() > 15_000
+                    {
+                        raw_us
+                    } else {
+                        (self.latency_ema_us * 4 + raw_us) / 5
+                    };
+                    self.latency_ema_us = smoothed_us;
+                    self.ring.set_output_latency_us(smoothed_us);
+                    if self.latency_sample_div >= 3 {
+                        self.ring.mark_latency_settled();
+                    }
+                }
+            }
+        } else if self.latency_sample_div == 50 && self.latency_ema_us <= 0 {
+            self.ring.mark_latency_settled();
         }
 
         let hw_rate = stream.get_sample_rate() as f32;
@@ -151,7 +186,6 @@ impl AudioOutputCallback for MyAudioCallback {
         let update = self.pending_params.take_pending_update();
         let asrc_mode = match update.audio_profile {
             hifi_core::dsp::AudioProfile::Movie => hifi_core::asrc::AsrcMode::FastLinear,
-            hifi_core::dsp::AudioProfile::Music => hifi_core::asrc::AsrcMode::HighResolution,
             _ => hifi_core::asrc::AsrcMode::PolyphaseSinc,
         };
 
@@ -182,7 +216,11 @@ impl AudioOutputCallback for MyAudioCallback {
 
         self.dsp.set_eq_enabled(update.eq_enabled);
 
-        let new_eq_mode = if update.eq_mode == 1 { hifi_core::dsp::EqMode::FirPhaseLinear } else { hifi_core::dsp::EqMode::IirMinimumPhase };
+        let new_eq_mode = if update.eq_mode == 1 {
+            hifi_core::dsp::EqMode::FirPhaseLinear
+        } else {
+            hifi_core::dsp::EqMode::IirMinimumPhase
+        };
         if self.dsp.eq_mode != new_eq_mode {
             self.dsp.eq_mode = new_eq_mode;
             // The taps in the engine still describe a valid filter, so the callback
@@ -206,40 +244,69 @@ impl AudioOutputCallback for MyAudioCallback {
         self.dsp.set_audio_profile(update.audio_profile);
 
         let mut max_amp: f32 = 0.0;
-        
-        let is_bitperfect = !update.eq_enabled
+
+        let dsp_neutral = !update.eq_enabled
             && !update.spatializer_enabled
             && !update.normalizer_enabled
-            && (new_vol - 1.0).abs() < 0.001
-            && (stream_rate - hw_rate).abs() < 1.0
-            && ppm.abs() < 1.0;
+            && (new_vol - 1.0).abs() < 0.001;
+        let rate_match = (stream_rate - hw_rate).abs() < 1.0;
+        let sync_idle = self.ring.group_playout_delay_us.load(Ordering::Relaxed) == 0;
+        if !dsp_neutral || !rate_match || !sync_idle || ppm.abs() >= 1.0 {
+            if !dsp_neutral || !rate_match || !sync_idle || ppm.abs() >= 1.0 {
+                self.asrc_engaged = true;
+            }
+        }
+        let is_bitperfect = dsp_neutral && rate_match && sync_idle && !self.asrc_engaged;
+        if is_bitperfect != self.was_bitperfect {
+            self.was_bitperfect = is_bitperfect;
+            self.crossfade_rem = 128;
+        }
 
         if is_bitperfect {
             for frame in audio_data.iter_mut() {
                 let (l, r) = self.ring.pop_stereo(&mut self.current_chunk, &mut self.plc);
-                frame.0 = l as f32;
-                frame.1 = r as f32;
-                let amp = frame.0.abs().max(frame.1.abs());
-                if amp > max_amp { max_amp = amp; }
+                let (mut out_l, mut out_r) = (l as f32, r as f32);
+                if self.crossfade_rem > 0 {
+                    let alpha = (129 - self.crossfade_rem) as f32 / 128.0;
+                    out_l = self.fade_tail.0 * (1.0 - alpha) + out_l * alpha;
+                    out_r = self.fade_tail.1 * (1.0 - alpha) + out_r * alpha;
+                    self.crossfade_rem -= 1;
+                }
+                self.fade_tail = (out_l, out_r);
+                frame.0 = out_l;
+                frame.1 = out_r;
+                let amp = out_l.abs().max(out_r.abs());
+                if amp > max_amp {
+                    max_amp = amp;
+                }
             }
         } else {
             for frame in audio_data.iter_mut() {
                 let (l_f64, r_f64) = self.asrc.process_sample(|| {
                     self.ring.pop_stereo(&mut self.current_chunk, &mut self.plc)
                 });
-                let (proc_l, proc_r) = self.dsp.process_32bit(l_f64 as f32, r_f64 as f32);
-                
+                let (mut proc_l, mut proc_r) = self.dsp.process_32bit(l_f64 as f32, r_f64 as f32);
+                if self.crossfade_rem > 0 {
+                    let alpha = (129 - self.crossfade_rem) as f32 / 128.0;
+                    proc_l = self.fade_tail.0 * (1.0 - alpha) + proc_l * alpha;
+                    proc_r = self.fade_tail.1 * (1.0 - alpha) + proc_r * alpha;
+                    self.crossfade_rem -= 1;
+                }
+                self.fade_tail = (proc_l, proc_r);
                 frame.0 = proc_l;
                 frame.1 = proc_r;
 
-                let amp = frame.0.abs().max(frame.1.abs());
-                if amp > max_amp { max_amp = amp; }
+                let amp = proc_l.abs().max(proc_r.abs());
+                if amp > max_amp {
+                    max_amp = amp;
+                }
             }
         }
 
         let prev = f32::from_bits(self.visualizer_data.load(Ordering::Relaxed));
         let new_val = if max_amp > prev { max_amp } else { prev * 0.9 };
-        self.visualizer_data.store(new_val.to_bits(), Ordering::Relaxed);
+        self.visualizer_data
+            .store(new_val.to_bits(), Ordering::Relaxed);
 
         // RT-07: publish the spectrum the DSP just computed. `take_fft_spectrum`
         // returns `Some` only when a new 1024-sample block has been transformed —
@@ -287,20 +354,34 @@ impl AudioOutputCallback for MyAudioCallback {
 // detection, FEC extraction and the decoder handoff, so a local one-line
 // forwarder to `hifi_core::dsp::decode_and_push` had no callers left.
 
-fn read_full(stream: &mut TcpStream, buf: &mut [u8], is_running: &AtomicBool) -> std::io::Result<()> {
+fn read_full(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    is_running: &AtomicBool,
+) -> std::io::Result<()> {
     let mut total = 0;
     while total < buf.len() && is_running.load(Ordering::Relaxed) {
         match stream.read(&mut buf[total..]) {
-            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF",
+                ));
+            }
             Ok(n) => total += n,
             // A read timeout is the normal way this loop notices `is_running`
             // went false: fall through to the `while` condition and re-check.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => return Err(e),
         }
     }
     if !is_running.load(Ordering::Relaxed) {
-        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Stopped"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Stopped",
+        ));
     }
     Ok(())
 }
@@ -342,6 +423,54 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// Tune Oboe buffer size to 2× burst and seed `output_latency_us` immediately from
+/// `calculate_latency_millis()` when available, falling back to buffer geometry until callback #3.
+fn seed_initial_oboe_latency<S: oboe::AudioOutputStreamSafe + AudioStreamSafe>(
+    stream: &mut S,
+    ring: &AudioRingBuffer,
+    log_tuning: bool,
+) {
+    let actual_rate = stream.get_sample_rate().max(8_000) as i64;
+    let sharing_pad_us = if stream.get_sharing_mode() == SharingMode::Shared {
+        4_000
+    } else {
+        0
+    };
+    let burst = stream.get_frames_per_burst();
+    let mut fallback_us = (burst.max(1) as i64 * 2 * 1_000_000) / actual_rate + sharing_pad_us;
+    if burst > 0 {
+        let target = burst * 2;
+        match stream.set_buffer_size_in_frames(target) {
+            Ok(actual) => {
+                fallback_us = (i64::from(actual) * 1_000_000) / actual_rate + sharing_pad_us;
+                if log_tuning {
+                    log::info!(
+                        "OPT-2: Oboe buffer set to {} frames ({} burst × {}, {:?})",
+                        actual,
+                        actual / burst.max(1),
+                        burst,
+                        stream.get_sharing_mode()
+                    );
+                }
+            }
+            Err(e) => {
+                fallback_us = (i64::from(target) * 1_000_000) / actual_rate + sharing_pad_us;
+                if log_tuning {
+                    log::warn!("OPT-2: Could not set Oboe buffer size: {:?}", e);
+                }
+            }
+        }
+    }
+    if let Ok(lat_ms) = stream.calculate_latency_millis()
+        && lat_ms.is_finite()
+        && (0.5..=250.0).contains(&lat_ms)
+    {
+        ring.set_output_latency_us((lat_ms * 1000.0).round() as i64);
+    } else {
+        ring.set_output_latency_us(fallback_us);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNative(
     mut env: JNIEnv<'_>,
@@ -361,18 +490,20 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
         .to_string();
 
     android_logger::init_once(
-        android_logger::Config::default().with_tag("HIFI_RUST").with_max_level(log::LevelFilter::Debug),
+        android_logger::Config::default()
+            .with_tag("HIFI_RUST")
+            .with_max_level(log::LevelFilter::Debug),
     );
     log::info!("Starting HiFi Streamer Engine for IP: {}", target_ip);
 
     let ring = Arc::new(AudioRingBuffer::new(16384));
+    ring.arm_initial_resnap();
     let is_running = Arc::new(AtomicBool::new(true));
     let conn_state = Arc::new(AtomicUsize::new(1));
     let visualizer_data = Arc::new(AtomicU32::new(0));
     // `[AtomicU32; 32]` is not `Copy`, so it cannot be built with `[expr; 32]`;
     // `from_fn` is the array-of-atomics idiom.
-    let spectrum_bands: Arc<SpectrumBands> =
-        Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+    let spectrum_bands: Arc<SpectrumBands> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
     // C6 FIX: Create shared lock-free parameter channel
     let pending_params = Arc::new(PendingDspParams::new());
     let e2ee_cipher: Arc<RwLock<E2eeCipher>> = Arc::new(RwLock::new(None));
@@ -402,7 +533,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
     let sealed_without_key_clone = sealed_without_key.clone();
     let asrc_handoff_clone = asrc_handoff.clone();
     let eq_handoff_clone = eq_handoff.clone();
-    
+
     // C1 FIX: Capture the JoinHandle so stopEngine can join the thread before freeing memory.
     let udp_thread = thread::spawn(move || {
         // OPT-7: Elevate UDP receive thread to SCHED_FIFO priority 1.
@@ -427,10 +558,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             break (l, sock);
                         }
                         Err(e) => {
-                            log::warn!("UDP bind failed on 0.0.0.0:{}, trying next port: {}", port, e);
+                            log::warn!(
+                                "UDP bind failed on 0.0.0.0:{}, trying next port: {}",
+                                port,
+                                e
+                            );
                             port += 1;
                             if port > scan_end {
-                                log::error!("Failed to bind to any TCP/UDP port in range {}-{}", hifi_core::ports::DEFAULT_AUDIO, scan_end);
+                                log::error!(
+                                    "Failed to bind to any TCP/UDP port in range {}-{}",
+                                    hifi_core::ports::DEFAULT_AUDIO,
+                                    scan_end
+                                );
                                 return;
                             }
                         }
@@ -439,7 +578,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 Err(_) => {
                     port += 1;
                     if port > scan_end {
-                        log::error!("Failed to bind to any TCP port in range {}-{}", hifi_core::ports::DEFAULT_AUDIO, scan_end);
+                        log::error!(
+                            "Failed to bind to any TCP port in range {}-{}",
+                            hifi_core::ports::DEFAULT_AUDIO,
+                            scan_end
+                        );
                         return;
                     }
                 }
@@ -451,12 +594,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             use std::os::unix::io::AsRawFd;
             let fd = udp_socket.as_raw_fd();
             let size: libc::c_int = 4 * 1024 * 1024; // 4MB UDP receive buffer to prevent packet drops during Wi-Fi bursts
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const size).cast::<libc::c_void>(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const size).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
         }
 
         log::info!("TCP/UDP Receiver listening on 0.0.0.0:{}", port);
         conn_state_clone.store(2, Ordering::Relaxed); // Listening
-        
+
         let local_port = listener.local_addr().map_or(41234, |a| a.port());
 
         // Joined at the end of this closure rather than detached.
@@ -491,14 +640,21 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                         // never registers.
                         let authority = join_host_port(clean_ip, http_port);
                         if let Ok(server_addr) = authority.parse::<std::net::SocketAddr>() {
-                            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&server_addr, std::time::Duration::from_millis(300)) {
-                                let req = format!("GET /api/register_receiver?port={local_port}&pin={pin_q} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+                            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                                &server_addr,
+                                std::time::Duration::from_millis(300),
+                            ) {
+                                let req = format!(
+                                    "GET /api/register_receiver?port={local_port}&pin={pin_q} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+                                );
                                 let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
                                 break;
                             }
                         }
                     }
-                    if initial_ka < 3 { initial_ka += 1; }
+                    if initial_ka < 3 {
+                        initial_ka += 1;
+                    }
                     sleep_interruptible(Duration::from_millis(ka_interval), &is_running_ka);
                 }
                 log::info!("Keep-alive thread stopped cleanly.");
@@ -611,7 +767,15 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     }
                 }
                 if let Some((seq, payload, arrival_us)) = packet_opt {
-                    hifi_core::packet::parse_audio_packet(&payload, &decoder_ring, opus_decoder.as_mut(), Some(&mut flac_decoder), seq, &mut last_seq, arrival_us);
+                    hifi_core::packet::parse_audio_packet(
+                        &payload,
+                        &decoder_ring,
+                        opus_decoder.as_mut(),
+                        Some(&mut flac_decoder),
+                        seq,
+                        &mut last_seq,
+                        arrival_us,
+                    );
                 } else if !served {
                     // A3/M5: a table was just built, so come straight back — the
                     // callback is running the old filter until this one is adopted.
@@ -634,7 +798,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
             // start would abort the whole process from a background thread rather
             // than fail the session, which on Android takes the host app with it.
             let Ok(udp_socket_for_thread) = udp_socket.try_clone() else {
-                log::error!("Could not clone the UDP socket for the receive thread; aborting session start");
+                log::error!(
+                    "Could not clone the UDP socket for the receive thread; aborting session start"
+                );
                 return;
             };
             let is_running_udp = is_running_clone.clone();
@@ -663,7 +829,7 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                 // to move the offset by half the queueing, and that error went straight
                 // into the playout deadline and then into the too-late drop.
                 let mut clock_sync = hifi_core::clock::ClockSync::default();
-                
+
                 // `target_ip` arrives in whatever shape the UI or discovery had it:
                 // bare address, or address with a port. The old test for "does it
                 // already carry a port" was `contains(':')`, which is true of every
@@ -694,10 +860,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     // mechanism behind the measured cold-start dead window where a 2 s
                     // stream produced zero received packets. 32 bytes/s against a
                     // 375 packet/s audio stream is not a cost worth optimising.
-                    let ping_interval = if initial_pings_sent < 8 { 100 } else { 1000 };
+                    let ping_interval = if initial_pings_sent < 6 {
+                        40
+                    } else if initial_pings_sent < 10 {
+                        150
+                    } else {
+                        1000
+                    };
                     if last_ping.elapsed().as_millis() >= ping_interval {
                         last_ping = std::time::Instant::now();
-                        if initial_pings_sent < 5 { initial_pings_sent += 1; }
+                        if initial_pings_sent < 10 {
+                            initial_pings_sent += 1;
+                        }
 
                         let ping_dest = active_sender.or(parsed_fallback);
 
@@ -706,28 +880,26 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                             let mut ping_buf = [0u8; 32];
                             ping_buf[0] = 0xFF;
                             ping_buf[1] = 0; // PING
-                            ping_buf[2] = 0;
+                            let out_lat_ms =
+                                (ring_udp.output_latency_us.load(Ordering::Relaxed).max(0) / 1000)
+                                    as usize;
+                            let target_ms = ring_udp
+                                .target_buffer_ms
+                                .load(Ordering::Relaxed)
+                                .clamp(6, 35);
+                            let required_budget_ms =
+                                (out_lat_ms + target_ms + 4).clamp(14, 180) as u16;
+                            ping_buf[2..4].copy_from_slice(&required_budget_ms.to_le_bytes());
+                            ping_buf[4..6].copy_from_slice(&(target_ms as u16).to_le_bytes());
 
                             let t1 = hifi_core::dsp::get_time_us();
                             ping_buf[8..16].copy_from_slice(&t1.to_le_bytes());
                             let _ = udp_socket_for_thread.send_to(&ping_buf, dest);
                         }
                     }
-                    if initial_pings_sent >= 8 {
-                        // Between exchanges the offset still moves: two crystals tens of
-                        // ppm apart separate by ~1.2 ms per minute at 20 ppm, and the
-                        // trace's one-way delay is only as good as the offset under it.
-                        // The feed-forward term is applied on the same cadence the audio
-                        // ring is fed, not only when a pong happens to land.
-                        //
-                        // B1: the reorder buffer no longer receives this. It scheduled
-                        // playout against it, so a clock error was indistinguishable
-                        // from buffer depth and 48 ms of skew arrived as 48 ms of
-                        // latency (M3). The ring is the single consumer now.
+                    if clock_sync.accepted >= 3 && clock_sync.is_settled() {
                         let now_us = hifi_core::dsp::get_time_us();
-                        if clock_sync.is_settled() {
-                            ring_udp.update_clock_offset(clock_sync.offset_us_at(now_us));
-                        }
+                        ring_udp.update_clock_offset(clock_sync.offset_us_at(now_us));
                     }
 
                     match udp_socket_for_thread.recv_from(&mut buf) {
@@ -746,14 +918,18 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                 // thread's own dispatch into t4 and bias the offset
                                 // estimate in one direction only.
                                 let t4 = recv_us;
-                                let mut t1_b = [0u8; 8]; t1_b.copy_from_slice(&buf[8..16]);
+                                let mut t1_b = [0u8; 8];
+                                t1_b.copy_from_slice(&buf[8..16]);
                                 let t1 = u64::from_le_bytes(t1_b);
-                                let mut t2_b = [0u8; 8]; t2_b.copy_from_slice(&buf[16..24]);
+                                let mut t2_b = [0u8; 8];
+                                t2_b.copy_from_slice(&buf[16..24]);
                                 let t2 = u64::from_le_bytes(t2_b);
-                                let mut t3_b = [0u8; 8]; t3_b.copy_from_slice(&buf[24..32]);
+                                let mut t3_b = [0u8; 8];
+                                t3_b.copy_from_slice(&buf[24..32]);
                                 let t3 = u64::from_le_bytes(t3_b);
-                                
-                                let offset_us = i64::midpoint(t2 as i64 - t1 as i64, t3 as i64 - t4 as i64);
+
+                                let offset_us =
+                                    i64::midpoint(t2 as i64 - t1 as i64, t3 as i64 - t4 as i64);
                                 // A1: `offset_us` above is what the old code applied
                                 // directly. It is kept only to log the disagreement —
                                 // on Wi-Fi the gap between a single exchange and the
@@ -769,22 +945,22 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                             clock_sync.drift_ppm(),
                                         );
                                     }
-                                    ring_udp.update_clock_offset(selected);
+                                    if clock_sync.accepted >= 3 {
+                                        ring_udp.update_clock_offset(selected);
+                                    }
                                 }
+                                let group_delay_ms = u16::from_le_bytes([buf[4], buf[5]]);
+                                ring_udp.set_group_playout_delay_ms(u64::from(group_delay_ms));
                                 continue;
                             }
 
-                            active_sender = Some(addr);
-                            conn_state_udp.store(3, Ordering::Relaxed);
                             let payload = &mut buf[..len];
-                            // Read, don't infer: the 48-bit sequence number is now
-                            // fully on the wire, which is what lets a receiver that
-                            // joined mid-stream derive the same AEAD nonce as the
-                            // sender.
                             let Some(seq_64) = hifi_core::packet::sequence_from_header(payload)
                             else {
                                 continue;
                             };
+                            active_sender = Some(addr);
+                            conn_state_udp.store(3, Ordering::Relaxed);
 
                             // Split out of the `if let` so the one failure the UI can
                             // act on — sealed room, no key — is counted separately
@@ -832,7 +1008,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                 // high-water mark, after which every genuine packet
                                 // behind it was discarded as a replay — a total
                                 // audio cut from one unauthenticated packet.
-                                if dedup_filter.is_duplicate(seq_64) { continue; }
+                                if dedup_filter.is_duplicate(seq_64) {
+                                    continue;
+                                }
 
                                 // RT-05: copy off the socket buffer *before* taking
                                 // the lock, and send the NACKs *after* releasing it.
@@ -891,19 +1069,22 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                     // retransmits never arrived and the sender
                                     // never saw a request.
                                     nack_addr.set_port(hifi_core::ports::rtcp_for(addr.port()));
-                                    for nack in
-                                        hifi_core::rtcp::NackPacket::from_missing_sequences(&missing)
-                                    {
+                                    for nack in hifi_core::rtcp::NackPacket::from_missing_sequences(
+                                        &missing,
+                                    ) {
                                         let mut nack_buf = [0u8; 16];
                                         if nack.encode(&mut nack_buf) == 16 {
-                                            let _ = udp_socket_for_thread
-                                                .send_to(&nack_buf, nack_addr);
+                                            let _ =
+                                                udp_socket_for_thread.send_to(&nack_buf, nack_addr);
                                         }
                                     }
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
                             // Non-blocking timeout, continue looping
                         }
                         Err(e) => {
@@ -923,15 +1104,21 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                     let _ = stream.set_nodelay(true); // Disable Nagle's algorithm for low latency
                     let _ = stream.set_nonblocking(false); // Ensure blocking mode for read_timeout
-                    
+
                     #[cfg(target_os = "android")]
                     unsafe {
                         use std::os::unix::io::AsRawFd;
                         let fd = stream.as_raw_fd();
                         let size: libc::c_int = 32 * 1024; // 32KB receive buffer prevents multi-second queue buildup over USB
-                        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const size).cast::<libc::c_void>(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                        libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            (&raw const size).cast::<libc::c_void>(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        );
                     }
-                    
+
                     let mut len_buf = [0u8; 4];
                     let mut opus_decoder = OpusDecoderWrapper::new(48000).ok();
                     let mut flac_decoder = FlacDecoderWrapper::new();
@@ -942,14 +1129,20 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                         if read_full(&mut stream, &mut len_buf, &is_running_clone).is_ok() {
                             let packet_len = u32::from_le_bytes(len_buf) as usize;
                             if packet_len > 16384 {
-                                log::error!("TCP frame length {} exceeds max allowed. Dropping connection.", packet_len);
+                                log::error!(
+                                    "TCP frame length {} exceeds max allowed. Dropping connection.",
+                                    packet_len
+                                );
                                 break;
                             }
                             if packet_len < 32 {
-                                log::error!("TCP frame length {} is too small. Dropping connection.", packet_len);
+                                log::error!(
+                                    "TCP frame length {} is too small. Dropping connection.",
+                                    packet_len
+                                );
                                 break;
                             }
-                            
+
                             let mut tcp_buf = [0u8; 16384];
                             let payload = &mut tcp_buf[..packet_len];
                             if read_full(&mut stream, payload, &is_running_clone).is_ok() {
@@ -1001,13 +1194,28 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
                                     // attacker controlled, and one forged far-future
                                     // value would poison the window against every
                                     // genuine packet that follows.
-                                    if dedup_filter.is_duplicate(seq_64) { continue; }
+                                    if dedup_filter.is_duplicate(seq_64) {
+                                        continue;
+                                    }
                                     // TCP Backlog Trimmer: Discard stale buffer overflow (> target + 8ms) to prevent latency creeping up
-                                    let target_ms = ring_clone.target_buffer_ms.load(Ordering::Relaxed);
-                                    let sr = ring_clone.stream_sample_rate.load(Ordering::Relaxed).max(8_000) as usize;
+                                    let target_ms =
+                                        ring_clone.target_buffer_ms.load(Ordering::Relaxed);
+                                    let sr = ring_clone
+                                        .stream_sample_rate
+                                        .load(Ordering::Relaxed)
+                                        .max(8_000)
+                                        as usize;
                                     let max_allowed = (target_ms * sr) / 1000 + (sr * 8) / 1000;
                                     ring_clone.trim_backlog(max_allowed);
-                                    hifi_core::packet::parse_audio_packet(&payload[..size], &ring_clone, opus_decoder.as_mut(), Some(&mut flac_decoder), seq_64, &mut last_seq, recv_us);
+                                    hifi_core::packet::parse_audio_packet(
+                                        &payload[..size],
+                                        &ring_clone,
+                                        opus_decoder.as_mut(),
+                                        Some(&mut flac_decoder),
+                                        seq_64,
+                                        &mut last_seq,
+                                        recv_us,
+                                    );
                                 }
                             } else {
                                 log::error!("TCP connection lost while reading payload");
@@ -1055,37 +1263,31 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
         eq_handoff: Arc::clone(&eq_handoff),
         current_chunk: None,
         plc: hifi_core::plc::BurgConcealer::new(),
+        asrc_engaged: false,
+        was_bitperfect: false,
+        crossfade_rem: 0,
+        fade_tail: (0.0, 0.0),
+        latency_sample_div: 0,
+        latency_ema_us: 0,
     };
 
     let audio_thread_id = callback.audio_thread_id.clone();
 
     // M2 FIX: Let Oboe select native hardware sample rate, then update DSP engine
     let builder = AudioStreamBuilder::default()
-           .set_audio_api(oboe::AudioApi::AAudio)
-           .set_performance_mode(PerformanceMode::LowLatency)
-           .set_sharing_mode(SharingMode::Exclusive)
-           .set_format::<f32>()
-           .set_channel_count::<Stereo>()
-           .set_usage(oboe::Usage::Game)
-           .set_content_type(oboe::ContentType::Music)
-           /* dynamic sample rate logic */
-           .set_callback(callback);
+        .set_audio_api(oboe::AudioApi::AAudio)
+        .set_performance_mode(PerformanceMode::LowLatency)
+        .set_sharing_mode(SharingMode::Exclusive)
+        .set_format::<f32>()
+        .set_channel_count::<Stereo>()
+        .set_usage(oboe::Usage::Game)
+        .set_content_type(oboe::ContentType::Music)
+        /* dynamic sample rate logic */
+        .set_callback(callback);
 
     match builder.open_stream() {
         Ok(mut stream) => {
-            let _actual_rate = stream.get_sample_rate() as f64;
-            // DspEngine will be internally adjusted in the audio callback if sample rate changes.
-
-
-            let burst = stream.get_frames_per_burst();
-            if burst > 0 {
-                // Ultra Low-Latency Tuning: Target 1 burst (~2-4ms @ 48kHz) to eliminate DAC hardware latency
-                let target = burst;
-                match stream.set_buffer_size_in_frames(target) {
-                    Ok(actual) => log::info!("OPT-2: Oboe buffer set to {} frames ({} burst × {})", actual, actual / burst.max(1), burst),
-                    Err(e)     => log::warn!("OPT-2: Could not set Oboe buffer size: {:?}", e),
-                }
-            }
+            seed_initial_oboe_latency(&mut stream, &ring, true);
 
             let _ = stream.start();
             let context = Box::new(EngineContext {
@@ -1119,7 +1321,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_startEngineNativ
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngineNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) {
     if handle != 0 {
         // DEFINITIVE CRASH FIX:
@@ -1165,7 +1369,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_stopEngineNative
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolumeNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, volume: jfloat,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    volume: jfloat,
 ) {
     // C6 FIX: Volume is now written atomically via PendingDspParams, not via Mutex.
     // Zero lock contention with the audio callback.
@@ -1179,7 +1386,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setVolumeNative(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, gains_array: JFloatArray<'_>, enabled: jboolean,
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    gains_array: JFloatArray<'_>,
+    enabled: jboolean,
 ) {
     // C6 FIX: EQ changes go through PendingDspParams — applied at next callback block start.
     if handle != 0 {
@@ -1188,7 +1399,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative
             Err(_) => return,
         };
         let mut buf = vec![0.0f32; count.min(10)];
-        if env.get_float_array_region(&gains_array, 0, &mut buf).is_ok() {
+        if env
+            .get_float_array_region(&gains_array, 0, &mut buf)
+            .is_ok()
+        {
             unsafe {
                 let context = &*(handle as *const EngineContext);
                 let mut gains = [0.0f32; 10];
@@ -1203,7 +1417,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEqGainsNative
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setDspModeNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, eq_mode: jint,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    eq_mode: jint,
 ) {
     if handle != 0 {
         unsafe {
@@ -1215,7 +1432,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setDspModeNative
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setAudioProfileNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, profile: jint,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    profile: jint,
 ) {
     if handle != 0 {
         unsafe {
@@ -1227,7 +1447,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setAudioProfileN
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEnabledNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, enabled: jboolean,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
 ) {
     if handle != 0 {
         unsafe {
@@ -1240,7 +1463,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setSpatializerEn
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNormalizerEnabledNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, enabled: jboolean,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
 ) {
     if handle != 0 {
         unsafe {
@@ -1251,11 +1477,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLoudnessNorma
     }
 }
 
-
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActiveNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) -> jboolean {
     if handle != 0 {
         unsafe {
@@ -1269,7 +1495,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_isDsdActiveNativ
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getConnectionStateNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) -> jint {
     if handle != 0 {
         unsafe {
@@ -1283,7 +1511,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getConnectionSta
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerDataNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) -> jfloat {
     if handle != 0 {
         unsafe {
@@ -1307,7 +1537,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getVisualizerDat
 /// skipped band would otherwise vanish from the display.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumDataNative(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, output: JFloatArray<'_>,
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    output: JFloatArray<'_>,
 ) {
     if handle == 0 {
         return;
@@ -1340,7 +1573,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getFftSpectrumDa
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNative(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, output: JFloatArray<'_>,
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    output: JFloatArray<'_>,
 ) {
     if handle != 0 {
         unsafe {
@@ -1353,7 +1589,11 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNa
             // UI displayed read 50% low on a 96 kHz stream. The ring knows its own
             // rate; use it. `getStreamHealthJsonNative` is the readout that should
             // be used for anything but this legacy visualiser feed.
-            let rate = context.ring.stream_sample_rate.load(Ordering::Relaxed).max(1) as f32;
+            let rate = context
+                .ring
+                .stream_sample_rate
+                .load(Ordering::Relaxed)
+                .max(1) as f32;
             let latency_ms = (jitter * 1000.0 / rate).clamp(0.0, 500.0);
 
             let stats = [jitter, pkts, drops, latency_ms];
@@ -1373,7 +1613,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamStatsNa
 /// distinguishes "no engine" from "engine with nothing to report".
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamHealthJsonNative(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) -> jni::sys::jstring {
     let json = if handle == 0 {
         "{}".to_string()
@@ -1401,7 +1643,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setTargetBufferM
     handle: jlong,
     ms: jint,
 ) {
-    if handle == 0 { return; }
+    if handle == 0 {
+        return;
+    }
     unsafe {
         let context = &*(handle as *const EngineContext);
         let ms = ms as usize;
@@ -1410,24 +1654,21 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setTargetBufferM
     }
 }
 
-
-
 /// Auto-discover the HiFi broadcaster IP by joining the multicast group
 /// and sniffing the source address of the first audio packet received.
 /// Returns the sender IP as a String, or an empty string on timeout/failure.
 /// Called from Kotlin in a background coroutine with a UI progress spinner.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcasterIpNative(
-    env: JNIEnv<'_>, _class: JClass<'_>,
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
 ) -> jni::sys::jstring {
     let mut found_ip = String::new();
-    
+
     // Phase 1: Try probing 127.0.0.1 (ADB Reverse Port Forwarding) for Zero-Lag Mode
     log::info!("[Discovery] Checking for USB Direct connection on 127.0.0.1...");
-    let adb_probe = std::net::SocketAddr::from((
-        [127, 0, 0, 1],
-        hifi_core::ports::DEFAULT_CONTROL_HTTP,
-    ));
+    let adb_probe =
+        std::net::SocketAddr::from(([127, 0, 0, 1], hifi_core::ports::DEFAULT_CONTROL_HTTP));
     if std::net::TcpStream::connect_timeout(&adb_probe, std::time::Duration::from_millis(50))
         .is_ok()
     {
@@ -1436,8 +1677,31 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
             .new_string("127.0.0.1")
             .map_or(std::ptr::null_mut(), jni::objects::JString::into_raw);
     }
-    
+
     log::info!("[Discovery] Scanning for mDNS broadcasters...");
+    // Collect local IPv4 /24 prefixes so multi-NIC hosts (WSL/Docker/VPN/Ethernet/Wi-Fi)
+    // prioritize addresses on the phone's actual active wireless/hotspot subnet.
+    let mut local_v4_prefixes: Vec<[u8; 3]> = Vec::new();
+    unsafe {
+        let mut ifaddrs_ptr: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifaddrs_ptr) == 0 && !ifaddrs_ptr.is_null() {
+            let mut cur = ifaddrs_ptr;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                    && (ifa.ifa_flags & (libc::IFF_LOOPBACK as u32)) == 0
+                {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let octets = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
+                    local_v4_prefixes.push([octets[0], octets[1], octets[2]]);
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifaddrs_ptr);
+        }
+    }
+
     if let Ok(mdns) = mdns_sd::ServiceDaemon::new() {
         // S0-4: this site browsed for `_hifi-streamer._tcp.local.` while the server
         // registered `_hifistreamer._tcp.local.` — one hyphen apart, each with a
@@ -1445,29 +1709,86 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_discoverBroadcas
         let service_type = hifi_core::MDNS_SERVICE_TYPE;
         if let Ok(receiver) = mdns.browse(service_type) {
             let start_time = std::time::Instant::now();
-            while start_time.elapsed().as_millis() < 3000 { // 3s timeout
+            while start_time.elapsed().as_millis() < 2500 {
                 if let Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) =
                     receiver.recv_timeout(std::time::Duration::from_millis(100))
                 {
-                    if let Some(addr) = info.get_addresses().iter().next() {
-                        found_ip = addr.to_string();
-                        log::info!("[Discovery] Found HiFi Broadcaster via mDNS at {}", found_ip);
+                    let mut candidates: Vec<(i32, std::net::IpAddr)> = Vec::new();
+                    for addr in info.get_addresses() {
+                        let ip = addr.to_ip_addr();
+                        if ip.is_loopback() {
+                            continue;
+                        }
+                        let score = match ip {
+                            std::net::IpAddr::V4(v4) => {
+                                let o = v4.octets();
+                                if local_v4_prefixes.contains(&[o[0], o[1], o[2]]) {
+                                    300
+                                } else if v4.is_private() {
+                                    200
+                                } else {
+                                    100
+                                }
+                            }
+                            std::net::IpAddr::V6(v6) => {
+                                if v6.is_unicast_link_local() {
+                                    10
+                                } else {
+                                    50
+                                }
+                            }
+                        };
+                        candidates.push((score, ip));
+                    }
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_score, ip) in candidates {
+                        let probe =
+                            std::net::SocketAddr::new(ip, hifi_core::ports::DEFAULT_CONTROL_HTTP);
+                        if std::net::TcpStream::connect_timeout(
+                            &probe,
+                            std::time::Duration::from_millis(150),
+                        )
+                        .is_ok()
+                        {
+                            found_ip = ip.to_string();
+                            log::info!(
+                                "[Discovery] Found reachable HiFi Broadcaster via mDNS at {}",
+                                found_ip
+                            );
+                            break;
+                        }
+                    }
+                    if !found_ip.is_empty() {
                         break;
                     }
                 }
             }
         }
     }
-    
+
     if found_ip.is_empty() {
-        // S0-4/S3-3: a UDP sniffing fallback used to sit here, binding
-        // `0.0.0.0:41234` — the port this receiver's own audio thread binds first,
-        // on the same device, in the same process. It could therefore only ever
-        // fail to bind while a session was up, and when no session was up there
-        // was nothing to sniff. All it contributed was a 2 s stall on top of the
-        // 3 s mDNS timeout. mDNS is the discovery path now that S0-4 made the
-        // service name agree on all three sides; manual entry is the fallback.
-        log::warn!("[Discovery] mDNS scan found no broadcaster; enter the sender's IP manually.");
+        // Pre-connect UDP beacon sniff fallback: before an engine session binds 41234,
+        // wait briefly for the 1 Hz `HIFI_BROADCASTER` subnet beacon on hotspot APs
+        // that block multicast mDNS.
+        if let Ok(sock) = std::net::UdpSocket::bind(("0.0.0.0", hifi_core::ports::DEFAULT_AUDIO)) {
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1200)));
+            let mut buf = [0u8; 64];
+            if let Ok((len, src)) = sock.recv_from(&mut buf) {
+                if len >= 16 && &buf[..16] == b"HIFI_BROADCASTER" {
+                    found_ip = src.ip().to_string();
+                    log::info!(
+                        "[Discovery] Found HiFi Broadcaster via UDP beacon at {}",
+                        found_ip
+                    );
+                }
+            }
+        }
+    }
+
+    if found_ip.is_empty() {
+        log::warn!(
+            "[Discovery] mDNS/beacon scan found no broadcaster; enter the sender's IP manually."
+        );
     }
 
     env.new_string(&found_ip)
@@ -1517,7 +1838,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getStreamSampleR
 /// [`FORMAT_FLAG_ENCRYPTED`]: hifi_core::packet::FORMAT_FLAG_ENCRYPTED
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKeyNative(
-    mut env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, key_hex: JString<'_>,
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    key_hex: JString<'_>,
 ) -> jboolean {
     if handle == 0 {
         return 0;
@@ -1574,7 +1898,9 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setEncryptionKey
 /// Monotonic for the life of the engine; the caller watches for it to move.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getSealedWithoutKeyCountNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
 ) -> jint {
     if handle == 0 {
         return 0;
@@ -1588,23 +1914,35 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getSealedWithout
         .min(jint::MAX as u32) as jint
 }
 
-
-
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_hifireceive_AudioEngine_rebuildAudioStreamNative(
-    _env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, new_sample_rate: jint,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    new_sample_rate: jint,
 ) {
-    if handle == 0 { return; }
+    if handle == 0 {
+        return;
+    }
     unsafe {
         let context = &mut *(handle as *mut EngineContext);
-        
+
+        let sr = if new_sample_rate <= 0 {
+            0
+        } else {
+            new_sample_rate
+        };
+        if sr > 0
+            && let Some(ref stream) = context.stream
+            && stream.get_sample_rate() == sr
+        {
+            log::info!("Keeping existing Oboe AudioStream (already {} Hz)", sr);
+            return;
+        }
         if let Some(mut stream) = context.stream.take() {
             let _ = stream.request_stop();
             let _ = stream.close();
         }
-
-        let sr = if new_sample_rate <= 0 { 0 } else { new_sample_rate };
         log::info!("Rebuilding Oboe AudioStream with sample rate: {} Hz", sr);
 
         // `sr == 0` means "let Oboe pick the rate", which is a valid thing to ask
@@ -1631,30 +1969,36 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_rebuildAudioStre
             eq_handoff: Arc::clone(&context.eq_handoff),
             current_chunk: None,
             plc: hifi_core::plc::BurgConcealer::new(),
+            asrc_engaged: false,
+            was_bitperfect: false,
+            crossfade_rem: 0,
+            fade_tail: (0.0, 0.0),
+            latency_sample_div: 0,
+            latency_ema_us: 0,
         };
 
         let mut builder = AudioStreamBuilder::default()
-               .set_audio_api(oboe::AudioApi::AAudio)
-               .set_performance_mode(PerformanceMode::LowLatency)
-               .set_sharing_mode(SharingMode::Exclusive)
-               .set_format::<f32>()
-               .set_channel_count::<Stereo>()
-               .set_usage(oboe::Usage::Game)
-               .set_content_type(oboe::ContentType::Music);
-               
+            .set_audio_api(oboe::AudioApi::AAudio)
+            .set_performance_mode(PerformanceMode::LowLatency)
+            .set_sharing_mode(SharingMode::Exclusive)
+            .set_format::<f32>()
+            .set_channel_count::<Stereo>()
+            .set_usage(oboe::Usage::Game)
+            .set_content_type(oboe::ContentType::Music);
+
         if sr > 0 {
             builder = builder.set_sample_rate(sr);
         }
 
-        context.ring.playback_started.store(false, Ordering::Relaxed);
+        context
+            .ring
+            .playback_started
+            .store(false, Ordering::Relaxed);
+        context.ring.arm_initial_resnap();
 
         match builder.set_callback(callback).open_stream() {
             Ok(mut new_stream) => {
-                let burst = new_stream.get_frames_per_burst();
-                if burst > 0 {
-                    let target = burst * 2;
-                    let _ = new_stream.set_buffer_size_in_frames(target);
-                }
+                seed_initial_oboe_latency(&mut new_stream, &context.ring, false);
                 let _ = new_stream.start();
                 context.stream = Some(new_stream);
             }
@@ -1708,7 +2052,10 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_setLatencyTraceE
     // mean a field report arriving with the stamps but not the gaps, which is exactly
     // the pair that could not be told apart in the first place.
     hifi_core::render_diag::global().arm(on);
-    log::info!("[Trace] latency trace {}", if on { "armed" } else { "disarmed" });
+    log::info!(
+        "[Trace] latency trace {}",
+        if on { "armed" } else { "disarmed" }
+    );
 }
 
 /// Fold every settled trace record since the last call into the report and return it
@@ -1766,5 +2113,3 @@ pub extern "system" fn Java_com_example_hifireceive_AudioEngine_getLatencyReport
     env.new_string(&table)
         .map_or(std::ptr::null_mut(), jni::objects::JString::into_raw)
 }
-
-

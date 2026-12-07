@@ -2,7 +2,7 @@
 // `#[cfg(not(target_arch = "wasm32"))]`, so importing them on wasm32 was four
 // unused-import warnings in every WASM build.
 #[cfg(not(target_arch = "wasm32"))]
-use crate::dsp::{AudioFormat, AudioRingBuffer, decode_and_push, extract_primary_payload};
+use crate::dsp::{AudioFormat, AudioRingBuffer, extract_primary_payload};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadInOut, KeyInit, Payload},
@@ -356,7 +356,6 @@ impl RoomCipher {
     }
 }
 
-
 /// The 24-byte XChaCha nonce for one packet: `seq(8) || ssrc(4) || prefix(12)`.
 ///
 /// Every sender and receiver has to agree on the sequence number bit-for-bit —
@@ -541,8 +540,7 @@ pub fn build_rtp_packet(
 
     let mut final_size = RTP_HEADER_SIZE + payload.len();
     if let Some((c, key_prefix)) = cipher
-        && let Some(sealed) =
-            seal_payload_in_place(packet_buf, payload.len(), c, key_prefix, seq)
+        && let Some(sealed) = seal_payload_in_place(packet_buf, payload.len(), c, key_prefix, seq)
     {
         final_size = sealed;
     }
@@ -713,7 +711,11 @@ pub fn parse_audio_packet(
         tracer.stamp(
             seq,
             crate::trace::Stage::Receive,
-            if recv_us == 0 { current_time_us } else { recv_us },
+            if recv_us == 0 {
+                current_time_us
+            } else {
+                recv_us
+            },
         );
     }
 
@@ -747,7 +749,7 @@ pub fn parse_audio_packet(
 
     let primary = extract_primary_payload(full_payload, format);
     // Log packet arrival for on-device debugging
-    log::debug!(
+    log::trace!(
         "recv pkt fmt={:?} sr={} payload={} seq={}",
         format,
         sample_rate,
@@ -760,10 +762,8 @@ pub fn parse_audio_packet(
         && let Some(dec) = opus_decoder.as_deref_mut()
     {
         // The LBRR copy reconstructs the *previous* packet's audio, so it is pushed
-        // untagged: stamping it under `seq` would attribute this packet's trace to a
-        // chunk that is not its own, and the packet it does belong to has already
-        // left the ring's trace window.
-        decode_and_push(
+        // untagged for tracing while retaining the approximate sender timeline timestamp.
+        crate::dsp::decode_and_push_with_ts(
             full_payload,
             Some(format),
             ring,
@@ -771,9 +771,10 @@ pub fn parse_audio_packet(
             None,
             true,
             AudioRingBuffer::UNTAGGED,
+            sender_ts.saturating_sub(20_000),
         );
     }
-    decode_and_push(
+    crate::dsp::decode_and_push_with_ts(
         primary,
         Some(format),
         ring,
@@ -781,6 +782,7 @@ pub fn parse_audio_packet(
         flac_decoder,
         false,
         seq,
+        sender_ts,
     );
 }
 
@@ -834,7 +836,10 @@ mod tests {
         let mut f = DuplicateFilter::new();
         // Arrive badly out of order, but all within one window.
         for seq in [10u64, 8, 12, 9, 11, 7, 13] {
-            assert!(!f.is_duplicate(seq), "{seq} arrives out of order but is new");
+            assert!(
+                !f.is_duplicate(seq),
+                "{seq} arrives out of order but is new"
+            );
         }
         for seq in [7u64, 8, 9, 10, 11, 12, 13] {
             assert!(f.is_duplicate(seq), "{seq} was already seen");
@@ -853,7 +858,10 @@ mod tests {
         assert!(!f.is_duplicate(5 + 10_000));
         assert!(!f.is_duplicate(5 + 10_000 - 1));
         assert!(f.is_duplicate(5 + 10_000));
-        assert!(f.is_duplicate(5), "the old sequence is far outside the window");
+        assert!(
+            f.is_duplicate(5),
+            "the old sequence is far outside the window"
+        );
     }
 
     #[test]
@@ -1039,7 +1047,16 @@ mod tests {
 
         let mut a = Vec::new();
         let mut b = Vec::new();
-        build_rtp_packet(&mut a, 0x01, 48_000, 99, 1, SSRC, &[0x7Fu8; 40], &from_bytes);
+        build_rtp_packet(
+            &mut a,
+            0x01,
+            48_000,
+            99,
+            1,
+            SSRC,
+            &[0x7Fu8; 40],
+            &from_bytes,
+        );
         build_rtp_packet(&mut b, 0x01, 48_000, 99, 1, SSRC, &[0x7Fu8; 40], &from_hex);
         assert_eq!(a, b);
     }
@@ -1194,10 +1211,7 @@ mod tests {
         // Without a cipher the same packets pass through untouched.
         for len in [0usize, 32, RTP_HEADER_SIZE + 15] {
             let mut packet = vec![0u8; len];
-            assert_eq!(
-                decrypt_packet_if_needed(&mut packet, &None, 42),
-                Some(len)
-            );
+            assert_eq!(decrypt_packet_if_needed(&mut packet, &None, 42), Some(len));
         }
     }
 
@@ -1396,16 +1410,7 @@ mod tests {
         // frames — which is why the flag has to be on the wire.
         let cipher = Some(session_cipher(&[0x5Cu8; 32], 1));
         let mut sealed = Vec::new();
-        build_rtp_packet(
-            &mut sealed,
-            0x01,
-            48_000,
-            77,
-            0,
-            1,
-            &[0x11u8; 128],
-            &cipher,
-        );
+        build_rtp_packet(&mut sealed, 0x01, 48_000, 77, 0, 1, &[0x11u8; 128], &cipher);
 
         assert_ne!(
             sealed[FORMAT_BYTE_OFFSET] & FORMAT_FLAG_ENCRYPTED,
@@ -1461,7 +1466,10 @@ mod tests {
         for other in [0x80u8, 0x40, 0x20] {
             let mut p = vec![0u8; FORMAT_BYTE_OFFSET + 1];
             p[FORMAT_BYTE_OFFSET] = other | 0x04; // fec/ptp flag over an int24 tag
-            assert!(!claims_sealed(&p), "flag {other:#04x} is not the sealed bit");
+            assert!(
+                !claims_sealed(&p),
+                "flag {other:#04x} is not the sealed bit"
+            );
         }
     }
 

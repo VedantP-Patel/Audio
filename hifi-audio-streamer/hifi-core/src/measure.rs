@@ -33,7 +33,13 @@ use std::sync::Arc;
 /// Amplitude defaults matter too: `0.5` sits ~6 dB below the limiter's 0.88 knee,
 /// so nothing in the DSP chain is non-linear during a measurement.
 #[must_use]
-pub fn linear_chirp(sample_rate: f64, duration_s: f64, f0: f64, f1: f64, amplitude: f32) -> Vec<f32> {
+pub fn linear_chirp(
+    sample_rate: f64,
+    duration_s: f64,
+    f0: f64,
+    f1: f64,
+    amplitude: f32,
+) -> Vec<f32> {
     let n = (sample_rate * duration_s).max(1.0) as usize;
     let mut out = Vec::with_capacity(n);
     let k = (f1 - f0) / duration_s;
@@ -162,12 +168,15 @@ impl Correlator {
         load(&mut self.a, reference);
         load(&mut self.b, recorded);
 
-        self.fft.process_with_scratch(&mut self.a, &mut self.scratch);
-        self.fft.process_with_scratch(&mut self.b, &mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.a, &mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.b, &mut self.scratch);
         for (b, a) in self.b.iter_mut().zip(self.a.iter()) {
             *b *= a.conj();
         }
-        self.ifft.process_with_scratch(&mut self.b, &mut self.scratch);
+        self.ifft
+            .process_with_scratch(&mut self.b, &mut self.scratch);
 
         // Only lags in `0..recorded.len()` are physical: a negative delay would
         // mean the recording started before the stimulus, and the upper half of a
@@ -205,9 +214,8 @@ impl Correlator {
         };
 
         let guard = (sample_rate * 0.001) as usize;
-        let ambiguous = (0..search).any(|i| {
-            i.abs_diff(peak_idx) > guard && f64::from(self.b[i].re) > peak * 0.5
-        });
+        let ambiguous = (0..search)
+            .any(|i| i.abs_diff(peak_idx) > guard && f64::from(self.b[i].re) > peak * 0.5);
 
         let samples = peak_idx as f64 + frac;
         Some(DelayEstimate {
@@ -230,7 +238,12 @@ pub fn channel(interleaved: &[f32], channels: usize, index: usize) -> Vec<f32> {
     if channels == 0 || index >= channels {
         return Vec::new();
     }
-    interleaved.iter().skip(index).step_by(channels).copied().collect()
+    interleaved
+        .iter()
+        .skip(index)
+        .step_by(channels)
+        .copied()
+        .collect()
 }
 
 /// Downmix interleaved audio to mono by averaging.
@@ -259,7 +272,9 @@ mod tests {
         // this needs to be the same signal on every machine.
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             ((state >> 33) as f32 / (1u64 << 31) as f32) - 1.0
         };
         let mut out = vec![0.0f32; total];
@@ -276,7 +291,10 @@ mod tests {
     fn chirp_stays_inside_the_limiter_and_fades_at_both_ends() {
         let c = linear_chirp(SR, 0.5, 300.0, 12_000.0, 0.5);
         assert_eq!(c.len(), 24_000);
-        assert!(c.iter().all(|s| s.abs() <= 0.5), "amplitude must be honoured");
+        assert!(
+            c.iter().all(|s| s.abs() <= 0.5),
+            "amplitude must be honoured"
+        );
         // 0.88 is the soft limiter's knee; a stimulus that trips it is reshaped by
         // the thing being measured.
         assert!(c.iter().all(|s| s.abs() < 0.88));
@@ -295,8 +313,16 @@ mod tests {
             let rec = simulate(&stim, delay, total, 0.3, 0.02);
             let est = corr.find_delay(&stim, &rec, SR).unwrap();
             let err = (est.samples - delay as f64).abs();
-            assert!(err < 1.0, "delay {delay}: recovered {:.3} (err {err:.3})", est.samples);
-            assert!(est.peak_to_rms > 6.0, "delay {delay}: weak peak {:.1}", est.peak_to_rms);
+            assert!(
+                err < 1.0,
+                "delay {delay}: recovered {:.3} (err {err:.3})",
+                est.samples
+            );
+            assert!(
+                est.peak_to_rms > 6.0,
+                "delay {delay}: weak peak {:.1}",
+                est.peak_to_rms
+            );
             assert!(!est.ambiguous, "delay {delay}: unexpectedly ambiguous");
         }
     }
@@ -323,7 +349,10 @@ mod tests {
             "expected ~1999.5, got {:.3}",
             est.samples
         );
-        assert!(est.samples.fract() > 0.05, "the fractional part must be used");
+        assert!(
+            est.samples.fract() > 0.05,
+            "the fractional part must be used"
+        );
     }
 
     #[test]
@@ -337,7 +366,11 @@ mod tests {
         }
         let mut corr = Correlator::new(stim.len() + rec.len());
         let est = corr.find_delay(&stim, &rec, SR).unwrap();
-        assert!((est.samples - 5_000.0).abs() < 1.0, "got {:.3}", est.samples);
+        assert!(
+            (est.samples - 5_000.0).abs() < 1.0,
+            "got {:.3}",
+            est.samples
+        );
     }
 
     #[test]
@@ -391,7 +424,11 @@ mod tests {
             wrong.samples
         );
         let right = corr.find_delay(&stim, &channel(&inter, 2, 0), SR).unwrap();
-        assert!((right.samples - 3_000.0).abs() < 1.0, "got {:.3}", right.samples);
+        assert!(
+            (right.samples - 3_000.0).abs() < 1.0,
+            "got {:.3}",
+            right.samples
+        );
     }
 
     #[test]
@@ -411,6 +448,9 @@ mod tests {
         assert!(corr.find_delay(&[1.0], &[], SR).is_none());
         // Silently wrapping would report a delay modulo the transform length, which
         // is exactly how a 30 ms measurement becomes a 9 ms one.
-        assert!(corr.find_delay(&vec![0.1; 600], &vec![0.1; 600], SR).is_none());
+        assert!(
+            corr.find_delay(&vec![0.1; 600], &vec![0.1; 600], SR)
+                .is_none()
+        );
     }
 }

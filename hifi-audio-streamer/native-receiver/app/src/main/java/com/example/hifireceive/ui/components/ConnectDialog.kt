@@ -59,7 +59,7 @@ fun ConnectDialog(
                 )
                 OutlinedTextField(
                     value = pin,
-                    onValueChange = { pin = it.filter(Char::isDigit).take(6) },
+                    onValueChange = { pin = it.filter(Char::isDigit).take(8) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     label = { Text("Session PIN") },
