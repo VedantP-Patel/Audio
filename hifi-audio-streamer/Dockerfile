@@ -47,35 +47,12 @@ COPY scripts ./scripts
 COPY public ./public
 
 RUN cargo build --release --manifest-path hifi-server/Cargo.toml
-RUN node scripts/build-wasm.js
 
-# Stage 2: Node.js & Vite web assets
-FROM node:22-bookworm-slim AS frontend-builder
-
-WORKDIR /app
 COPY package*.json tsconfig.json vite.config.ts ./
-RUN npm ci
-
 COPY src ./src
-COPY public ./public
-COPY scripts ./scripts
+RUN npm ci && npm run build
 
-# Take the Wasm artifacts from the builder rather than whatever happened to be
-# committed under public/: the frontend loader feature-detects between the three
-# bundles, so all three have to come from the same compile as the glue.
-COPY --from=backend-builder /app/public/dsp-kernel.wasm \
-     /app/public/dsp-kernel.simd.wasm \
-     /app/public/dsp-kernel.relaxed.wasm \
-     /app/public/dsp-kernel_bg.wasm \
-     /app/public/dsp-kernel.js \
-     /app/public/dsp-kernel.mjs \
-     /app/public/dsp-kernel.d.ts \
-     ./public/
-COPY --from=backend-builder /app/src/dsp ./src/dsp
-
-RUN npm run build:worklets && npm run build:vite
-
-# Stage 3: Runtime
+# Stage 2: Runtime
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -88,7 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=backend-builder /app/target/release/hifi-server /usr/local/bin/hifi-server
-COPY --from=frontend-builder /app/dist /app/dist
+COPY --from=backend-builder /app/dist /app/dist
 
 # No Caddyfile and no cert.pem/key.pem are copied in.
 #   * Caddy was never installed in this image, and its config reverse-proxied to
