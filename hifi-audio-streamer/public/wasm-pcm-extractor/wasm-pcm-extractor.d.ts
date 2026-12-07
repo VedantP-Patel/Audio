@@ -20,7 +20,7 @@ export class AsrcPllEngine {
      * Process input stereo sample block (`in_l`, `in_r`) and write continuous resampled
      * output into (`out_l`, `out_r`). Returns number of output samples generated.
      */
-    process_block(in_l: Float32Array, in_r: Float32Array, out_l: Float32Array, out_r: Float32Array): number;
+    process_block(in_l: Float32Array | number[], in_r: Float32Array | number[], out_l: Float32Array, out_r: Float32Array): number;
     /**
      * Set continuous PPM drift compensation offset (e.g., `+150.0` or `-150.0` PPM).
      */
@@ -83,7 +83,7 @@ export class DspKernel {
      * Pushes a batch of interleaved [L0, R0, L1, R1, ...] float samples into the ring buffer
      * with a single pointer modulo update at the end.
      */
-    push_stereo_interleaved_slice(interleaved: Float32Array): void;
+    push_stereo_interleaved_slice(interleaved: Float32Array | number[]): void;
     /**
      * Enable or disable the 4096-tap FIR room correction.
      */
@@ -91,7 +91,7 @@ export class DspKernel {
     /**
      * Loads 4096 custom FIR taps. Taps are automatically reversed internally for optimal SIMD dot product.
      */
-    set_fir_taps(taps_l: Float32Array, taps_r: Float32Array): void;
+    set_fir_taps(taps_l: Float32Array | number[], taps_r: Float32Array | number[]): void;
     set_read_idx(idx: number): void;
     set_target_buffer_ms(ms: number): void;
     set_write_idx(idx: number): void;
@@ -117,7 +117,7 @@ export class EbuR128LoudnessMeter {
 export class EcdhKeypair {
     free(): void;
     [Symbol.dispose](): void;
-    derive_shared_secret(peer_pub_bytes: Uint8Array): Uint8Array;
+    derive_shared_secret(peer_pub_bytes: Uint8Array | number[]): Uint8Array;
     get_public_key(): Uint8Array;
     constructor();
 }
@@ -224,7 +224,7 @@ export class FatKernel {
     /**
      * Receives a raw network UDP packet from JavaScript
      */
-    push_packet(packet_data: Uint8Array): void;
+    push_packet(packet_data: Uint8Array | number[]): void;
     /**
      * Pulls ready audio frames out of the DLL tracker
      */
@@ -242,7 +242,7 @@ export class FatKernel {
      */
     set_crypto_key(hex_key: string): boolean;
     set_fir_enabled(enabled: boolean): void;
-    set_fir_taps(l: Float32Array, r: Float32Array): void;
+    set_fir_taps(l: Float32Array | number[], r: Float32Array | number[]): void;
     set_read_idx(idx: number): void;
     /**
      * Tell the kernel the rate its output is being consumed at. Used for the
@@ -346,9 +346,9 @@ export class WasmPacketPool {
     release_slot(slot_id: number): void;
 }
 
-export function decrypt_master_key(shared_secret: Uint8Array, ciphertext: Uint8Array): Uint8Array;
+export function decrypt_master_key(shared_secret: Uint8Array | number[], ciphertext: Uint8Array | number[]): Uint8Array;
 
-export function encrypt_master_key(shared_secret: Uint8Array, master_key: Uint8Array): Uint8Array;
+export function encrypt_master_key(shared_secret: Uint8Array | number[], master_key: Uint8Array | number[]): Uint8Array;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -358,6 +358,7 @@ export interface InitOutput {
     readonly __wbg_dspkernel_free: (a: number, b: number) => void;
     readonly __wbg_ebur128loudnessmeter_free: (a: number, b: number) => void;
     readonly __wbg_ecdhkeypair_free: (a: number, b: number) => void;
+    readonly __wbg_extractorkernel_free: (a: number, b: number) => void;
     readonly __wbg_fatkernel_free: (a: number, b: number) => void;
     readonly __wbg_get_asrcpllengine_in_rate: (a: number) => number;
     readonly __wbg_get_dspkernel_target_buffer_ms: (a: number) => number;
@@ -385,7 +386,7 @@ export interface InitOutput {
     readonly asrcpllengine_get_current_ppm: (a: number) => number;
     readonly asrcpllengine_get_phase_increment: (a: number) => number;
     readonly asrcpllengine_new: (a: number) => number;
-    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => number;
+    readonly asrcpllengine_process_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: any, i: number, j: number, k: any) => number;
     readonly asrcpllengine_set_ppm_offset: (a: number, b: number) => void;
     readonly asrcpllengine_set_ratio: (a: number, b: number, c: number) => void;
     readonly decrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
@@ -401,8 +402,8 @@ export interface InitOutput {
     readonly dspkernel_get_write_idx: (a: number) => number;
     readonly dspkernel_new: (a: number) => number;
     readonly dspkernel_process_batch_capture: (a: number, b: number, c: number, d: number) => number;
-    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => number;
-    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => number;
+    readonly dspkernel_process_batch_playback: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number) => number;
+    readonly dspkernel_process_batch_playback_pll: (a: number, b: number, c: number, d: any, e: number, f: number, g: any, h: number, i: number, j: number, k: number, l: number) => number;
     readonly dspkernel_push_stereo: (a: number, b: number, c: number) => void;
     readonly dspkernel_push_stereo_interleaved_slice: (a: number, b: number, c: number) => void;
     readonly dspkernel_set_fir_enabled: (a: number, b: number) => void;
@@ -419,6 +420,19 @@ export interface InitOutput {
     readonly ecdhkeypair_get_public_key: (a: number, b: number) => void;
     readonly ecdhkeypair_new: () => number;
     readonly encrypt_master_key: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly extractorkernel_clear_crypto_key: (a: number) => void;
+    readonly extractorkernel_get_output_ptr: (a: number) => number;
+    readonly extractorkernel_get_ring_l_ptr: (a: number) => number;
+    readonly extractorkernel_get_ring_r_ptr: (a: number) => number;
+    readonly extractorkernel_is_encrypted: (a: number) => number;
+    readonly extractorkernel_is_noise_shaping: (a: number) => number;
+    readonly extractorkernel_new: (a: number, b: number, c: number, d: number) => number;
+    readonly extractorkernel_process_block: (a: number, b: number, c: number, d: number) => number;
+    readonly extractorkernel_sequence: (a: number) => number;
+    readonly extractorkernel_set_crypto_key: (a: number, b: number, c: number) => number;
+    readonly extractorkernel_set_fec_redundancy: (a: number, b: number) => void;
+    readonly extractorkernel_set_mode: (a: number, b: number) => void;
+    readonly extractorkernel_set_noise_shaping: (a: number, b: number) => void;
     readonly fatkernel_clear_crypto_key: (a: number) => void;
     readonly fatkernel_get_buffered_samples: (a: number) => number;
     readonly fatkernel_get_concealed_frames: (a: number) => number;
@@ -461,25 +475,15 @@ export interface InitOutput {
     readonly wasmpacketpool_is_slot_active: (a: number, b: number) => number;
     readonly wasmpacketpool_new: () => number;
     readonly wasmpacketpool_release_slot: (a: number, b: number) => void;
-    readonly __wbg_extractorkernel_free: (a: number, b: number) => void;
-    readonly extractorkernel_clear_crypto_key: (a: number) => void;
-    readonly extractorkernel_get_output_ptr: (a: number) => number;
-    readonly extractorkernel_get_ring_l_ptr: (a: number) => number;
-    readonly extractorkernel_get_ring_r_ptr: (a: number) => number;
-    readonly extractorkernel_is_encrypted: (a: number) => number;
-    readonly extractorkernel_is_noise_shaping: (a: number) => number;
-    readonly extractorkernel_new: (a: number, b: number, c: number, d: number) => number;
-    readonly extractorkernel_process_block: (a: number, b: number, c: number, d: number) => number;
-    readonly extractorkernel_sequence: (a: number) => number;
-    readonly extractorkernel_set_crypto_key: (a: number, b: number, c: number) => number;
-    readonly extractorkernel_set_fec_redundancy: (a: number, b: number) => void;
-    readonly extractorkernel_set_mode: (a: number, b: number) => void;
-    readonly extractorkernel_set_noise_shaping: (a: number, b: number) => void;
     readonly __wbindgen_export: (a: number) => void;
-    readonly __wbindgen_export2: (a: number, b: number) => number;
+    readonly __wbindgen_export2: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_export3: (a: number, b: number) => number;
+    readonly __wbindgen_export4: (a: number, b: number, c: number) => void;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
-    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_export4: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export5: (a: number) => void;
+    readonly __wbindgen_export6: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_start: () => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

@@ -1,6 +1,8 @@
 target/
 node_modules/
 dist/
+src/dev-dist/
+release-portable/
 *.pem
 *.log
 *.zip

@@ -9,6 +9,8 @@ target_clean/
 # Build artifacts
 build/
 dist/
+src/dev-dist/
+release-portable/
 
 # TLS certificates & private keys — never commit
 *.pem

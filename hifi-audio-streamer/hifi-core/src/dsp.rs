@@ -1031,9 +1031,7 @@ impl AudioRingBuffer {
                 && self.latency_settled.load(Ordering::Acquire)
             {
                 let deadline = self.initial_snap_deadline_us.load(Ordering::Acquire);
-                if deadline != 0 && now_us > deadline {
-                    self.initial_snap_done.store(true, Ordering::Relaxed);
-                } else if err_us.abs() <= 8_000 {
+                if (deadline != 0 && now_us > deadline) || err_us.abs() <= 8_000 {
                     self.initial_snap_done.store(true, Ordering::Relaxed);
                 } else if err_us > 12_000 {
                     let min_keep_frames = ((sample_rate * 12) / 1000).max(576);

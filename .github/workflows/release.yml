@@ -16,8 +16,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  WASM_BINDGEN_VERSION: 0.2.127
-  RUST_MSRV: 1.88.0
+  WASM_BINDGEN_VERSION: 0.2.130
+  RUST_MSRV: stable
 
 jobs:
   build-windows-portable:
@@ -70,6 +70,7 @@ jobs:
           Copy-Item "start.bat" "$stage/"
           Copy-Item "start.ps1" "$stage/"
           Copy-Item "README.md" "$stage/"
+          if (Test-Path "../docs") { Copy-Item "../docs" "$stage/docs" -Recurse }
           Compress-Archive -Path "$stage/*" -DestinationPath "../HiFi-Audio-Streamer-Windows-Portable.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -89,14 +90,16 @@ jobs:
           distribution: "temurin"
           java-version: "25"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK & CMake
+      - name: Set up Android SDK, NDK & CMake
         run: |
-          sdkmanager --install "ndk;28.2.13676358" "cmake;3.22.1"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-37" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master

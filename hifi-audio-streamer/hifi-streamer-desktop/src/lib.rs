@@ -310,10 +310,8 @@ impl AutoTuneController {
 
         let wanted_tier = if active_rx >= 9 || heavy_rf {
             2
-        } else if active_rx >= 5 || mild_rf {
-            1
         } else {
-            0
+            u8::from(active_rx >= 5 || mild_rf)
         };
 
         if wanted_tier > self.frame_tier {
@@ -368,10 +366,9 @@ impl AutoTuneController {
 
         let is_low_latency = format_str == "opus_lowlatency";
         let opus_bitrate = match (is_low_latency, self.bitrate_reduced) {
-            (true, false) => 256_000,
             (true, true) => 192_000,
             (false, false) => 320_000,
-            (false, true) => 256_000,
+            (true, false) | (false, true) => 256_000,
         };
 
         AutoTuneDecision {
@@ -575,8 +572,10 @@ async fn start_native_audio(
 
                 log::info!(
                     "OPT-4: WASAPI loopback opened — {:?} @ {:?} Hz, {:?} ch",
-                    device.name().unwrap_or_default(),
-                    default_config.sample_rate().0,
+                    device
+                        .description()
+                        .map_or_default(|d| d.name().to_string()),
+                    default_config.sample_rate(),
                     default_config.channels()
                 );
 
@@ -800,7 +799,7 @@ async fn start_native_audio(
                     None
                 };
 
-                let sample_rate = default_config.sample_rate().0;
+                let sample_rate = default_config.sample_rate();
                 let channels = default_config.channels() as usize;
 
                 let wanted_fixed_frames = match default_config.buffer_size() {
@@ -1927,8 +1926,8 @@ async fn start_native_audio(
                         if pcm_format == hifi_core::dsp::AudioFormat::Float32 && channels == 2 {
                             let byte_slice = unsafe {
                                 std::slice::from_raw_parts(
-                                    process_data.as_ptr() as *const u8,
-                                    process_data.len() * std::mem::size_of::<f32>(),
+                                    process_data.as_ptr().cast::<u8>(),
+                                    std::mem::size_of_val(process_data),
                                 )
                             };
                             primary_slice.copy_from_slice(byte_slice);
@@ -2467,7 +2466,9 @@ async fn start_native_receiver(pin: String, key_hex: Option<String>) -> Result<S
 
             log::info!(
                 "OPT-4 Receiver: Started Native Audio output on {:?}",
-                device.name().unwrap_or_default()
+                device
+                    .description()
+                    .map_or_default(|d| d.name().to_string())
             );
 
             let mut current_chunk: Option<(Vec<f64>, usize)> = None;

@@ -41,7 +41,7 @@
   },
   "productName": "Hi-Fi Studio Streamer",
   "mainBinaryName": "Hi-Fi Studio Streamer",
-  "version": "8.0.0",
+  "version": "9.0.0",
   "identifier": "com.hifistreamer.desktop",
   "plugins": {},
   "app": {
@@ -50,12 +50,13 @@
         "fullscreen": false,
         "height": 900,
         "resizable": true,
-        "title": "Hi-Fi Lossless Studio — Broadcaster v8.0.0",
+        "title": "Hi-Fi Lossless Studio — Broadcaster v9.0.0",
         "width": 1400,
         "minWidth": 1024,
         "minHeight": 700,
         "transparent": true,
         "decorations": true,
+        "browserAcceleratorKeys": false,
         "useHttpsScheme": true,
         "url": "broadcaster.html"
       }

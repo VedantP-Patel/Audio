@@ -10,8 +10,10 @@ fn main() {
         .expect("error while querying configs");
     println!(
         "Default Output Device: {}",
-        device.name().unwrap_or_else(|_| "Unknown".to_string())
+        device
+            .description()
+            .map_or_else(|_| "Unknown".to_string(), |d| d.name().to_string())
     );
-    println!("Default Sample Rate: {}", default_config.sample_rate().0);
+    println!("Default Sample Rate: {}", default_config.sample_rate());
     println!("Channels: {}", default_config.channels());
 }

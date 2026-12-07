@@ -44,7 +44,7 @@ license = "MIT"
 # --workspace --all-targets --all-features -- -D warnings` both pass. The
 # declared 1.85 was aspirational — the code used APIs stabilised later, so the
 # CI toolchain pin never matched what actually compiled.
-rust-version = "1.88"
+rust-version = "1.90"
 repository = "https://github.com/Studio-Sadola/flexaudio"
 authors = ["tubome (Studio Sadola)"]
 
@@ -54,7 +54,7 @@ ringbuf = "0.4"
 rtrb = "0.3"
 rubato = "5"
 thiserror = "2"
-cpal = "0.16"
+cpal = "0.17"
 pipewire = "0.10"
 
 [workspace.lints.rust]
@@ -110,6 +110,9 @@ verbose_bit_mask = "allow"
 duration_suboptimal_units = "allow"
 manual_assert = "allow"
 too_many_arguments = "allow"
+chunks_exact_to_as_chunks = "allow"
+manual_midpoint = "allow"
+assert_is_empty = "allow"
 
 # Audio maths is written the way the textbooks write it: `l`/`r`, `a1`/`a2`,
 # `b0`/`b1`/`b2`. Renaming those hurts readability rather than helping it.

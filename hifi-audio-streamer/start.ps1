@@ -43,8 +43,13 @@ function Stop-ProcessGroup {
 }
 
 function Initialize-ToolchainEnv {
-    $cargoHome = Join-Path (Split-Path $ProjectRoot -Parent) ".toolchains\cargo"
-    $rustupHome = Join-Path (Split-Path $ProjectRoot -Parent) ".toolchains\rustup"
+    $tcRoot = if (Test-Path "C:\toolchains\cargo") {
+        "C:\toolchains"
+    } else {
+        Join-Path (Split-Path $ProjectRoot -Parent) ".toolchains"
+    }
+    $cargoHome = if ($env:CARGO_HOME -and (Test-Path $env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $tcRoot "cargo" }
+    $rustupHome = if ($env:RUSTUP_HOME -and (Test-Path $env:RUSTUP_HOME)) { $env:RUSTUP_HOME } else { Join-Path $tcRoot "rustup" }
     if (Test-Path $cargoHome) { $env:CARGO_HOME = $cargoHome }
     if (Test-Path $rustupHome) { $env:RUSTUP_HOME = $rustupHome }
 

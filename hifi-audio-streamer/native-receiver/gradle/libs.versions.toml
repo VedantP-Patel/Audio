@@ -10,7 +10,7 @@ kotlin = "2.4.10"
 composeBom = "2026.08.00"
 lifecycleRuntimeKtx = "2.11.0"
 activityCompose = "1.13.0"
-oboe = "1.10.0"
+oboe = "1.11.2"
 media3 = "1.11.0"
 
 [libraries]

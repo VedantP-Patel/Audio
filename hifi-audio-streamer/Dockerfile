@@ -5,7 +5,7 @@
 # against those bundles, and a slim runtime.
 #
 # Stage 1: Rust backend + DSP Wasm kernels
-FROM rust:1.88-bookworm AS backend-builder
+FROM rust:1-bookworm AS backend-builder
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # produced by a different CLI version, and an unpinned `cargo install` silently
 # floats the whole frontend onto a newer ABI.
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install wasm-bindgen-cli --version 0.2.127 --locked
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
