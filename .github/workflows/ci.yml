@@ -56,6 +56,9 @@ jobs:
     - name: Run Cargo Format
       run: cargo fmt --all -- --check
 
+    - name: Ensure frontendDist directory exists for tauri::generate_context!
+      run: mkdir -p dist && touch dist/index.html
+
     - name: Run Cargo Check
       run: cargo check --workspace --all-targets --all-features
 
