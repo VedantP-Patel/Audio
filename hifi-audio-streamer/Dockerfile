@@ -38,6 +38,7 @@ COPY dsp-kernel ./dsp-kernel
 COPY wasm-broadcaster ./wasm-broadcaster
 COPY wasm-pcm-extractor ./wasm-pcm-extractor
 COPY hifi-streamer-desktop ./hifi-streamer-desktop
+COPY latency-probe ./latency-probe
 COPY vendor ./vendor
 COPY native-receiver/rust-core ./native-receiver/rust-core
 COPY scripts ./scripts
