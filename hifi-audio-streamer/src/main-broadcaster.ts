@@ -153,14 +153,6 @@ import { notify, notifyError, confirmDialog } from './ui/notify.js';
 
         // Force WebSocket transport only (`transports: ['websocket']`) on cold connection to eliminate HTTP long-polling upgrade jitter under load.
         const socket = io(serverBaseUrl || undefined, { transports: ['websocket'], reconnectionDelayMax: 5000, auth: { version: '7.0.0' } });
-        
-        import('./wasm-broadcaster/wasm-broadcaster.js').then(mod => {
-            mod.default().then(() => {
-                console.log("\uD83D\uDE80 Rust WASM Broadcaster Engine Initialized");
-            }).catch(err => {
-                console.warn("WASM Broadcaster init failed (non-critical):", err);
-            });
-        }).catch(() => {/* WASM not available */});
 
         // Auto-recover registration if socket reconnects while streaming
         socket.on('connect', () => {

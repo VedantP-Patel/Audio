@@ -5,7 +5,6 @@ members = [
     "native-receiver/rust-core",
     "dsp-kernel",
     "hifi-core",
-    "wasm-broadcaster",
     "wasm-pcm-extractor",
     # Measurement tooling. In `members` so `--workspace` builds and tests it, out
     # of `default-members` so a plain `cargo build` of the product does not.
@@ -17,7 +16,6 @@ default-members = [
     "native-receiver/rust-core",
     "dsp-kernel",
     "hifi-core",
-    "wasm-broadcaster",
     "wasm-pcm-extractor",
 ]
 resolver = "2"
@@ -39,23 +37,11 @@ strip = "symbols"   # strip debug symbols from release binaries and Android .so 
 [workspace.package]
 version = "9.0.0"
 edition = "2024"
-license = "MIT"
-# 1.88 is the verified floor: `cargo +1.88.0 check` and `cargo +1.88.0 clippy
-# --workspace --all-targets --all-features -- -D warnings` both pass. The
-# declared 1.85 was aspirational — the code used APIs stabilised later, so the
-# CI toolchain pin never matched what actually compiled.
 rust-version = "1.90"
-repository = "https://github.com/Studio-Sadola/flexaudio"
-authors = ["tubome (Studio Sadola)"]
 
 [workspace.dependencies]
-bitflags = "2"
-ringbuf = "0.4"
-rtrb = "0.3"
 rubato = "5"
-thiserror = "2"
 cpal = "0.17"
-pipewire = "0.10"
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"

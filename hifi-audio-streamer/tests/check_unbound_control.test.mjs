@@ -360,7 +360,7 @@ function collectSources(dir, exts, skipDirs) {
  * `PolicyId` hifi-core probe below, which walks `hifi-core/src` for `.rs` with nothing
  * skipped.
  */
-const SRC = collectSources(join(ROOT, 'src'), ['ts', 'js', 'html'], new Set(['dsp', 'dev-dist', 'wasm-broadcaster', 'tests']));
+const SRC = collectSources(join(ROOT, 'src'), ['ts', 'js', 'html'], new Set(['dsp']));
 const POLICY_SRC = collectSources(join(ROOT, 'hifi-core', 'src'), ['rs'], new Set());
 
 /** Run the real tree through the analyser. The tree is the promise check 2 exists to

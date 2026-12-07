@@ -69,10 +69,9 @@ flowchart TD
 
     DSP_K["dsp-kernel<br/>(Browser WASM: Scalar, +simd128, +relaxed-simd)"]
     W_EXT["wasm-pcm-extractor<br/>(AudioWorklet WASM Demuxer)"]
-    W_BRC["wasm-broadcaster<br/>(Browser Capture WASM)"]
 
     VITE["Vite 8 + TypeScript Frontend<br/>(broadcaster.html, receiver.html, AudioWorklets)"]
-    APK["Android App<br/>(Kotlin + Jetpack Compose + Media3 + Oboe 1.11.2)"]
+    APK["Android App<br/>(Kotlin + Jetpack Compose + Oboe 1.11.2)"]
 
     CORE --> SRV
     CORE --> DESK
@@ -80,11 +79,9 @@ flowchart TD
     CORE --> PROBE
     CORE --> DSP_K
     DSP_K --> W_EXT
-    CORE --> W_BRC
 
     W_EXT --> VITE
     DSP_K --> VITE
-    W_BRC --> VITE
     VITE -->|"dist/ embedded in Tauri + served by hifi-server"| SRV
     VITE --> DESK
     AND_RUST -->|"libhifi_receive_core.so (JNI)"| APK

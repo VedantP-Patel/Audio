@@ -23,7 +23,6 @@ bytemuck = "1.19"
 opus = "0.3"
 symphonia = { version = "0.5.3", default-features = false, features = ["flac"] }
 libflac-rs = "0.143.1"
-flacenc = "0.5.1"
 
 # `rt_priority` only. Both were previously duplicated into every consumer, and
 # `hifi-server` used `libc::` from a `#[cfg(target_os = "linux")]` block without

@@ -210,7 +210,6 @@ dependencies {
     
     implementation(libs.oboe)
     implementation(libs.material)
-    implementation(libs.androidx.appcompat)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

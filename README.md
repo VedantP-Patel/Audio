@@ -52,7 +52,6 @@ Audio/
 │   ├── hifi-streamer-desktop/     # Tauri 2.13 Windows WASAPI loopback broadcaster
 │   ├── dsp-kernel/                # Browser WASM DSP + SIMD/relaxed-SIMD kernels
 │   ├── wasm-pcm-extractor/        # Browser AudioWorklet WASM packet demuxer
-│   ├── wasm-broadcaster/          # Browser capture WASM module
 │   ├── latency-probe/             # Acoustic chirp & DSP callback benchmark CLI
 │   ├── native-receiver/           # Android Kotlin/Compose + Rust JNI/Oboe receiver
 │   ├── src/ & tests/              # Vite 8 TypeScript frontend, AudioWorklets & automated checks

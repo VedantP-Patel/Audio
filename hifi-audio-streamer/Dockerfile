@@ -37,11 +37,9 @@ COPY .cargo ./.cargo
 COPY hifi-server ./hifi-server
 COPY hifi-core ./hifi-core
 COPY dsp-kernel ./dsp-kernel
-COPY wasm-broadcaster ./wasm-broadcaster
 COPY wasm-pcm-extractor ./wasm-pcm-extractor
 COPY hifi-streamer-desktop ./hifi-streamer-desktop
 COPY latency-probe ./latency-probe
-COPY vendor ./vendor
 COPY native-receiver/rust-core ./native-receiver/rust-core
 COPY scripts ./scripts
 COPY public ./public
@@ -67,14 +65,8 @@ WORKDIR /app
 COPY --from=backend-builder /app/target/release/hifi-server /usr/local/bin/hifi-server
 COPY --from=backend-builder /app/dist /app/dist
 
-# No Caddyfile and no cert.pem/key.pem are copied in.
-#   * Caddy was never installed in this image, and its config reverse-proxied to
-#     the Vite dev server on :5173 — nothing that exists in production. The Rust
-#     server serves the static tree itself.
-#   * Baking a TLS private key into an image layer leaks it to anyone who can
-#     pull the image. Mount the pair read-only instead (see docker-compose.yml)
-#     and point TLS_CERT_PATH / TLS_KEY_PATH at it; WebTransport degrades
-#     gracefully with a warning when they are absent.
+# Note: `hifi-server` serves STATIC_DIR (`/app/dist`) directly without a reverse proxy.
+# Mount `cert.pem`/`key.pem` read-only if enabling WebTransport over HTTP/3.
 EXPOSE 3000 4433/udp 41234/udp
 
 ENV PORT=3000 \

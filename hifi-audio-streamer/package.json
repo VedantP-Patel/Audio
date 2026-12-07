@@ -10,7 +10,6 @@
     "build": "npm run build:wasm && npm run build:worklets && npm run build:vite",
     "build:wasm": "node scripts/build-wasm.js",
     "build:worklets": "node scripts/build-worklets.js",
-    "prune-legacy": "node scripts/prune-legacy.js --confirm",
     "dev:vite": "vite",
     "build:vite": "tsc && vite build",
     "check:unbound-control": "node tests/check_unbound_control.test.mjs",

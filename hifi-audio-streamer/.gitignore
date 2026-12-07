@@ -3,6 +3,7 @@ node_modules/
 dist/
 src/dev-dist/
 release-portable/
+native-receiver/app/src/main/jniLibs/**/*.so
 *.pem
 *.log
 *.zip

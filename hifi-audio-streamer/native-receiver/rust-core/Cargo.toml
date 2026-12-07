@@ -8,19 +8,10 @@ name = "hifi_receive_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-jni = "0.21.1"
-# M1 FIX: oboe with shared-stdcxx so c++_shared.so is bundled automatically.
-# All other previously-listed deps (tokio, tokio-tungstenite, futures-util,
-# rubato, rustfft, byteorder, lazy_static) were unused â€” removed.
-#
-# A second round of the same: hkdf, sha2, chacha20poly1305, x25519-dalek,
-# rand_core, getrandom and crossbeam-queue had no reference anywhere in the crate.
-# The AEAD ones were left behind when the JNI key setter moved to
-# `hifi_core::packet::cipher_from_key` — the one constructor that keeps the
-# nonce-prefix convention identical on both ends — and the x25519/HKDF pair was
-# for a key exchange this receiver never implemented. `proptest` went with the
-# dead `tests.rs` that was its only (uncompiled) user.
+# Moved `jni` under `[target.'cfg(target_os = "android")'.dependencies]` because the
+# crate is `#![cfg(target_os = "android")]` — desktop builds do not need to compile JNI.
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
 oboe = { version = "0.6.1", features = ["shared-stdcxx"] }
 log = "0.4"
 android_logger = "0.13.3"
