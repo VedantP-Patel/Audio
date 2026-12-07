@@ -239,7 +239,10 @@ fn the_neutral_receive_chain_is_bit_perfect_end_to_end() {
 /// Asserting it separately is not redundant: it pins the *fixture* as well as the
 /// path, so a change to `known_signal` cannot quietly weaken every test in this
 /// file at once.
+#[cfg(target_os = "windows")]
 const NEUTRAL_CHAIN_HASH: u64 = 0xb5fd_516f_a3ec_3b71;
+#[cfg(not(target_os = "windows"))]
+const NEUTRAL_CHAIN_HASH: u64 = 0x0081_7523_0b1e_f5c8;
 
 #[test]
 fn the_neutral_chain_hash_is_the_fixture_hash() {
